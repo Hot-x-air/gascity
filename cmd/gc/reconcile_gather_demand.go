@@ -98,17 +98,17 @@ func gatherDemand(env demandGatherEnv, reads demandReads) (v demandView, err err
 		c.DefaultCounts, c.DefaultDemand, c.DefaultPartials, errs = defaultScaleCheckCountsAndDemand(env.Cfg, targets.defaultScaleTargets, cache)
 		// Work this pass already reads as claimed is not new demand: v2's probe
 		// rows can be a recording older than the claim read
-		// (demand_claimed_work.go). The cut runs before the guards, so a row a
-		// guard admits is never a claimed one.
+		// (demand_claimed_work.go). The cut runs before the guards, so a row they see as waiting
+		// is never a claimed one.
 		if _, recorded := reads.(*v2DemandReads); recorded {
 			c.DefaultCounts, c.DefaultDemand, v.ClaimedDemand = withoutClaimedDemand(c.DefaultCounts, c.DefaultDemand, demandClaimsOf(v.AssignedWork, v.AssignedStoreRefs))
 		}
 		// A bead whose claims keep failing the same way is not spawn demand
 		// (claim_loop_guard.go).
 		c.DefaultCounts, c.DefaultDemand = claimLoopGuardFor(env.CityPath).withhold(c.DefaultCounts, c.DefaultDemand)
-		// Nor is the work of a template whose seats stopped claiming
+		// Report stalls without changing routed demand.
 		// (claim_stall_guard.go).
-		c.DefaultCounts, c.DefaultDemand = claimStallGuardFor(env.CityPath).withhold(c.DefaultCounts, c.DefaultDemand)
+		claimStallGuardFor(env.CityPath).observeDemand(c.DefaultCounts, c.DefaultDemand)
 		for _, probeErr := range errs {
 			fmt.Fprintf(stderr, "gatherDemand: %v (counts above may be a partial of one demand source)\n", probeErr) //nolint:errcheck
 		}
