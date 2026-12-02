@@ -321,3 +321,10 @@ commands (each runs the matching `bazel test` tier; see
 ## License
 
 MIT
+
+### Hot-x-air live builds
+
+Build the live `gc` only from a clean checkout of the fork's `live` branch.
+Use `go build -buildvcs=true -o <scratch-path>/gc ./cmd/gc` and verify that
+`gc version --long` reports the exact `git rev-parse HEAD` before hand-off.
+Do not reuse link flags stamped for an older binary. Building is not deployment.

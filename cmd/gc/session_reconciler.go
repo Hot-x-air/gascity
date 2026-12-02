@@ -4308,7 +4308,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// this tick's snapshot exactly as the old raw refresh kept it off; #2345.)
 		infoAsleepDrift := infoByID[id]
 		skipAsleepDriftRepair := driftRestartedInPlace ||
-			namedDriftKeepsSavedConversation(infoAsleepDrift) ||
 			pendingResumePreservingNamedRestartInfo(infoAsleepDrift, clk, startupTimeout)
 		if !alive && desired && isNamedSessionInfo(infoByID[id]) && !skipAsleepDriftRepair {
 			template := tp.TemplateName
@@ -4345,16 +4344,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
-						driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
-						// Fold the config-drift reset onto the snapshot (Step 6d
-						// write-returns-Info); this asleep lane `continue`s, so the fold must
-						// run before the continue. Clears restart_requested on the snapshot
-						// (#2574). Pre-pass-masked (STEP6-PREPASS-AUDIT group 10).
-						tick.apply(id, resetConfiguredNamedSessionForConfigDriftInfo(cityPath, infoByID[id], tp, store, sp, name, false, "asleep", clk.Now().UTC(), stderr))
-						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, nil))
+						if !namedDriftKeepsSavedConversation(infoAsleepDrift) {
+							driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
+							// Fold the config-drift reset onto the snapshot (Step 6d
+							// write-returns-Info); this asleep lane `continue`s, so the fold must
+							// run before the continue. Clears restart_requested on the snapshot
+							// (#2574). Pre-pass-masked (STEP6-PREPASS-AUDIT group 10).
+							tick.apply(id, resetConfiguredNamedSessionForConfigDriftInfo(cityPath, infoByID[id], tp, store, sp, name, false, "asleep", clk.Now().UTC(), stderr))
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, nil))
+							}
+							continue
 						}
-						continue
 					}
 				}
 			}
