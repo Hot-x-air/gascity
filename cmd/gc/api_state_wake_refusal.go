@@ -126,18 +126,24 @@ func resumableAgentName(cfg *config.City, agent *config.Agent) string {
 	return template.QualifiedName()
 }
 
-// Reject a template suspension before clearing the row's own operator hold.
-func wakeSuspendedAgentRefusal(cfg *config.City, agent *config.Agent) string {
-	if agent == nil || !agent.Suspended {
+// Reject a configuration suspension before clearing the session's own hold.
+func wakeSuspensionRefusal(cfg *config.City, cityPath string, agent *config.Agent) string {
+	scope, name, suspended := agentSuspensionCauseWith(cfg, cityPath, agent, loadSuspensionStateBestEffort(cityPath))
+	if !suspended {
 		return ""
 	}
-	name := resumableAgentName(cfg, agent)
-	return fmt.Sprintf("agent %q is suspended; run `gc agent resume %s`", name, name)
+	if scope == "city" {
+		return "the city is suspended; run `gc resume`"
+	}
+	if scope == "agent" {
+		name = resumableAgentName(cfg, agent)
+	}
+	return fmt.Sprintf("%s %q is suspended; run `gc %s resume %s`", scope, name, scope, name)
 }
 
-func (cs *controllerState) WakeSuspendedAgentRefusal(info sessionpkg.Info) string {
+func (cs *controllerState) WakeSuspensionRefusal(info sessionpkg.Info) string {
 	cfg := cs.Config()
-	return wakeSuspendedAgentRefusal(cfg, sessionWakeResolveAgentInfo(info, cfg))
+	return wakeSuspensionRefusal(cfg, cs.CityPath(), sessionWakeResolveAgentInfo(info, cfg))
 }
 
 // WakeStartRefusal is api.WakeStartRefuser over wakeWillNotStart.

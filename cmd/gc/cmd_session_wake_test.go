@@ -690,6 +690,9 @@ func TestDoSessionWake_SuspendedRigRejectsWake(t *testing.T) {
 				if got := stdout.String(); strings.Contains(got, "wake requested") {
 					t.Fatalf("stdout = %q, must not report success for a dropped wake", got)
 				}
+				if got, err := store.Get(sessionBead.ID); err != nil || got.Status != sessionBead.Status || !maps.Equal(got.Metadata, sessionBead.Metadata) {
+					t.Fatalf("refused rig wake changed the session: status=%q metadata=%v err=%v", got.Status, got.Metadata, err)
+				}
 				return
 			}
 			if got := stdout.String(); !strings.Contains(got, "wake requested") {

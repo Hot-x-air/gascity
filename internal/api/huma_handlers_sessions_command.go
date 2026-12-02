@@ -1502,11 +1502,11 @@ func (s *Server) wakeSessionOp(ctx context.Context, target, key string) (syncAns
 		return syncAnswer{}, err
 	}
 
-	refuser, _ := s.state.(WakeSuspendedAgentRefuser)
+	refuser, _ := s.state.(WakeSuspensionRefuser)
 	opts := apiSessionResolveOptions{materialize: true}
 	if refuser != nil {
 		opts.beforeNamed = func(agent *config.Agent) error {
-			if why := refuser.WakeSuspendedAgentRefusal(session.Info{Template: agent.QualifiedName()}); why != "" {
+			if why := refuser.WakeSuspensionRefusal(session.Info{Template: agent.QualifiedName()}); why != "" {
 				return &wakeWillNotStartError{message: why}
 			}
 			return nil
@@ -1523,7 +1523,7 @@ func (s *Server) wakeSessionOp(ctx context.Context, target, key string) (syncAns
 	if refuser != nil {
 		if info, row, err := session.NewStore(store).GetPersistedResponse(id); err == nil {
 			if _, conflict := session.LifecycleWakeConflictState(row.Status, row.Metadata); !conflict {
-				if why := refuser.WakeSuspendedAgentRefusal(info); why != "" {
+				if why := refuser.WakeSuspensionRefusal(info); why != "" {
 					return syncAnswer{}, apierr.WakeWillNotStart.Msg(why)
 				}
 			}

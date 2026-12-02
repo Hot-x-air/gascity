@@ -2017,7 +2017,7 @@ func TestHandleSessionWakeSuspendedAgentLeavesPoolSeatHeld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := &wakeSuspendedAgentState{fakeState: fs}
+	state := &wakeSuspensionState{fakeState: fs}
 	h := newTestCityHandlerWith(t, state, New(state))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, newPostRequest(cityURL(fs, "/session/")+row.ID+"/wake", nil))
@@ -2032,9 +2032,9 @@ func TestHandleSessionWakeSuspendedAgentLeavesPoolSeatHeld(t *testing.T) {
 	}
 }
 
-type wakeSuspendedAgentState struct{ *fakeState }
+type wakeSuspensionState struct{ *fakeState }
 
-func (*wakeSuspendedAgentState) WakeSuspendedAgentRefusal(info session.Info) string {
+func (*wakeSuspensionState) WakeSuspensionRefusal(info session.Info) string {
 	if info.Template == "gastown.dog" {
 		return `agent "gastown.dog" is suspended`
 	}

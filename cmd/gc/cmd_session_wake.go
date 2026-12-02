@@ -307,7 +307,7 @@ func admitWake(op *cliOp, deps sessionWakeDeps, sessStore beads.Store, target st
 		materialize: true,
 		observeOnly: true,
 		beforeNamed: func(agent *config.Agent) error {
-			if why := wakeSuspendedAgentRefusal(deps.cfg, agent); why != "" {
+			if why := wakeSuspensionRefusal(deps.cfg, deps.cityPath, agent); why != "" {
 				return errors.New(why)
 			}
 			return nil
@@ -336,7 +336,7 @@ func admitWake(op *cliOp, deps sessionWakeDeps, sessStore beads.Store, target st
 	}
 	if info, row, err := sessionFrontDoor(sessStore).GetPersistedResponse(id); err == nil {
 		if _, conflict := session.LifecycleWakeConflictState(row.Status, row.Metadata); !conflict {
-			if why := wakeSuspendedAgentRefusal(deps.cfg, sessionWakeResolveAgentInfo(info, deps.cfg)); why != "" {
+			if why := wakeSuspensionRefusal(deps.cfg, deps.cityPath, sessionWakeResolveAgentInfo(info, deps.cfg)); why != "" {
 				return "", 0, errors.New(why)
 			}
 		}
