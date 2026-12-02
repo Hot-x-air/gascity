@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -304,6 +307,51 @@ func TestResetConfiguredNamedSessionForConfigDrift_PreservesSessionKeyEndToEnd(t
 	if strings.Contains(startCfg.Command, "--session-id") {
 		t.Fatalf("Start command = %q, must NOT contain --session-id when resuming a healthy session_key", startCfg.Command)
 	}
+}
+
+func TestAsleepNamedConfigDriftResumesPiConversation(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	workDir := t.TempDir()
+	const saved = "01a23232-1234-7000-8000-123456789abc"
+	root := filepath.Join(home, ".pi", "agent", "sessions")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	header := fmt.Sprintf("{\"type\":\"session\",\"id\":%q,\"cwd\":%q}\n", saved, workDir)
+	if err := os.WriteFile(filepath.Join(root, saved+".jsonl"), []byte(header), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg = &config.City{
+		Workspace:     config.Workspace{Name: "test-city", Provider: "pi"},
+		Agents:        []config.Agent{{Name: "worker", Provider: "pi", WakeMode: "resume"}},
+		NamedSessions: []config.NamedSession{{Template: "worker", Mode: "always"}},
+	}
+	name := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, "worker")
+	env.desiredState[name] = TemplateParams{
+		Command: "pi --exclude-tools ask_user_question", WorkDir: workDir, SessionName: name,
+		TemplateName: "worker", InstanceName: "worker", ConfiguredNamedIdentity: "worker", ConfiguredNamedMode: "always", WakeMode: "resume",
+		ResolvedProvider: &config.ResolvedProvider{Name: "pi", Command: "pi", ResumeFlag: "--session", ResumeStyle: "flag"},
+	}
+	row := env.createSessionBead(name, "worker")
+	env.setSessionMetadata(&row, map[string]string{
+		namedSessionMetadataKey: "true", namedSessionIdentityMetadata: "worker", namedSessionModeMetadata: "always",
+		"provider": "pi", "work_dir": workDir, "wake_mode": "resume", "session_key": saved,
+		"started_config_hash": runtime.CoreFingerprint(runtime.Config{Command: "pi", WorkDir: workDir}),
+	})
+
+	env.reconcile([]beads.Bead{row})
+	for _, call := range env.sp.Calls {
+		if call.Method == "Start" && call.Name == name {
+			if want := "pi --exclude-tools ask_user_question --session " + saved; call.Config.Command != want {
+				t.Fatalf("start command = %q, want %q", call.Config.Command, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("no wake after command drift: session key %q, stderr %s", env.sessionInfo(row.ID).SessionKey, env.stderr.String())
 }
 
 // TestResetConfiguredNamedSessionForConfigDrift_AsleepResetClearsHashAndKey

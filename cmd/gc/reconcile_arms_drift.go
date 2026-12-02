@@ -193,11 +193,12 @@ func liveHashPatch(live string) session.MetadataPatch {
 // repaired gets that start, the repair in its PreWake's CAS (startHealed),
 // as legacy repairs and then starts it: its key cleared, so the PreWake's
 // set-once fill mints the fresh conversation's, never resuming the old one
-// on the drifted config.
+// on the drifted config. A named session set to resume with a saved key
+// skips the repair: its ordinary wake uses the new config and old conversation.
 func (r *rowFacts) driftRepair(cfg runtime.Config, stored, core string) (intent, bool) {
 	info, now := r.row.Info, r.w.Now
 	if stored == core || !isNamedSessionInfo(info) || runtime.IsCoreHashArtifact(stored, cfg) ||
-		pendingResumePreservingNamedRestartAt(info, now, r.w.startupTimeout()) || !r.freshGone() {
+		namedDriftKeepsSavedConversation(info) || pendingResumePreservingNamedRestartAt(info, now, r.w.startupTimeout()) || !r.freshGone() {
 		return intent{}, false
 	}
 	res, _ := r.w.Templates.lookup(info)

@@ -309,7 +309,28 @@ func TestDriftRepairComposesIntoTheStart(t *testing.T) {
 	}
 }
 
-// Kills a lone repair resuming its old conversation (SESS-568): for a
+func TestDriftRepairLeavesSavedResumeToNormalWake(t *testing.T) {
+	withoutA7(t)
+	meta := []string{
+		"state", "asleep", "started_config_hash", runtime.FingerprintVersion + ":stale", "session_key", "saved",
+		"configured_named_session", "true", "configured_named_identity", "worker", "configured_named_mode", "always",
+		"wake_mode", "resume",
+	}
+	it, _ := decideDrain(t, meta, func(e *selectionEntry) {
+		e.InDesired, e.Desired, e.Liveness = true, desireWake, livenessGone
+	}, func(w *World) {
+		info := w.Census.Rows[rowKeyOf("gc-1")].Info
+		w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "worker"}}}, SP: runtime.NewFake()}
+		w.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(info): {TP: TemplateParams{
+			TemplateName: "worker", Command: "pi --exclude-tools ask_user_question", WakeMode: "resume",
+		}}}}
+	})
+	if it.Kind != intentStart || it.Heal != nil && it.Heal.Reason == decideDriftRepair {
+		t.Fatalf("decideRow = (%q, %q), heal %+v; want a normal wake without a conversation reset", it.Kind, it.Reason, it.Heal)
+	}
+}
+
+// Kills a lone repair minting no fresh key (SESS-568): for a
 // provider that takes a session id, the repair's write mints a new key in
 // its effect; another kind's write is left alone.
 func TestMintRepairKey(t *testing.T) {
