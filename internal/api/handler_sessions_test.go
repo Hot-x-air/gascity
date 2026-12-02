@@ -2007,6 +2007,40 @@ func TestHandleSessionWake(t *testing.T) {
 	}
 }
 
+func TestHandleSessionWakeSuspendedAgentLeavesPoolSeatHeld(t *testing.T) {
+	fs := newSessionFakeState(t)
+	row, err := fs.cityBeadStore.Create(beads.Bead{Title: "dog-7", Type: session.BeadType, Metadata: map[string]string{
+		"template": "gastown.dog", "agent_name": "gastown.dog-7", "pool_slot": "7",
+		"session_name": "dog-7", "state": "suspended", "sleep_intent": "user-hold", "sleep_reason": "idle",
+		"held_until": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &wakeSuspendedAgentState{fakeState: fs}
+	h := newTestCityHandlerWith(t, state, New(state))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newPostRequest(cityURL(fs, "/session/")+row.ID+"/wake", nil))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "is suspended") || strings.Contains(w.Body.String(), "wake recorded") {
+		t.Fatalf("wake status %d: %s", w.Code, w.Body.String())
+	}
+	if got, err := fs.cityBeadStore.Get(row.ID); err != nil || got.Status != row.Status || !maps.Equal(got.Metadata, row.Metadata) {
+		t.Fatalf("refused wake changed the session: status=%q metadata=%v err=%v", got.Status, got.Metadata, err)
+	}
+	if slices.Contains(fs.enqueuedKeys(), reconcilekey.Session(row.ID)) {
+		t.Fatal("refused wake enqueued the session")
+	}
+}
+
+type wakeSuspendedAgentState struct{ *fakeState }
+
+func (*wakeSuspendedAgentState) WakeSuspendedAgentRefusal(info session.Info) string {
+	if info.Template == "gastown.dog" {
+		return `agent "gastown.dog" is suspended`
+	}
+	return ""
+}
+
 // TestHandleSessionWakeRecordsWakeOnly is D8 rule 6 (CONTRACT v5.9): POST
 // /wake records the wake and hands the session to the controller; it never
 // starts a runtime in the controller process. A controller that will not

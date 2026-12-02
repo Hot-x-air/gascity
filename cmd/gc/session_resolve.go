@@ -31,6 +31,7 @@ type namedSessionResolveOptions struct {
 	// configured named row before it is reopened; an error leaves the row
 	// closed and is the resolution's.
 	beforeReopen func(id string) error
+	beforeNamed  func(*config.Agent) error
 	// stderr, when materializing, receives the materializer's report of a
 	// session start it left to the reconciler (noteDeferredSessionStart); nil
 	// discards it, for a caller that reports the start itself.
@@ -61,6 +62,11 @@ func resolveConfiguredNamedSessionID(
 	}
 	if !ok {
 		return "", false, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+	}
+	if opts.beforeNamed != nil {
+		if err := opts.beforeNamed(spec.Agent); err != nil {
+			return "", true, err
+		}
 	}
 	lookup, err := session.LookupConfiguredNamedSession(beads.SessionStore{Store: store}, spec)
 	if err != nil {
@@ -106,14 +112,6 @@ func resolveSessionIDAllowClosedWithConfig(cityPath string, cfg *config.City, st
 // materializer's report of a start it left to the reconciler; nil discards it.
 func resolveSessionIDMaterializingNamed(cityPath string, cfg *config.City, store beads.Store, identifier string, stderr io.Writer) (string, error) {
 	return resolveSessionIDWithOptions(cityPath, cfg, store, identifier, namedSessionResolveOptions{materialize: true, stderr: stderr})
-}
-
-// resolveSessionIDMaterializingNamedBeforeReopen is
-// resolveSessionIDMaterializingNamed calling beforeReopen with a closed
-// configured named row's id before it reopens it; an error from beforeReopen
-// leaves the row closed and is returned.
-func resolveSessionIDMaterializingNamedBeforeReopen(cityPath string, cfg *config.City, store beads.Store, identifier string, beforeReopen func(id string) error) (string, error) {
-	return resolveSessionIDWithOptions(cityPath, cfg, store, identifier, namedSessionResolveOptions{materialize: true, beforeReopen: beforeReopen})
 }
 
 func resolveSessionIDMaterializingNamedWithMetadata(cityPath string, cfg *config.City, store beads.Store, identifier string, metadata map[string]string) (string, error) {
