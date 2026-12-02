@@ -4308,6 +4308,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// this tick's snapshot exactly as the old raw refresh kept it off; #2345.)
 		infoAsleepDrift := infoByID[id]
 		skipAsleepDriftRepair := driftRestartedInPlace ||
+			namedDriftKeepsSavedConversation(infoAsleepDrift) ||
 			pendingResumePreservingNamedRestartInfo(infoAsleepDrift, clk, startupTimeout)
 		if !alive && desired && isNamedSessionInfo(infoByID[id]) && !skipAsleepDriftRepair {
 			template := tp.TemplateName
@@ -6931,6 +6932,14 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 		}
 	}
 	return "", false, nil
+}
+
+// A named session set to resume already has everything the next wake needs.
+// Leave its old hash until the wake commits the new one: a config edit while
+// the runtime is gone is not evidence that the saved conversation is gone.
+func namedDriftKeepsSavedConversation(info sessionpkg.Info) bool {
+	return info.WakeMode == "resume" && strings.TrimSpace(info.SessionKey) != "" &&
+		strings.TrimSpace(info.StartedConfigHash) != ""
 }
 
 // resetConfiguredNamedSessionForConfigDriftInfo repairs a configured-named
