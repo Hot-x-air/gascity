@@ -511,6 +511,26 @@ func TestDoSessionWake_NoRunnableTemplateAgeGate(t *testing.T) {
 	}
 }
 
+func TestDoSessionWake_SuspendedAgentLeavesPoolSeatHeld(t *testing.T) {
+	store := beads.NewMemStore()
+	row, err := store.Create(beads.Bead{Title: "dog-7", Type: session.BeadType, Metadata: map[string]string{
+		"template": "gastown.dog", "agent_name": "gastown.dog-7", "pool_slot": "7",
+		"session_name": "dog-7", "state": "suspended", "sleep_intent": "user-hold", "sleep_reason": "idle",
+		"held_until": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	deps := sessionWakeDeps{store: store, cfg: &config.City{Agents: []config.Agent{{Name: "dog", BindingName: "gastown", Suspended: true}}}, now: time.Now}
+	if code := doSessionWake(row.ID, &stdout, &stderr, false, deps); code != 1 || !strings.Contains(stderr.String(), `agent "gastown.dog" is suspended`) || strings.Contains(stderr.String(), "wake recorded") {
+		t.Fatalf("wake = %d; stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+	if got, err := store.Get(row.ID); err != nil || got.Status != row.Status || !maps.Equal(got.Metadata, row.Metadata) {
+		t.Fatalf("refused wake changed the session: status=%q metadata=%v err=%v", got.Status, got.Metadata, err)
+	}
+}
+
 // TestDoSessionWake_SuspendedRigRejectsWake pins the fix for gastownhall/gascity#5785:
 // waking a session whose owning rig is suspended must fail loudly with a
 // rig-resume hint instead of printing the generic "wake requested" success
