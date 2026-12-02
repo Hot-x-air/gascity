@@ -259,10 +259,10 @@ type RawConfigProvider interface {
 	RawConfig() *config.City
 }
 
-// WakeSuspendedAgentRefuser checks the backing template before a wake changes
+// WakeSuspensionRefuser checks the backing template before a wake changes
 // any session state. For an unmaterialised named session only Template is set.
-type WakeSuspendedAgentRefuser interface {
-	WakeSuspendedAgentRefusal(info session.Info) string
+type WakeSuspensionRefuser interface {
+	WakeSuspensionRefusal(info session.Info) string
 }
 
 // WakeStartRefuser is an optional State capability: the controller names
