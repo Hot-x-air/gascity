@@ -196,3 +196,9 @@ clear, `session.conversation_reset{reason:stale-key}`). While it is kept, the
 resume backstop (a refusal, or the third resume-shaped failure in a row) is
 its only automatic reset, whatever the provider; `gc session reset` is the
 explicit one.
+
+An asleep named session with `wake_mode = "resume"`, a saved provider key and
+its committed start hash skips the config-drift reset in both reconcilers.
+The next normal wake uses the new launch config and the old conversation.
+Keep the start hash until that launch commits. The stale-key and failed-resume
+checks still apply; an asleep config edit alone must not clear the key.

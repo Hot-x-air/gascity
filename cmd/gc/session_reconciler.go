@@ -4344,16 +4344,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
-						driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
-						// Fold the config-drift reset onto the snapshot (Step 6d
-						// write-returns-Info); this asleep lane `continue`s, so the fold must
-						// run before the continue. Clears restart_requested on the snapshot
-						// (#2574). Pre-pass-masked (STEP6-PREPASS-AUDIT group 10).
-						tick.apply(id, resetConfiguredNamedSessionForConfigDriftInfo(cityPath, infoByID[id], tp, store, sp, name, false, "asleep", clk.Now().UTC(), stderr))
-						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, nil))
+						if !namedDriftKeepsSavedConversation(infoAsleepDrift) {
+							driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
+							// Fold the config-drift reset onto the snapshot (Step 6d
+							// write-returns-Info); this asleep lane `continue`s, so the fold must
+							// run before the continue. Clears restart_requested on the snapshot
+							// (#2574). Pre-pass-masked (STEP6-PREPASS-AUDIT group 10).
+							tick.apply(id, resetConfiguredNamedSessionForConfigDriftInfo(cityPath, infoByID[id], tp, store, sp, name, false, "asleep", clk.Now().UTC(), stderr))
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, nil))
+							}
+							continue
 						}
-						continue
 					}
 				}
 			}
@@ -6931,6 +6933,14 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 		}
 	}
 	return "", false, nil
+}
+
+// A named session set to resume already has everything the next wake needs.
+// Leave its old hash until the wake commits the new one: a config edit while
+// the runtime is gone is not evidence that the saved conversation is gone.
+func namedDriftKeepsSavedConversation(info sessionpkg.Info) bool {
+	return info.WakeMode == "resume" && strings.TrimSpace(info.SessionKey) != "" &&
+		strings.TrimSpace(info.StartedConfigHash) != ""
 }
 
 // resetConfiguredNamedSessionForConfigDriftInfo repairs a configured-named
