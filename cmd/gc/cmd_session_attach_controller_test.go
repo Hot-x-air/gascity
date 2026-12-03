@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -393,13 +394,13 @@ func TestCmdSessionAttachControllerResumesAgentlessSessionHere(t *testing.T) {
 }
 
 // TestCmdSessionAttachControllerWillNotStartFails: a wake the controller will
-// not act on (the session's agent is suspended) is recorded as gc session
-// wake records it, and attach fails after the wake's reason, saying the
-// controller will not start the session. Nothing starts and nothing attaches.
+// not act on (a dependency-only session) is recorded, but attach fails after
+// the wake's reason. Nothing starts and nothing attaches.
 func TestCmdSessionAttachControllerWillNotStartFails(t *testing.T) {
 	const sessionName = "s-gc-attach-refused"
 	store, bead, recorder, inner := newAttachSession(t, sessionName, sessionpkg.StateAsleep)
-	writeAttachCityTOML(t, "suspended = true")
+	writeAttachCityTOML(t, "")
+	setKillFixtureMetadata(t, store, bead.ID, map[string]string{"dependency_only": "true"})
 	startAttachFakeController(t, sessionName, inner, false)
 
 	var stdout, stderr bytes.Buffer
@@ -407,11 +408,41 @@ func TestCmdSessionAttachControllerWillNotStartFails(t *testing.T) {
 		t.Fatalf("cmdSessionAttach = 0, want non-zero; stdout=%s", stdout.String())
 	}
 	got := stderr.String()
-	if !strings.Contains(got, `agent "session-a" is suspended`) || !strings.Contains(got, "the controller will not start session "+bead.ID) {
+	if !strings.Contains(got, "it is a dependency-only session") || !strings.Contains(got, "the controller will not start session "+bead.ID) {
 		t.Fatalf("stderr = %q, want the wake's reason, then attach's refusal", got)
 	}
 	if wake := mustGetBead(t, store, bead.ID).Metadata["wake_request"]; wake != string(sessionpkg.WakeCauseExplicit) {
 		t.Fatalf("wake_request = %q, want the recorded wake", wake)
+	}
+	if n := recorder.cliStarts.Load(); n != 0 || inner.IsRunning(sessionName) {
+		t.Fatalf("CLI starts = %d running = %v, want nothing started", n, inner.IsRunning(sessionName))
+	}
+	if n := inner.CountCalls("Attach", sessionName); n != 0 {
+		t.Fatalf("Attach calls = %d, want 0", n)
+	}
+}
+
+// Attach uses the same suspension gate as an explicit wake.
+func TestCmdSessionAttachControllerSuspendedAgentKeepsHold(t *testing.T) {
+	const sessionName = "s-gc-attach-suspended-agent"
+	store, bead, recorder, inner := newAttachSession(t, sessionName, sessionpkg.StateSuspended)
+	writeAttachCityTOML(t, "suspended = true")
+	before := mustGetBead(t, store, bead.ID)
+	pokes := startAttachFakeController(t, sessionName, inner, true)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionAttachWith([]string{bead.ID}, sessionAttachOpts{waitTimeout: time.Second}, &stdout, &stderr); code == 0 {
+		t.Fatalf("cmdSessionAttach = 0, want non-zero; stdout=%s", stdout.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, `agent "session-a" is suspended`) || !strings.Contains(got, "not attaching") || strings.Contains(got, "wake recorded") {
+		t.Fatalf("stderr = %q, want a suspension refusal without a recorded wake", got)
+	}
+	after := mustGetBead(t, store, bead.ID)
+	if after.Status != before.Status || !maps.Equal(after.Metadata, before.Metadata) {
+		t.Fatal("refused attach changed the stored session row")
+	}
+	if n := pokes.Load(); n != 0 {
+		t.Fatalf("controller pokes = %d, want 0", n)
 	}
 	if n := recorder.cliStarts.Load(); n != 0 || inner.IsRunning(sessionName) {
 		t.Fatalf("CLI starts = %d running = %v, want nothing started", n, inner.IsRunning(sessionName))

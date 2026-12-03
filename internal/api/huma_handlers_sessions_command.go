@@ -1502,9 +1502,32 @@ func (s *Server) wakeSessionOp(ctx context.Context, target, key string) (syncAns
 		return syncAnswer{}, err
 	}
 
-	id, err := s.resolveSessionIDMaterializingNamedWithContext(ctx, store, target)
+	refuser, _ := s.state.(WakeSuspensionRefuser)
+	opts := apiSessionResolveOptions{materialize: true}
+	if refuser != nil {
+		opts.beforeNamed = func(agent *config.Agent) error {
+			if why := refuser.WakeSuspensionRefusal(session.Info{Template: agent.QualifiedName()}); why != "" {
+				return &wakeWillNotStartError{message: why}
+			}
+			return nil
+		}
+	}
+	id, err := s.resolveSessionTargetIDWithContext(ctx, store, target, opts)
 	if err != nil {
+		var refused *wakeWillNotStartError
+		if errors.As(err, &refused) {
+			return syncAnswer{}, wakeHTTPError(target, err)
+		}
 		return syncAnswer{}, humaResolveError(err)
+	}
+	if refuser != nil {
+		if info, row, err := session.NewStore(store).GetPersistedResponse(id); err == nil {
+			if _, conflict := session.LifecycleWakeConflictState(row.Status, row.Metadata); !conflict {
+				if why := refuser.WakeSuspensionRefusal(info); why != "" {
+					return syncAnswer{}, apierr.WakeWillNotStart.Msg(why)
+				}
+			}
+		}
 	}
 	// A wake the controller will not act on because it skips the row's state
 	// is refused before anything is written, as a reset is: the wake's writes

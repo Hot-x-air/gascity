@@ -511,6 +511,26 @@ func TestDoSessionWake_NoRunnableTemplateAgeGate(t *testing.T) {
 	}
 }
 
+func TestDoSessionWake_SuspendedAgentLeavesPoolSeatHeld(t *testing.T) {
+	store := beads.NewMemStore()
+	row, err := store.Create(beads.Bead{Title: "dog-7", Type: session.BeadType, Metadata: map[string]string{
+		"template": "gastown.dog", "agent_name": "gastown.dog-7", "pool_slot": "7",
+		"session_name": "dog-7", "state": "suspended", "sleep_intent": "user-hold", "sleep_reason": "idle",
+		"held_until": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	deps := sessionWakeDeps{store: store, cfg: &config.City{Agents: []config.Agent{{Name: "dog", BindingName: "gastown", Suspended: true}}}, now: time.Now}
+	if code := doSessionWake(row.ID, &stdout, &stderr, false, deps); code != 1 || !strings.Contains(stderr.String(), `agent "gastown.dog" is suspended`) || strings.Contains(stderr.String(), "wake recorded") {
+		t.Fatalf("wake = %d; stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+	if got, err := store.Get(row.ID); err != nil || got.Status != row.Status || !maps.Equal(got.Metadata, row.Metadata) {
+		t.Fatalf("refused wake changed the session: status=%q metadata=%v err=%v", got.Status, got.Metadata, err)
+	}
+}
+
 // TestDoSessionWake_SuspendedRigRejectsWake pins the fix for gastownhall/gascity#5785:
 // waking a session whose owning rig is suspended must fail loudly with a
 // rig-resume hint instead of printing the generic "wake requested" success
@@ -669,6 +689,9 @@ func TestDoSessionWake_SuspendedRigRejectsWake(t *testing.T) {
 				}
 				if got := stdout.String(); strings.Contains(got, "wake requested") {
 					t.Fatalf("stdout = %q, must not report success for a dropped wake", got)
+				}
+				if got, err := store.Get(sessionBead.ID); err != nil || got.Status != sessionBead.Status || !maps.Equal(got.Metadata, sessionBead.Metadata) {
+					t.Fatalf("refused rig wake changed the session: status=%q metadata=%v err=%v", got.Status, got.Metadata, err)
 				}
 				return
 			}
@@ -1144,19 +1167,6 @@ func TestDoSessionWake_RefusedWakeWithFailedPokePromisesNoStart(t *testing.T) {
 			},
 			wantRefuse: "cannot complete now",
 		},
-		{
-			name: "suspended rig",
-			meta: map[string]string{
-				"session_name": "s-gc-frontend-worker",
-				"template":     "frontend/worker",
-				"state":        string(session.StateAsleep),
-			},
-			cfg: &config.City{
-				Agents: []config.Agent{{Name: "worker", Dir: "frontend"}},
-				Rigs:   []config.Rig{{Name: "frontend", SuspendedOnStart: true}},
-			},
-			wantRefuse: "it will not start",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := beads.NewMemStore()
@@ -1200,12 +1210,8 @@ func TestDoSessionWake_RefusedWakeWithFailedPokePromisesNoStart(t *testing.T) {
 	}
 }
 
-// TestDoSessionWake_RefusedWakeOfAPendingSuspendPromisesNoRunningRuntime: a
-// wake that cancels a managed suspend whose drain is still pending, and is
-// then refused as one that will not start (a suspended rig), says it canceled
-// the suspend and does not say the runtime keeps running: under that gate
-// the controller stops it.
-func TestDoSessionWake_RefusedWakeOfAPendingSuspendPromisesNoRunningRuntime(t *testing.T) {
+// A refused wake must not cancel an operator suspend that is still draining.
+func TestDoSessionWake_RefusedWakeLeavesPendingSuspendIntact(t *testing.T) {
 	const name = "s-gc-frontend-worker"
 	store := beads.NewMemStore()
 	b, err := store.Create(beads.Bead{
@@ -1243,14 +1249,11 @@ func TestDoSessionWake_RefusedWakeOfAPendingSuspendPromisesNoRunningRuntime(t *t
 	if code := doSessionWake(b.ID, &stdout, &stderr, false, deps); code != 1 {
 		t.Fatalf("doSessionWake() = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	errText := stderr.String()
-	for _, want := range []string{"it will not start", "this wake canceled the pending suspend\n"} {
-		if !strings.Contains(errText, want) {
-			t.Fatalf("stderr = %q, want it to contain %q", errText, want)
-		}
+	if got := stderr.String(); !strings.Contains(got, `rig "frontend" is suspended`) || strings.Contains(got, "canceled") {
+		t.Fatalf("unexpected refusal: %s", got)
 	}
-	if strings.Contains(errText, "keeps running") {
-		t.Fatalf("stderr = %q, want no promise that the runtime keeps running for a refused wake", errText)
+	if got, err := store.Get(b.ID); err != nil || !maps.Equal(got.Metadata, b.Metadata) {
+		t.Fatalf("refused wake changed the pending suspend: %v, %v", got.Metadata, err)
 	}
 }
 

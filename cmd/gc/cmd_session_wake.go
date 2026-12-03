@@ -303,12 +303,22 @@ var errWakeNotAdmitted = errors.New("wake not admitted")
 // (refuseClosedWakeTarget).
 func admitWake(op *cliOp, deps sessionWakeDeps, sessStore beads.Store, target string) (string, cliOpStart, error) {
 	admitted, start := "", cliOpStart(0)
-	id, err := resolveSessionIDMaterializingNamedBeforeReopen(deps.cityPath, deps.cfg, sessStore, target, func(closedID string) error {
-		admitted, start = closedID, op.retarget(closedID)
-		if start != cliOpExecute {
-			return errWakeNotAdmitted
-		}
-		return nil
+	id, err := resolveSessionIDWithOptions(deps.cityPath, deps.cfg, sessStore, target, namedSessionResolveOptions{
+		materialize: true,
+		observeOnly: true,
+		beforeNamed: func(agent *config.Agent) error {
+			if why := wakeSuspensionRefusal(deps.cfg, deps.cityPath, agent); why != "" {
+				return errors.New(why)
+			}
+			return nil
+		},
+		beforeReopen: func(closedID string) error {
+			admitted, start = closedID, op.retarget(closedID)
+			if start != cliOpExecute {
+				return errWakeNotAdmitted
+			}
+			return nil
+		},
 	})
 	switch {
 	case errors.Is(err, errWakeNotAdmitted):
@@ -323,6 +333,13 @@ func admitWake(op *cliOp, deps sessionWakeDeps, sessStore beads.Store, target st
 	}
 	if err := refuseUnknownStateWakeTarget(sessionFrontDoor(sessStore), id); err != nil {
 		return "", 0, err
+	}
+	if info, row, err := sessionFrontDoor(sessStore).GetPersistedResponse(id); err == nil {
+		if _, conflict := session.LifecycleWakeConflictState(row.Status, row.Metadata); !conflict {
+			if why := wakeSuspensionRefusal(deps.cfg, deps.cityPath, sessionWakeResolveAgentInfo(info, deps.cfg)); why != "" {
+				return "", 0, errors.New(why)
+			}
+		}
 	}
 	return id, op.retarget(id), nil
 }

@@ -65,6 +65,7 @@ func apiSessionTargetRejectedByConfig(identifier string) error {
 type apiSessionResolveOptions struct {
 	allowClosed bool
 	materialize bool
+	beforeNamed func(*config.Agent) error
 }
 
 type apiNamedSessionSpec = session.NamedSessionSpec
@@ -390,6 +391,11 @@ func (s *Server) resolveConfiguredNamedSessionIDWithContext(ctx context.Context,
 	}
 	if !ok {
 		return "", false, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+	}
+	if opts.beforeNamed != nil {
+		if err := opts.beforeNamed(spec.Agent); err != nil {
+			return "", true, err
+		}
 	}
 	lookup, err := session.LookupConfiguredNamedSession(store, spec)
 	if err != nil {
