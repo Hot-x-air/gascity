@@ -1314,7 +1314,13 @@ func TestDoSlingNudgePoolUsesCityStoreForSessionBeads(t *testing.T) {
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
 	deps.CityPath = t.TempDir()
-	writeSlingTestCity(t, deps.CityPath, "[workspace]\nname = \"test-city\"\n")
+	// The nudge queue opens its own store, not the mocked session store.
+	writeSlingTestCity(t, deps.CityPath, `[workspace]
+name = "test-city"
+
+[beads]
+provider = "file"
+`)
 	cityStore := beads.NewMemStore()
 	if _, err := cityStore.Create(beads.Bead{
 		Title:  "gascity/workflows.codex-max-8",
