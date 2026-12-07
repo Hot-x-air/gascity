@@ -43,6 +43,45 @@ func TestBuildLaunchCommandUnsetsColorKillersForInteractiveExecutables(t *testin
 	}
 }
 
+// TestBuildLaunchCommandPiNoneModeKeepsArgvShort pins the ga-v1q4 proof at the
+// argv-construction layer: the pi profile now launches with PromptMode "none",
+// so planStartupPrompt leaves PromptSuffix empty and buildLaunchCommand returns
+// just the provider command. Before the fix the whole rendered role prompt
+// (~50 KB for a dog) was quoted onto this line, so every `ps -eo args` printed
+// it, /proc exposed it to any local user, and a long role pushed toward
+// ARG_MAX. An empty PromptSuffix must therefore produce a command line that
+// carries no prompt bytes at all.
+func TestBuildLaunchCommandPiNoneModeKeepsArgvShort(t *testing.T) {
+	// The command a "none"-mode pi launch builds: no PromptSuffix, no PromptFlag.
+	got, promptFile, err := buildLaunchCommand("dog", runtime.Config{
+		Command: "pi -e .pi/extensions/gc-hooks.js",
+	})
+	if err != nil {
+		t.Fatalf("buildLaunchCommand: %v", err)
+	}
+	if promptFile != "" {
+		t.Fatalf("promptFile = %q, want empty: a none-mode launch writes no prompt temp file", promptFile)
+	}
+	if !strings.Contains(got, "pi -e") {
+		t.Fatalf("command = %q, want it to keep the pi invocation", got)
+	}
+	if strings.Contains(got, "Role:") || strings.Contains(got, "sh -c") {
+		t.Fatalf("command = %q, want no prompt content and no prompt temp-file expansion on the argv line", got)
+	}
+	// Contrast: the same command with an argv prompt (the old "arg" mode) does
+	// carry the prompt bytes, which is exactly what leaked to ps and /proc.
+	withPrompt, _, err := buildLaunchCommand("dog", runtime.Config{
+		Command:      "pi -e .pi/extensions/gc-hooks.js",
+		PromptSuffix: "Role: you are a dog",
+	})
+	if err != nil {
+		t.Fatalf("buildLaunchCommand (arg mode): %v", err)
+	}
+	if !strings.Contains(withPrompt, "Role: you are a dog") {
+		t.Fatalf("arg-mode command = %q, want it to carry the prompt (the leak being fixed)", withPrompt)
+	}
+}
+
 func TestBuildLaunchCommandColorWrapsLongPromptCommand(t *testing.T) {
 	got, promptFile, err := buildLaunchCommand("worker", runtime.Config{
 		Command:      "/opt/bin/claude",
