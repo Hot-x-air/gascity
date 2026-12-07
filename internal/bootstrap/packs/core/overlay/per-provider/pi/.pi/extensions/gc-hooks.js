@@ -28,6 +28,55 @@ let mirrorTempCounter = 0;
 // archives it once the write succeeds) without ever delivering it.
 let pendingPrimeContext = "";
 
+// Loop guard: a dog that repeats one identical tool call in a row is stuck in a
+// cycle (ga-v1q4: dog-7 re-ran the same `ps -eo args` ~40 times in 4 minutes,
+// hit the output cap, compacted twice and died). Track the signature of each
+// tool call — name plus a stable form of its arguments — and once the same
+// signature repeats LOOP_GUARD_MAX times consecutively, block the call and tell
+// the model to change approach instead of silently letting it burn the turn.
+// A different tool call resets the streak, so legitimate repetition separated by
+// other work is never penalized. State lives in the extension closure, so it is
+// per loaded session and resets when the session reloads.
+const LOOP_GUARD_MAX = 3;
+let loopGuardLastSignature = "";
+let loopGuardStreak = 0;
+
+function loopGuardSignature(toolName, input) {
+  try {
+    return `${toolName}|${JSON.stringify(input ?? {})}`;
+  } catch {
+    // Non-serializable input: fall back to the tool name alone so the guard
+    // still bounds a bare-name cycle without ever throwing out of the hook.
+    return `${toolName}|<unserializable>`;
+  }
+}
+
+function checkLoopGuard(toolName, input) {
+  const signature = loopGuardSignature(toolName, input);
+  if (signature === loopGuardLastSignature) {
+    loopGuardStreak += 1;
+  } else {
+    loopGuardLastSignature = signature;
+    loopGuardStreak = 1;
+  }
+  if (loopGuardStreak < LOOP_GUARD_MAX) {
+    return undefined;
+  }
+  // Reset so the next distinct call, or a deliberate retry after changing
+  // approach, starts a fresh streak rather than tripping on every call.
+  loopGuardStreak = 0;
+  loopGuardLastSignature = "";
+  return {
+    block: true,
+    reason:
+      `gc loop guard: ${toolName} was called with identical arguments ` +
+      `${LOOP_GUARD_MAX} times in a row. This call is blocked. The repetition ` +
+      `is not producing new information — change approach: read a different ` +
+      `input, narrow the query, use a different tool, or report the blocker ` +
+      `and stop rather than repeating the same call.`,
+  };
+}
+
 function run(args, cwd, extraEnv = {}) {
   try {
     return execFileSync(GC_BIN, args, {
@@ -192,6 +241,10 @@ module.exports = function gascityPiExtension(pi) {
     }
   });
 
+  pi.on("tool_call", (event) => {
+    return checkLoopGuard(event.toolName, event.input);
+  });
+
   pi.on("message_end", (_event, ctx) => {
     mirrorTranscript(ctx);
   });
@@ -203,4 +256,15 @@ module.exports = function gascityPiExtension(pi) {
   pi.on("session_shutdown", (_event, ctx) => {
     mirrorTranscript(ctx);
   });
+};
+
+// Exported for tests: drive checkLoopGuard directly and reset its streak
+// between cases without loading a fresh module instance.
+module.exports._loopGuard = {
+  check: checkLoopGuard,
+  reset() {
+    loopGuardLastSignature = "";
+    loopGuardStreak = 0;
+  },
+  max: LOOP_GUARD_MAX,
 };
