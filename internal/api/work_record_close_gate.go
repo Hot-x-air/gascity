@@ -108,6 +108,16 @@ func (s *Server) gateWorkRecordClose(ctx context.Context, st storeref.Stores, id
 		}
 		return workRecordCommitReachable(ctx, repoDir, commit, branch)
 	})
+	// The PR-merged clause (gc-snsf.55): a shipped bead that names a pr_url must
+	// point at a MERGED pull request. Appended to the same violation list so it
+	// is logged warn-only and blocks only under GC_WORK_RECORD_ENFORCE, exactly
+	// like the reachability clause above. Fail-closed: an unanswered probe is a
+	// violation naming the error, so the worker leaves the bead open rather than
+	// closing on an unverifiable PR. ctx bounds the gh subprocess so a client
+	// that hangs up stops the probe.
+	violations = append(violations, workrecord.PRMergedOnClose(prospective, func(prURL string) (bool, error) {
+		return workrecord.PRMergedContext(ctx, prURL)
+	})...)
 
 	enforce := workrecord.EnforceEnabled()
 	mode := "warn-only"

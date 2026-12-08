@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "format.go",
         "gate.go",
+        "pr_merge.go",
         "repo_dir.go",
         "workrecord.go",
     ],
@@ -22,6 +23,7 @@ go_test(
     srcs = [
         "format_test.go",
         "gate_test.go",
+        "pr_merge_test.go",
         "repo_dir_test.go",
         "testenv_import_test.go",
         "workrecord_test.go",
