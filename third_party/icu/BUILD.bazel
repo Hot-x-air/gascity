@@ -14,5 +14,4 @@ sh_test(
     srcs = ["copied_binary_starts_test.sh"],
     args = ["$(rootpath //cmd/gc)"],
     data = ["//cmd/gc"],
-
 )
