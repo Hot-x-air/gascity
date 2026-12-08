@@ -11,12 +11,13 @@
 //   session_start    → gc prime --hook (load context side effects)
 //   session_compact  → gc prime --hook + gc handoff --auto "context cycle"
 //   before_agent_start → gc hook --inject + queued nudges + unread mail
+//                        (+ the pre-model claim step, when GC_PRE_MODEL_CLAIM=1)
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const GC_PI_HOOK_VERSION = 10;
+const GC_PI_HOOK_VERSION = 11;
 // Managed sessions supply the authoritative binary and PATH. Do not prepend
 // ambient host locations here: gc's descendants must inherit the same runtime.
 const GC_BIN = process.env.GC_BIN || "gc";
@@ -40,6 +41,76 @@ let pendingPrimeContext = "";
 const LOOP_GUARD_MAX = 3;
 let loopGuardLastSignature = "";
 let loopGuardStreak = 0;
+
+// Pre-model claim step (gc-snsf.4): a session whose environment sets
+// GC_PRE_MODEL_CLAIM=1 runs `gc hook --claim --drain-ack --json` before every
+// model turn and hands the model the claimed ticket (or the drain result)
+// instead of making the model execute the claim procedure itself. Weak and
+// slow models cannot reliably run the multi-command claim recipe inside the
+// claim deadline; the claim is deterministic, so the session does it.
+// Re-claiming in-progress work each turn is the turn-bound claim protocol:
+// it returns reason=existing_assignment for the session's own ticket and
+// surfaces a reassignment or release on the next turn instead of letting the
+// model work on a stale ticket. Read once at module load: the pane's
+// environment is fixed for the session's lifetime.
+const preModelClaimEnabled = process.env.GC_PRE_MODEL_CLAIM === "1";
+
+function preModelClaimBlock(raw) {
+  // Parse the first non-empty line as the hook's JSON result; anything else
+  // is a failure shape and the model falls back to the one-line claim itself.
+  const lines = String(raw || "").split("\n").map((line) => line.trim());
+  const jsonLine = lines.find((line) => line.startsWith("{")) || "";
+  let result = null;
+  if (jsonLine) {
+    try {
+      result = JSON.parse(jsonLine);
+    } catch {
+      result = null;
+    }
+  }
+  if (!result || result.ok === false && result.action !== "drain") {
+    return (
+      "PRE-MODEL CLAIM: the pre-model claim step got no usable result. " +
+      "Run `gc hook --claim --drain-ack --json` yourself, once. An error is " +
+      "not an empty queue: report a failure instead of substituting bead " +
+      "lists, ready queries or manual claims."
+    );
+  }
+  if (result.action === "drain") {
+    const acked = result.drain_acknowledged ? "true" : "false";
+    return (
+      "PRE-MODEL CLAIM: no claimable work " +
+      `(${result.reason || "drain"}); drain_acknowledged=${acked}. ` +
+      (acked === "true"
+        ? "End the turn without claiming work."
+        : "The drain was not acknowledged: report the result, do not claim different work this turn.")
+    );
+  }
+  if (result.action === "work") {
+    const where = result.work_dir
+      ? ` Work dir ${result.work_dir}${result.work_branch ? `, branch ${result.work_branch}` : ""}.`
+      : "";
+    return (
+      "PRE-MODEL CLAIM: this session claimed bead " +
+      `${result.bead_id || "(unspecified)"} ` +
+      `(${result.reason || "claimed"}).` +
+      where +
+      " This is your ticket: read it with `gc bd show " +
+      String(result.bead_id || "<bead_id>") + " --json` and execute it. " +
+      "Do not run your own work queries and do not claim other work in this turn."
+    );
+  }
+  // Unknown action shape: treat as failure so the model claims itself.
+  return (
+    "PRE-MODEL CLAIM: the pre-model claim step returned an unrecognized " +
+    `result (action=${result.action || "?"}). Run ` +
+    "`gc hook --claim --drain-ack --json` yourself, once."
+  );
+}
+
+function preModelClaim(cwd) {
+  return preModelClaimBlock(run(["hook", "--claim", "--drain-ack", "--json"], cwd));
+}
 
 function loopGuardSignature(toolName, input) {
   try {
@@ -235,7 +306,8 @@ module.exports = function gascityPiExtension(pi) {
     const work = run(["hook", "--inject"], ctx.cwd);
     const nudges = run(["nudge", "drain", "--inject"], ctx.cwd);
     const mail = run(["mail", "check", "--inject"], ctx.cwd);
-    const systemPrompt = appendSystemPrompt(event.systemPrompt, [prime, work, nudges, mail]);
+    const claim = preModelClaimEnabled ? preModelClaim(ctx.cwd) : "";
+    const systemPrompt = appendSystemPrompt(event.systemPrompt, [prime, work, claim, nudges, mail]);
     if (systemPrompt !== event.systemPrompt) {
       return { systemPrompt };
     }
@@ -267,4 +339,9 @@ module.exports._loopGuard = {
     loopGuardStreak = 0;
   },
   max: LOOP_GUARD_MAX,
+};
+
+// Exported for tests: drive preModelClaimBlock directly without executing gc.
+module.exports._preModelClaim = {
+  block: preModelClaimBlock,
 };

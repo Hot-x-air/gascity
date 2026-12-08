@@ -34,7 +34,7 @@ var configFS embed.FS
 var supported = []string{"claude", "codex", "gemini", "antigravity", "kiro", "opencode", "mimocode", "groq", "cerebras", "copilot", "cursor", "pi", "omp", "kimi"}
 
 const (
-	managedPiHookVersion       = 10
+	managedPiHookVersion       = 11
 	managedOpenCodeHookVersion = 8
 	managedMimoCodeHookVersion = 4
 	managedOmpHookVersion      = 3
@@ -486,7 +486,10 @@ func piHookNeedsUpgrade(existing []byte) bool {
 		!hookContains(src, "GC_HOOK_EVENT_NAME") ||
 		!hookContains(src, "pendingPrimeContext") ||
 		!hookContains(src, `process.env.GC_BIN || "gc"`) ||
-		!hookContains(src, `stdio: ["ignore", "pipe", "inherit"]`) {
+		!hookContains(src, `stdio: ["ignore", "pipe", "inherit"]`) ||
+		// Pre-model claim step (gc-snsf.4): gated by GC_PRE_MODEL_CLAIM so a
+		// session runs the deterministic claim before the first model turn.
+		!hookContains(src, "GC_PRE_MODEL_CLAIM") {
 		return true
 	}
 	for _, marker := range []string{

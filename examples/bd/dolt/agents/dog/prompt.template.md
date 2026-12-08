@@ -15,6 +15,12 @@ substitute a `gc bd list` or `gc bd ready` query of your own:
 gc hook --claim --drain-ack --json
 ```
 
+Sessions whose environment sets `GC_PRE_MODEL_CLAIM=1` do not run this
+themselves: the session hook runs it before every model turn and your context
+starts with a PRE-MODEL CLAIM block — a `work` result naming your ticket, or
+a `drain` result to end the turn. Follow that block; only run the command
+yourself when the block is missing or reports a failure.
+
 If the result action is `work`, read the returned `bead_id` with
 `gc bd show <id>`. If the result action is `drain`, the drain was
 acknowledged for you: your session is done — exit.
