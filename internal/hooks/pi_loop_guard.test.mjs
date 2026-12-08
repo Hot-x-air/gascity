@@ -12,6 +12,8 @@
 
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -30,6 +32,13 @@ const hookSource = path.resolve(
   "extensions",
   "gc-hooks.js",
 );
+
+// The hook reads GC_BIN once at load and calls gc from before_agent_start, so
+// point it at a gc that does nothing before importing.
+const fakeGcDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-loop-guard-"));
+const fakeGc = path.join(fakeGcDir, "gc");
+fs.writeFileSync(fakeGc, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+process.env.GC_BIN = fakeGc;
 
 const { default: gascityPiExtension, _loopGuard } = await import(
   pathToFileURL(hookSource).href
@@ -111,6 +120,34 @@ describe("pi gc-hooks loop guard", () => {
     for (let i = 1; i < _loopGuard.max; i++) _loopGuard.check("bash", { command: "ps" });
     assert.ok(_loopGuard.check("bash", { command: "ps" })?.block);
     assert.equal(_loopGuard.check("bash", { command: "ps -e" }), undefined);
+  });
+
+  it("lets the graph worker's four-call re-check run (graph-worker.md, Re-checking Before Drain)", () => {
+    // After closing a bead the worker runs `gc hook --claim --json` and then
+    // re-checks up to three more times, each the same call in its own tool call.
+    for (let i = 1; i <= 4; i++) {
+      assert.equal(
+        _loopGuard.check("bash", { command: "gc hook --claim --json" }),
+        undefined,
+        `re-check call ${i} of 4 must run`,
+      );
+    }
+  });
+
+  it("a new agent run clears a tripped streak", () => {
+    const handlers = {};
+    gascityPiExtension({
+      on(name, fn) {
+        handlers[name] = fn;
+      },
+    });
+    const claim = () =>
+      handlers.tool_call({ toolName: "bash", input: { command: "gc hook --claim --json" } });
+    for (let i = 1; i < _loopGuard.max; i++) assert.equal(claim(), undefined);
+    assert.ok(claim()?.block, "the streak trips inside one run");
+    // A later wake ("check for assigned work") starts a new run.
+    handlers.before_agent_start({ systemPrompt: "base" }, { cwd: fakeGcDir });
+    assert.equal(claim(), undefined, "the first call of a new run must run");
   });
 
   it("handles non-serializable input without throwing", () => {

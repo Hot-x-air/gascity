@@ -36,12 +36,19 @@ let pendingPrimeContext = "";
 // the model to change approach instead of silently letting it burn the turn.
 // Every further identical call stays blocked: only a different tool call or
 // different arguments reset the streak, so legitimate repetition separated by
-// other work is never penalized while a stuck loop cannot resume. State lives
-// in the extension closure, so it is per loaded session and resets when the
-// session reloads.
-const LOOP_GUARD_MAX = 3;
+// other work is never penalized while a stuck loop cannot resume. The streak
+// also resets when a new agent run starts (before_agent_start), so a call that
+// each wake repeats once is never blocked. The cap sits above the core
+// graph-worker prompt's own re-check, which runs `gc hook --claim --json` up to
+// four times in a row (graph-worker.md, Re-checking Before Drain).
+const LOOP_GUARD_MAX = 5;
 let loopGuardLastSignature = "";
 let loopGuardStreak = 0;
+
+function resetLoopGuard() {
+  loopGuardLastSignature = "";
+  loopGuardStreak = 0;
+}
 
 function loopGuardSignature(toolName, input) {
   try {
@@ -230,6 +237,7 @@ module.exports = function gascityPiExtension(pi) {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
+    resetLoopGuard();
     const prime = pendingPrimeContext;
     pendingPrimeContext = "";
     const work = run(["hook", "--inject"], ctx.cwd);
@@ -262,9 +270,6 @@ module.exports = function gascityPiExtension(pi) {
 // between cases without loading a fresh module instance.
 module.exports._loopGuard = {
   check: checkLoopGuard,
-  reset() {
-    loopGuardLastSignature = "";
-    loopGuardStreak = 0;
-  },
+  reset: resetLoopGuard,
   max: LOOP_GUARD_MAX,
 };
