@@ -8,9 +8,10 @@ import (
 	"testing"
 )
 
-// TestProviderPluginNodeSuite executes opencode_plugin.test.mjs under node so
-// the embedded OpenCode and MiMo Code plugins are exercised as the provider
-// loads them, not just string-matched. The suite drives a fake gc through
+// TestProviderPluginNodeSuite executes opencode_plugin.test.mjs and
+// pi_loop_guard.test.mjs in one node run, so the embedded OpenCode and MiMo
+// Code plugins and the Pi extension's tool-call loop guard are exercised as the
+// provider loads them, not just string-matched. The suite drives a fake gc through
 // GC_BIN and pins the system-prompt shape the transform produces: the cached
 // prime stays attached to system[0] ahead of the provider's own text, and the
 // per-turn clock, nudge and mail lines trail every stable entry so the
@@ -24,12 +25,16 @@ func TestProviderPluginNodeSuite(t *testing.T) {
 	if err != nil {
 		t.Skip("node not installed; cannot execute the provider plugins")
 	}
-	suite, err := filepath.Abs("opencode_plugin.test.mjs")
-	if err != nil {
-		t.Fatalf("resolving suite path: %v", err)
+	args := []string{"--test"}
+	for _, name := range []string{"opencode_plugin.test.mjs", "pi_loop_guard.test.mjs"} {
+		suite, err := filepath.Abs(name)
+		if err != nil {
+			t.Fatalf("resolving suite path: %v", err)
+		}
+		args = append(args, suite)
 	}
 
-	cmd := exec.Command(nodeBin, "--test", suite)
+	cmd := exec.Command(nodeBin, args...)
 	// Hermetic env: the suite sets GC_BIN itself; nothing else from the
 	// developer's shell may leak into the plugin's child processes.
 	cmd.Env = []string{
@@ -39,6 +44,6 @@ func TestProviderPluginNodeSuite(t *testing.T) {
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("node --test %s: %v\noutput:\n%s", suite, err, out)
+		t.Fatalf("node %v: %v\noutput:\n%s", args, err, out)
 	}
 }

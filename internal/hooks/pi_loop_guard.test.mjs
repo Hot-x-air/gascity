@@ -1,7 +1,7 @@
 // Behavioral tests for the pi gc-hooks.js tool-call loop guard.
 //
 // Run directly with `node --test internal/hooks/pi_loop_guard.test.mjs`;
-// TestPiLoopGuardNodeSuite (pi_loop_guard_node_test.go) runs the same file
+// TestProviderPluginNodeSuite (plugin_node_test.go) runs the same file
 // under `go test ./internal/hooks` whenever node is on PATH.
 //
 // The guard stops a stuck agent from repeating one identical tool call
@@ -79,13 +79,38 @@ describe("pi gc-hooks loop guard", () => {
     );
   });
 
-  it("blocks again on a fresh streak after tripping, not on every call", () => {
-    const call = () => _loopGuard.check("bash", { command: "ps" });
-    for (let i = 1; i < _loopGuard.max; i++) assert.equal(call(), undefined);
-    assert.ok(call()?.block, "first trip blocks");
-    // The guard resets after tripping, so a single further identical call is
-    // the start of a new streak and runs rather than hard-blocking forever.
-    assert.equal(call(), undefined, "after a trip the streak restarts");
+  it("keeps blocking an identical run after tripping (ga-v1q4: 40 identical calls)", () => {
+    const call = () => _loopGuard.check("bash", { command: "ps -eo args" });
+    let allowed = 0;
+    let blocked = 0;
+    for (let i = 0; i < 40; i++) {
+      if (call()?.block) blocked += 1;
+      else allowed += 1;
+    }
+    // Only the calls before the cap run; a block must not restart the streak,
+    // or the loop resumes and runs two of every three attempts.
+    assert.equal(allowed, _loopGuard.max - 1, "only the calls before the cap run");
+    assert.equal(blocked, 40 - (_loopGuard.max - 1), "every call from the cap on is blocked");
+  });
+
+  it("recovers after a distinct call once the guard has tripped", () => {
+    const ps = () => _loopGuard.check("bash", { command: "ps" });
+    for (let i = 1; i < _loopGuard.max; i++) assert.equal(ps(), undefined);
+    assert.ok(ps()?.block, "first trip blocks");
+    assert.ok(ps()?.block, "the same call stays blocked");
+    assert.equal(_loopGuard.check("read", { path: "/tmp/x" }), undefined, "a different call runs");
+    assert.equal(ps(), undefined, "after a different call the old call starts a fresh streak");
+    assert.equal(
+      _loopGuard.check("bash", { command: "ps" }),
+      undefined,
+      "the second call of the fresh streak still runs",
+    );
+  });
+
+  it("recovers when only the arguments change once the guard has tripped", () => {
+    for (let i = 1; i < _loopGuard.max; i++) _loopGuard.check("bash", { command: "ps" });
+    assert.ok(_loopGuard.check("bash", { command: "ps" })?.block);
+    assert.equal(_loopGuard.check("bash", { command: "ps -e" }), undefined);
   });
 
   it("handles non-serializable input without throwing", () => {

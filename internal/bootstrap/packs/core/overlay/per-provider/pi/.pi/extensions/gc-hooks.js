@@ -16,7 +16,7 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const GC_PI_HOOK_VERSION = 10;
+const GC_PI_HOOK_VERSION = 11;
 // Managed sessions supply the authoritative binary and PATH. Do not prepend
 // ambient host locations here: gc's descendants must inherit the same runtime.
 const GC_BIN = process.env.GC_BIN || "gc";
@@ -34,9 +34,11 @@ let pendingPrimeContext = "";
 // tool call — name plus a stable form of its arguments — and once the same
 // signature repeats LOOP_GUARD_MAX times consecutively, block the call and tell
 // the model to change approach instead of silently letting it burn the turn.
-// A different tool call resets the streak, so legitimate repetition separated by
-// other work is never penalized. State lives in the extension closure, so it is
-// per loaded session and resets when the session reloads.
+// Every further identical call stays blocked: only a different tool call or
+// different arguments reset the streak, so legitimate repetition separated by
+// other work is never penalized while a stuck loop cannot resume. State lives
+// in the extension closure, so it is per loaded session and resets when the
+// session reloads.
 const LOOP_GUARD_MAX = 3;
 let loopGuardLastSignature = "";
 let loopGuardStreak = 0;
@@ -62,10 +64,8 @@ function checkLoopGuard(toolName, input) {
   if (loopGuardStreak < LOOP_GUARD_MAX) {
     return undefined;
   }
-  // Reset so the next distinct call, or a deliberate retry after changing
-  // approach, starts a fresh streak rather than tripping on every call.
-  loopGuardStreak = 0;
-  loopGuardLastSignature = "";
+  // No reset here: the signature and streak stay at the cap, so the same call
+  // keeps being blocked until the model changes the tool or its arguments.
   return {
     block: true,
     reason:
