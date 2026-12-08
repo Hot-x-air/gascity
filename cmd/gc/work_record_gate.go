@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -329,6 +330,14 @@ func evaluateWorkRecordCloseGate(bdArgs []string, store beads.Store, preFetched 
 			if unverified {
 				fmt.Fprintf(stderr, "gc bd: work-record gate (%s): close of %s: %s\n", mode, id, workrecord.ReachabilityUnverifiedNote) //nolint:errcheck // best-effort stderr
 			}
+			// The PR-merged clause (gc-snsf.55): a shipped bead that names a
+			// pr_url must point at a MERGED pull request. Appended to the same
+			// violation list so it is logged warn-only and blocks only under
+			// GC_WORK_RECORD_ENFORCE, exactly like the reachability clause above.
+			// Fail-closed: an unanswered probe is a violation naming the error.
+			violations = append(violations, workrecord.PRMergedOnClose(bead, func(prURL string) (bool, error) {
+				return workrecord.PRMergedContext(context.Background(), prURL)
+			})...)
 		}
 		for _, v := range violations {
 			fmt.Fprintf(stderr, "gc bd: work-record gate (%s): close of %s: %s\n", mode, id, v) //nolint:errcheck // best-effort stderr
