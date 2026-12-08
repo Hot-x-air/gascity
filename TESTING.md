@@ -837,17 +837,20 @@ executed tests use the pinned test `PATH`, so Go must be at `/usr/local/go`
 `--test_env=PATH` in `.bazelrc.local` works but gives your machine its own
 action keys, so nothing CI ran is a hit.
 
-**Hosts that cannot load the pinned ICU runtime.** Bazel-built test binaries
-load the ICU 74 runtime (`libicui18n.so.74`, `libicuuc.so.74`,
-`libicudata.so.74`) that `MODULE.bazel`'s pinned sysroot ships. They now carry
-it in their runfiles, with an rpath to it (`//third_party/icu`, patched into
-Dolt's go-icu-regex), and lld runs with its own pinned libxml2 and ICU
-(`third_party/cc_toolchain/llvm_dist.bzl`), so a locally executed test starts
-on a Linux x86_64 host with only a newer ICU or libxml2 (Fedora with ICU 77,
-Ubuntu 26.04, Arch, CachyOS). The hooks' probe below predates that and still
-sends such a host to the go twin; `GC_PREPUSH_SUITE=cache` and
-`GC_PRECOMMIT_DOCS=bazel` run the Bazel suite there.
-Before the runfiles carried ICU 74, such a host failed every locally executed
+**Hosts that cannot load the pinned ICU runtime.** Bazel-built binaries on
+Linux x86_64 link ICU 74 statically from the archives in `MODULE.bazel`'s
+pinned sysroot (`third_party/patches/go_icu_regex_static.patch`, patched into
+Dolt's go-icu-regex), so they load no ICU at run time, and a copy outside the
+runfiles starts too (testscript copies the `cmd/gc` test binary to
+`$TMPDIR/testscript-main*/bin` as `gc` and `bd`;
+`//third_party/icu:copied_binary_starts_test` runs such a copy). lld runs
+with its own pinned libxml2 and ICU (`third_party/cc_toolchain/llvm_dist.bzl`).
+So a locally executed test starts on a Linux x86_64 host with only a newer ICU
+or libxml2 (Fedora with ICU 77, Ubuntu 26.04, Arch, CachyOS). The hooks' probe
+below predates that and still sends such a host to the go twin;
+`GC_PREPUSH_SUITE=cache` and `GC_PRECOMMIT_DOCS=bazel` run the Bazel suite
+there.
+Before the binaries carried ICU 74, such a host failed every locally executed
 test at startup, so the hooks do not launch Bazel there. Before choosing a local Bazel run they ask
 the loader itself (`.githooks/lib/local-runtime.sh`): it preloads the three
 sonames, plus a library that cannot exist, into `/usr/bin/true` and reads
