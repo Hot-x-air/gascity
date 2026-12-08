@@ -169,8 +169,10 @@ describe("pi gc-hooks pre-model claim gate", () => {
   });
 
   // Spawn the extension in a child so the module-level env gate loads with
-  // the chosen environment. The fake gc logs every `hook claim` call and
-  // answers it with a fixed claim result; the other commands it serves stay
+  // the chosen environment. The fake gc logs every exact
+  // `hook --claim --drain-ack --json` call and answers it with a fixed claim
+  // result (any other argv, such as `hook claim`, is not served, so a wrong
+  // command fails the test); the other commands it serves stay
   // silent, as the real ones do when there is nothing to deliver.
   function spawnPrompt({ enabled, beadId }) {
     const claimLog = path.join(tmp, `claim-log-${Math.random().toString(36).slice(2)}`);
@@ -179,8 +181,8 @@ describe("pi gc-hooks pre-model claim gate", () => {
     fs.writeFileSync(
       fakeGc,
       `#!/bin/sh
-case "$1 $2" in
-  "hook claim")
+case "$*" in
+  "hook --claim --drain-ack --json")
     printf '%s\\n' "claim" >> "${claimLog}"
     printf '%s' '${JSON.stringify({
       schema_version: "1",

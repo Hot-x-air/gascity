@@ -109,11 +109,7 @@ function preModelClaimBlock(raw) {
 }
 
 function preModelClaim(cwd) {
-  const raw = run(["hook", "claim", "--drain-ack", "--json"], cwd);
-  if (!raw) {
-    return preModelClaimBlock("");
-  }
-  return preModelClaimBlock(raw);
+  return preModelClaimBlock(run(["hook", "--claim", "--drain-ack", "--json"], cwd));
 }
 
 function loopGuardSignature(toolName, input) {
