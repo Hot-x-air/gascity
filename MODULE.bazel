@@ -155,6 +155,23 @@ llvm_dist(
     # 1.94 GB, and no single-threaded xz pass on every cold runner.
     sha256 = "de6147773999137b70ef3d7bd8ecb1e5b91f2a161d02fd09aec591b84516bec5",
     sliced = True,
+    # lld loads libxml2.so.2, which loads liblzma.so.5 and ICU 74 (the release
+    # was built on Ubuntu 24.04). Newer hosts (Ubuntu 26.04 runners, Arch and
+    # CachyOS) ship libxml2.so.16 and a newer ICU, so these come pinned from
+    # the same Ubuntu 24.04 archive as the sysroot; libc, libstdc++ and zlib,
+    # which clang loads as well, still come from the host.
+    ld_runtime_libs = [
+        "libicudata.so.74",
+        "libicuuc.so.74",
+        "liblzma.so.5",
+        "libxml2.so.2",
+    ],
+    ld_runtime_packages = {
+        "pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb": "c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8",
+        "pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3.9_amd64.deb": "6e578bc383096718c9eea8a76a3edfacfea06e525e1aa7a187ee41906436d94e",
+        "pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1ubuntu0.3_amd64.deb": "d2eabd41ca77d2c2dd9d5d4ef478cccb64ffde6279c47cf4699a857d46785a52",
+    },
+    ld_runtime_urls = NOBLE_DEB_URLS,
     stub_tools = [
         "clang-format",
         "clang-tidy",
@@ -201,6 +218,13 @@ llvm.toolchain_root(
 llvm.sysroot(
     name = "llvm_toolchain",
     label = "@cc_sysroot_noble_amd64//:sysroot",
+    targets = ["linux-x86_64"],
+)
+
+# lld and the pinned libraries bin/ld.lld runs it with (llvm_dist above).
+llvm.extra_linker_files(
+    name = "llvm_toolchain",
+    label = "@llvm_dist_linux_x86_64//:ld_runtime",
     targets = ["linux-x86_64"],
 )
 use_repo(llvm, "llvm_toolchain")
@@ -262,6 +286,15 @@ go_deps.module_override(
     patch_strip = 1,
     patches = ["//third_party/patches:dolt_go_serial.patch"],
     path = "github.com/dolthub/dolt/go",
+)
+
+# go-icu-regex links ICU 74 from the sysroot; its cdeps on //third_party/icu
+# ship those libraries in each binary's runfiles with an rpath to them, so
+# Bazel-built binaries start on hosts without ICU 74.
+go_deps.module_override(
+    patch_strip = 1,
+    patches = ["//third_party/patches:go_icu_regex_runtime.patch"],
+    path = "github.com/dolthub/go-icu-regex",
 )
 go_deps.module_override(
     patch_strip = 1,
