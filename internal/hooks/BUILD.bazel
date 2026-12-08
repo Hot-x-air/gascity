@@ -31,6 +31,8 @@ go_test(
         "instructions_windows_test.go",
         "kiro_agents_md_test.go",
         "overlay_provider_hook_path_shape_test.go",
+        "pi_loop_guard_node_test.go",
+        "pi_pre_model_claim_node_test.go",
         "plugin_node_test.go",
         "preserve_test.go",
         "preserve_windows_test.go",
@@ -38,6 +40,8 @@ go_test(
     ],
     data = [
         "opencode_plugin.test.mjs",
+        "pi_loop_guard.test.mjs",
+        "pi_pre_model_claim.test.mjs",
         "//internal/bootstrap/packs/core:overlay/per-provider/mimocode/.mimocode/plugin/gascity.js",
         "//internal/bootstrap/packs/core:overlay/per-provider/opencode/.opencode/plugins/gascity.js",
     ],

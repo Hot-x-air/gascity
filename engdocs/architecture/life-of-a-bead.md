@@ -126,6 +126,20 @@ assigned work or atomically claims exactly one routed bead (or acknowledges a
 runtime drain when nothing is available), and then the agent works that
 claimed bead. Plain `gc hook` only lists routed work; it claims nothing.
 
+When the session environment sets `GC_PRE_MODEL_CLAIM=1`, the claim step
+runs before the model instead of being left to it: the managed pi extension
+(`gc-hooks.js`, `before_agent_start`) executes `gc hook --claim --drain-ack
+--json` and appends a PRE-MODEL CLAIM block to the system prompt — the
+claimed ticket with its work dir and branch, or the drain result when there
+is nothing claimable. The claim is deterministic and the block replaces the
+model's claim procedure, so weak or slow models that cannot execute the
+multi-command claim recipe inside the claim deadline still end each turn
+holding exactly one bead (gc-snsf.4). Re-claiming on later turns is the
+turn-bound claim protocol: it re-asserts the session's own ticket
+(`existing_assignment`) and surfaces a release or reassignment on the next
+turn. When the step's command fails, the block tells the model to run the
+one-line claim itself — an error is not an empty queue.
+
 ### The hook mechanism (gc hook)
 
 Every agent has a `work_query` config field. `gc hook`
