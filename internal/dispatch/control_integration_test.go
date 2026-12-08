@@ -1090,14 +1090,15 @@ func TestSpawnNextAttemptPropagatesRoutingMetadata(t *testing.T) {
 	control := mustCreate(t, store, beads.Bead{
 		Title: "lint retry",
 		Metadata: map[string]string{
-			"gc.kind":                "retry",
-			"gc.root_bead_id":        root.ID,
-			"gc.step_ref":            "mol-test.lint",
-			"gc.step_id":             "lint",
-			"gc.max_attempts":        "3",
-			"gc.source_step_spec":    string(specJSON),
-			"gc.control_epoch":       "1",
-			"gc.execution_routed_to": "polecat",
+			"gc.kind":                            "retry",
+			"gc.root_bead_id":                    root.ID,
+			"gc.step_ref":                        "mol-test.lint",
+			"gc.step_id":                         "lint",
+			"gc.max_attempts":                    "3",
+			"gc.source_step_spec":                string(specJSON),
+			"gc.control_epoch":                   "1",
+			"gc.execution_routed_to":             "polecat",
+			beadmeta.ExcludeClaimantsMetadataKey: "author-one,author-two",
 		},
 	})
 
@@ -1119,6 +1120,15 @@ func TestSpawnNextAttemptPropagatesRoutingMetadata(t *testing.T) {
 	attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.lint.attempt.2")
 	if attempt2.ID == "" {
 		t.Fatal("attempt 2 not created")
+	}
+
+	for _, identity := range []string{"author-one", "author-two"} {
+		if !beadmeta.ExcludesClaimant(attempt2.Metadata, identity) {
+			t.Errorf("new retry attempt lost exclusion for %s", identity)
+		}
+	}
+	if beadmeta.ExcludesClaimant(attempt2.Metadata, "unrelated-reviewer") {
+		t.Error("new retry attempt excludes an unrelated reviewer")
 	}
 
 	// Check routing metadata.
@@ -1458,14 +1468,15 @@ retry = { max_attempts = 2 }
 		Title: "Expand fanout for survey",
 		Type:  "task",
 		Metadata: map[string]string{
-			"gc.kind":                "fanout",
-			"gc.root_bead_id":        workflow.ID,
-			"gc.control_for":         "demo.survey",
-			"gc.execution_routed_to": "worker",
-			"gc.for_each":            "output.items",
-			"gc.bond":                "expansion-review",
-			"gc.bond_vars":           `{"reviewer":"{item.name}"}`,
-			"gc.fanout_mode":         "parallel",
+			"gc.kind":                            "fanout",
+			"gc.root_bead_id":                    workflow.ID,
+			"gc.control_for":                     "demo.survey",
+			"gc.execution_routed_to":             "worker",
+			"gc.for_each":                        "output.items",
+			"gc.bond":                            "expansion-review",
+			"gc.bond_vars":                       `{"reviewer":"{item.name}"}`,
+			"gc.fanout_mode":                     "parallel",
+			beadmeta.ExcludeClaimantsMetadataKey: "author-one,author-two",
 		},
 	})
 	mustDepAdd(t, store, fanout.ID, source.ID, "blocks")
@@ -1495,6 +1506,11 @@ retry = { max_attempts = 2 }
 	}
 	if got := retry.Metadata["gc.execution_routed_to"]; got != "worker" {
 		t.Fatalf("member retry gc.execution_routed_to = %q, want the target as written (worker) for a session resolved through ProcessOptions.Sessions", got)
+	}
+	for _, b := range []beads.Bead{member, retry} {
+		if !beadmeta.ExcludesClaimant(b.Metadata, "author-one") || !beadmeta.ExcludesClaimant(b.Metadata, "author-two") || beadmeta.ExcludesClaimant(b.Metadata, "unrelated-reviewer") {
+			t.Errorf("fanout step %s did not preserve exactly the inherited exclusions: %v", b.ID, b.Metadata)
+		}
 	}
 }
 

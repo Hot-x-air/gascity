@@ -280,6 +280,7 @@ func routeFanoutFragmentSteps(fragment *formula.FragmentRecipe, control beads.Be
 	rootStoreRef := strings.TrimSpace(control.Metadata[beadmeta.RootStoreRefMetadataKey])
 	for i := range fragment.Steps {
 		step := &fragment.Steps[i]
+		step.Metadata = beadmeta.MergeExcludedClaimants(step.Metadata, control.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 		if step.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindSpec {
 			continue
 		}

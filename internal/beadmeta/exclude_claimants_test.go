@@ -5,6 +5,20 @@ import (
 	"testing"
 )
 
+func TestMergeExcludedClaimants(t *testing.T) {
+	meta := map[string]string{ExcludeClaimantsMetadataKey: " formula-author , author-one", "other": "kept"}
+	merged := MergeExcludedClaimants(meta, " author-one, author-two, ,author-two ")
+	if merged[ExcludeClaimantsMetadataKey] != "formula-author,author-one,author-two" || merged["other"] != "kept" {
+		t.Fatalf("merged metadata = %v", merged)
+	}
+	if got := MergeExcludedClaimants(nil, " , "); got != nil {
+		t.Fatalf("empty merge allocated %v", got)
+	}
+	if got := MergeExcludedClaimants(nil, "author-one"); got[ExcludeClaimantsMetadataKey] != "author-one" {
+		t.Fatalf("nil map merge = %v", got)
+	}
+}
+
 func TestExcludeClaimantsMetadataKeyPinned(t *testing.T) {
 	if ExcludeClaimantsMetadataKey != "gc.exclude_claimants" {
 		t.Fatalf("ExcludeClaimantsMetadataKey = %q, want %q", ExcludeClaimantsMetadataKey, "gc.exclude_claimants")

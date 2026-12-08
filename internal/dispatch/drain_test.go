@@ -4128,6 +4128,40 @@ func TestProcessDrainItemRootsInheritRunInitiator(t *testing.T) {
 	}
 }
 
+func TestProcessDrainItemStepsInheritExcludedClaimants(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	store, drain := seedDrainWorkflow(t)
+	if err := store.SetMetadata(drain.Metadata[beadmeta.RootBeadIDMetadataKey], beadmeta.ExcludeClaimantsMetadataKey, "author-one,author-two"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, drain.ID), ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}); err != nil {
+		t.Fatal(err)
+	}
+	manifest := mustDrainManifest(t, mustGetBead(t, store, drain.ID))
+	seen := 0
+	for _, row := range manifest.Rows {
+		if row.ItemRootID == "" {
+			continue
+		}
+		root := mustGetBead(t, store, row.ItemRootID)
+		members, err := beads.DirectMembers(store, root.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range append(members, root) {
+			seen++
+			if !beadmeta.ExcludesClaimant(b.Metadata, "author-one") || !beadmeta.ExcludesClaimant(b.Metadata, "author-two") || beadmeta.ExcludesClaimant(b.Metadata, "unrelated-reviewer") {
+				t.Errorf("drain item step %s lost inherited exclusions: %v", b.ID, b.Metadata)
+			}
+		}
+	}
+	if seen < 2 {
+		t.Fatalf("checked %d steps, want root and children", seen)
+	}
+}
+
 // TestProcessDrainItemRootsDoNotInventInitiator pins that a drain launched by
 // an unattributed run leaves its item roots unattributed: the stamp is only
 // ever inherited.

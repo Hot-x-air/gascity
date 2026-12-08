@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
@@ -1505,6 +1506,9 @@ func InstantiateCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 		SlingTracef("instantiate validate-error formula=%s err=%v", formulaName, err)
 		return nil, err
 	}
+	if err := stampSlingExcludedClaimants(recipe, opts, sourceBeadID, deps); err != nil {
+		return nil, err
+	}
 	graphWorkflow := graphroute.IsCompiledGraphWorkflow(recipe)
 	rootKey := ""
 	if graphWorkflow {
@@ -1529,6 +1533,41 @@ func InstantiateCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 		return nil, err
 	}
 	return result, nil
+}
+
+// stampSlingExcludedClaimants copies the work's claim restrictions before
+// materialization exposes any routed step. Graph.v2 launches identify work by
+// their input convoy (including tracks-only members), not gc.source_bead_id.
+func stampSlingExcludedClaimants(recipe *formula.Recipe, opts molecule.Options, sourceBeadID string, deps SlingDeps) error {
+	inputID := strings.TrimSpace(sourceBeadID)
+	if inputID == "" && graphroute.IsCompiledGraphWorkflow(recipe) {
+		inputID = strings.TrimSpace(opts.Vars[graphv2.ConvoyIDVar])
+	}
+	if inputID == "" {
+		return nil
+	}
+	input, err := deps.Store.Get(inputID)
+	if err != nil {
+		return fmt.Errorf("reading claim exclusions from %s: %w", inputID, err)
+	}
+	restrictions := map[string]string{}
+	restrictions = beadmeta.MergeExcludedClaimants(restrictions, input.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	if input.Type == "convoy" {
+		members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: deps.Store}, inputID, true)
+		if err != nil {
+			return fmt.Errorf("reading claim exclusions from convoy %s: %w", inputID, err)
+		}
+		for _, member := range members {
+			if convoycore.IsUnresolvedTrackedItem(member) {
+				return fmt.Errorf("reading claim exclusions from convoy %s: member %s is unresolved", inputID, member.ID)
+			}
+			restrictions = beadmeta.MergeExcludedClaimants(restrictions, member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+		}
+	}
+	for i := range recipe.Steps {
+		recipe.Steps[i].Metadata = beadmeta.MergeExcludedClaimants(recipe.Steps[i].Metadata, restrictions[beadmeta.ExcludeClaimantsMetadataKey])
+	}
+	return nil
 }
 
 // materializeCompiledSlingFormula performs the routing, dedupe lookup, and

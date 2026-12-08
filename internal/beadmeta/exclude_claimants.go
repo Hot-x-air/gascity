@@ -1,6 +1,9 @@
 package beadmeta
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // ExcludeClaimantsMetadataKey (gc.exclude_claimants, declared in keys.go)
 // names, comma-separated, the fully qualified identities that must not claim,
@@ -18,6 +21,34 @@ func ExcludedClaimants(value string) []string {
 		}
 	}
 	return out
+}
+
+// MergeExcludedClaimants adds the members of extra (a gc.exclude_claimants
+// value) to metadata's own gc.exclude_claimants and returns metadata. The
+// result keeps metadata's members first, then extra's new members once. An
+// extra with no members returns metadata unchanged; otherwise a nil metadata
+// is allocated.
+//
+// The claim path reads gc.exclude_claimants on the bead it is about to serve,
+// never on the work bead a workflow step was launched for, so whatever creates
+// steps for an excluded work bead (sling, retries, fan-out, drain items) merges
+// the work bead's list into every step it creates (gc-snsf.97).
+func MergeExcludedClaimants(metadata map[string]string, extra string) map[string]string {
+	add := ExcludedClaimants(extra)
+	if len(add) == 0 {
+		return metadata
+	}
+	if metadata == nil {
+		metadata = make(map[string]string, 1)
+	}
+	merged := ExcludedClaimants(metadata[ExcludeClaimantsMetadataKey])
+	for _, member := range add {
+		if !slices.Contains(merged, member) {
+			merged = append(merged, member)
+		}
+	}
+	metadata[ExcludeClaimantsMetadataKey] = strings.Join(merged, ",")
+	return metadata
 }
 
 // ExcludesClaimant reports whether metadata's gc.exclude_claimants names any
