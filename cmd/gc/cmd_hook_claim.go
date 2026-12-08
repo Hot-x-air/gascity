@@ -2321,11 +2321,29 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 // never-closable by contract) nor the reconciler (drain-ack leaves work
 // untouched, #2293) has a path to end it, so the claim path is where the
 // done-check belongs.
+//
+// The scan is housekeeping that runs BEFORE any claim, so it shares one
+// budget, hookRetireScanBudget, across every candidate (gc-snsf.95). It used
+// to give each candidate its own fresh hookClaimMutationTimeout, so a slow
+// store multiplied that budget by the candidate count: with a dozen stale
+// workflow roots on the ready list, `gc hook --claim` ran past the agent's
+// 110 s shell timeout, stderr full of `timed out after 0s (caller deadline)`,
+// and the seat drained without claiming. Once the budget is spent the rest of
+// the candidates are kept unchecked, the same fail-open a lookup error already
+// takes, and a later invocation retires them. Candidates that share a workflow
+// root are checked once: the root's verdict is the same for every step.
 func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) []beads.Bead {
 	if ops.InputVerdict == nil || ops.RetireWorkflow == nil {
 		return candidates
 	}
+	scan, cancel := context.WithTimeout(context.Background(), hookRetireScanBudget)
+	defer cancel()
+	// retiredRoot records each workflow root already checked in this scan:
+	// true when it was retired (every candidate under it is dropped), false
+	// when it was kept (pending, or its check failed).
+	retiredRoot := map[string]bool{}
 	kept := candidates[:0:0]
+	checked, unchecked := 0, 0
 	for _, candidate := range candidates {
 		if hookClaimCandidateIsMessage(candidate) {
 			kept = append(kept, candidate)
@@ -2334,13 +2352,40 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 		now := ops.nowOrWallClock()
 		served := hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) ||
 			hookCandidateClaimable(candidate, opts.RouteTargets, now)
-		if served && hookRetireIfInputSettled(candidate, opts, ops, dir, stderr) {
+		if !served {
+			kept = append(kept, candidate)
 			continue
 		}
-		kept = append(kept, candidate)
+		rootID := workflowRootIDForInputCheck(candidate)
+		if retired, seen := retiredRoot[rootID]; seen && rootID != "" {
+			if !retired {
+				kept = append(kept, candidate)
+			}
+			continue
+		}
+		if scan.Err() != nil {
+			unchecked++
+			kept = append(kept, candidate)
+			continue
+		}
+		checked++
+		retired := hookRetireIfInputSettled(scan, candidate, opts, ops, dir, stderr)
+		if rootID != "" {
+			retiredRoot[rootID] = retired
+		}
+		if !retired {
+			kept = append(kept, candidate)
+		}
+	}
+	if unchecked > 0 {
+		fmt.Fprintf(stderr, "gc hook --claim: input-convoy check budget %s spent after %d candidate(s); %d left unchecked for a later claim\n", hookRetireScanBudget, checked, unchecked) //nolint:errcheck
 	}
 	return kept
 }
+
+// hookRetireScanBudget bounds the whole done-workflow retirement scan
+// (retireDoneWorkflowCandidates), not each candidate in it.
+var hookRetireScanBudget = hookClaimMutationTimeout
 
 // hookRetireIfInputSettled reports whether candidate belongs to a workflow
 // whose input convoy work is already terminal, or proven to exist in no store,
@@ -2349,10 +2394,14 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 // absence proof that could not finish (a store that could hold the input left
 // unread), are logged and keep the candidate so a store hiccup can never
 // suppress real work.
-func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+//
+// scan bounds the read; a retirement the read decided on gets its own
+// hookClaimMutationTimeout, so a verdict that lands at the end of the scan
+// budget is not left half-applied.
+func hookRetireIfInputSettled(scan context.Context, candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+	verdict, err := ops.InputVerdict(scan, dir, opts.Env, candidate, opts.IdentityCandidates, ops.ProveInputAbsent)
 	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
 	defer cancel()
-	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, opts.IdentityCandidates, ops.ProveInputAbsent)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", candidate.ID, err) //nolint:errcheck
 		return false
