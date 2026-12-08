@@ -50,8 +50,9 @@ it), and the libstdc++6 and zlib1g that clang loads. lld also loads libxml2
 longer ship, so the toolchain brings it, with its liblzma and ICU, from the
 same pinned Ubuntu 24.04 packages and runs lld with them
 (`third_party/cc_toolchain/llvm_dist.bzl`). Bazel-built binaries load glibc
-and libstdc++ from the host and ICU 74 (`libicu74`) from their runfiles
-(`//third_party/icu`), so they start on hosts with a newer ICU too.
+and libstdc++ from the host and link ICU 74 (`libicu74`) statically from the
+sysroot (`third_party/patches/go_icu_regex_static.patch`), so they start on
+hosts with a newer ICU too, from any directory they are copied to.
 
 Other hosts (macOS arm64, Linux arm64) build with toolchains_llvm's stock
 release of the same LLVM version, also pinned by sha256, but without a
@@ -101,7 +102,7 @@ resolve ICU 74 (`libicui18n.so.74`, `libicuuc.so.74`, `libicudata.so.74`),
 `make check-docs-go` instead of `make check-docs`. Neither is the Bazel suite
 CI gates on. A remote executor needs nothing from the host loader; otherwise
 make `libicu74` resolvable (a side-by-side install, or a private runtime with
-`bazel --batch`). The probe predates ICU 74 shipping in the runfiles, so on
+`bazel --batch`). The probe predates ICU 74 being linked into the binaries, so on
 such a host `GC_PREPUSH_SUITE=cache` and `GC_PRECOMMIT_DOCS=bazel` now run
 the Bazel suite without either. `GC_PREPUSH_SUITE` and `GC_PRECOMMIT_DOCS` force an engine;
 TESTING.md "Hosts that cannot load the pinned ICU runtime" has the full
