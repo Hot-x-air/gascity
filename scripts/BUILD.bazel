@@ -64,6 +64,11 @@ sh_test(
 # `gc runtime check` compile in, brings it to 218,018,960. main grew
 # 10,883,680 bytes in the 28 days since 9fdc52d82c, ~394KB/day, so
 # 230,000,000 keeps ~5.5% headroom, about 30 days of that growth.
+#
+# Re-baselined 2026-12-08 (gc-q99e): ICU 74 is now linked statically on
+# linux_amd64 (third_party/patches/go_icu_regex_static.patch), so the link
+# carries ICU's data archive. 0f7cd18da plus that change measured
+# 255,730,472 bytes; 270,000,000 keeps ~5.6% headroom.
 sh_test(
     name = "check_native_dependency_surface_test",
     srcs = ["check-native-dependency-surface.sh"],
@@ -75,7 +80,7 @@ sh_test(
         "//:go.sum",
         "//cmd/gc",
     ],
-    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "230000000"},
+    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "270000000"},
 )
 
 go_test(

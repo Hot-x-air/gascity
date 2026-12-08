@@ -95,7 +95,6 @@ deb_sysroot(
         "usr/sbin",
         "usr/share",
         "usr/lib/x86_64-linux-gnu/gconv",
-        "usr/lib/x86_64-linux-gnu/libicu*.a",
         "usr/lib/x86_64-linux-gnu/libicuio.*",
         "usr/lib/x86_64-linux-gnu/libicutest.*",
         "usr/lib/x86_64-linux-gnu/libicutu.*",
@@ -288,12 +287,14 @@ go_deps.module_override(
     path = "github.com/dolthub/dolt/go",
 )
 
-# go-icu-regex links ICU 74 from the sysroot; its cdeps on //third_party/icu
-# ship those libraries in each binary's runfiles with an rpath to them, so
-# Bazel-built binaries start on hosts without ICU 74.
+# go-icu-regex links ICU 74 statically from the sysroot's libicu-dev archives
+# on linux_amd64, so Bazel-built binaries need no host ICU and no runfiles:
+# they start on hosts with a newer ICU, and a copy of the binary (testscript
+# copies test binaries out of their runfiles) starts too. //third_party/icu
+# runs such a copy.
 go_deps.module_override(
     patch_strip = 1,
-    patches = ["//third_party/patches:go_icu_regex_runtime.patch"],
+    patches = ["//third_party/patches:go_icu_regex_static.patch"],
     path = "github.com/dolthub/go-icu-regex",
 )
 go_deps.module_override(

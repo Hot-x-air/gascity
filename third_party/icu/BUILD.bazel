@@ -1,34 +1,18 @@
-# ICU 74 from the pinned sysroot (MODULE.bazel, cc_sysroot_noble_amd64) as
-# shared libraries that Bazel-built Go binaries load at run time.
-#
-# Dolt's go-icu-regex links -licui18n -licuuc -licudata against the sysroot,
-# so every binary that reaches it NEEDs the ICU 74 sonames. Hosts on a newer
+# ICU 74 is linked statically into every Bazel-built binary on linux_amd64
+# (third_party/patches/go_icu_regex_static.patch, MODULE.bazel). Dolt's
+# go-icu-regex used to NEED the ICU 74 sonames at run time; hosts on a newer
 # distribution (Ubuntu 26.04 runners, Arch and CachyOS) ship another ICU
-# soname, and the binary cannot start there. go-icu-regex takes this target as
-# cdeps (third_party/patches/go_icu_regex_runtime.patch), so rules_go puts the
-# libraries in the binary's runfiles and an $ORIGIN-relative rpath to them in
-# the binary: no host ICU is needed.
-load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")
+# soname, and a copy of a binary outside its runfiles (testscript copies the
+# cmd/gc test binary to $TMPDIR/testscript-main*/bin as gc and bd) could not
+# find a runfiles copy either. This test copies //cmd/gc out of its runfiles
+# and runs it.
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-package(default_visibility = ["//visibility:public"])
+sh_test(
+    name = "copied_binary_starts_test",
+    size = "small",
+    srcs = ["copied_binary_starts_test.sh"],
+    args = ["$(rootpath //cmd/gc)"],
+    data = ["//cmd/gc"],
 
-[
-    cc_import(
-        name = lib,
-        shared_library = "@cc_sysroot_noble_amd64//:usr/lib/x86_64-linux-gnu/lib%s.so.74" % lib,
-    )
-    for lib in [
-        "icudata",
-        "icui18n",
-        "icuuc",
-    ]
-]
-
-cc_library(
-    name = "icu_runtime",
-    deps = [
-        ":icudata",
-        ":icui18n",
-        ":icuuc",
-    ],
 )
