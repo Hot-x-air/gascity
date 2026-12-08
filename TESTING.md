@@ -726,10 +726,16 @@ action keys, so nothing CI ran is a hit.
 
 **Hosts that cannot load the pinned ICU runtime.** Bazel-built test binaries
 load the ICU 74 runtime (`libicui18n.so.74`, `libicuuc.so.74`,
-`libicudata.so.74`) that `MODULE.bazel`'s pinned sysroot ships. A Linux x86_64
-host whose dynamic loader cannot resolve them (Fedora with only ICU 77, Debian
-12, Ubuntu 22.04) fails every locally executed test at startup, so the
-hooks do not launch Bazel there. Before choosing a local Bazel run they ask
+`libicudata.so.74`) that `MODULE.bazel`'s pinned sysroot ships. They now carry
+it in their runfiles, with an rpath to it (`//third_party/icu`, patched into
+Dolt's go-icu-regex), and lld runs with its own pinned libxml2 and ICU
+(`third_party/cc_toolchain/llvm_dist.bzl`), so a locally executed test starts
+on a Linux x86_64 host with only a newer ICU or libxml2 (Fedora with ICU 77,
+Ubuntu 26.04, Arch, CachyOS). The hooks' probe below predates that and still
+sends such a host to the go twin; `GC_PREPUSH_SUITE=cache` and
+`GC_PRECOMMIT_DOCS=bazel` run the Bazel suite there.
+Before the runfiles carried ICU 74, such a host failed every locally executed
+test at startup, so the hooks do not launch Bazel there. Before choosing a local Bazel run they ask
 the loader itself (`.githooks/lib/local-runtime.sh`): it preloads the three
 sonames, plus a library that cannot exist, into `/usr/bin/true` and reads
 which preloads the loader refuses, bounded to 10s, without starting Bazel.
