@@ -107,12 +107,8 @@ func (tr claimStallFixtureTrigger) waiting(now time.Time) bool {
 
 // claimStallReplay drives a guard through the fixture: each seat's
 // notifications at their times, the operator's provider moves, and a demand
-// pass every patrol interval over the work that waits. It replays the day's
-// seats as they came: it does not model the hold, so after a trip it still
-// feeds seats the hold would have withheld. It pins when the guard alerts and
-// that a claim ends an episode, not how a hold and its probes converge; the
-// pass-level tests (TestSimClaimStallProbeStarts,
-// TestClaimStallLegacyPassKeepsTheProbeDesired) pin that.
+// pass every patrol interval over the work that waits. It pins when the guard
+// alerts and when claims or provider changes end an episode.
 type claimStallReplay struct {
 	h        *claimStallHarness
 	fx       claimStallFixture
@@ -270,8 +266,8 @@ func TestClaimStallGuardReplaysTheOct31Outage(t *testing.T) {
 	// gascity review-codex, first onset: failed creates from 05:33:51.
 	at, p := firstStall("gascity/adopt-pr-review-codex", oct31(t, "05:00:00"))
 	within("gascity/adopt-pr-review-codex", at, oct31(t, "05:33:51"), 3*time.Minute)
-	if p.Provider != "cursor-grok47-high" || p.Action != events.AgentClaimsHeld {
-		t.Errorf("first stall %+v, want cursor-grok47-high held", p)
+	if p.Provider != "cursor-grok47-high" || p.Action != events.AgentClaimsAlerted {
+		t.Errorf("first stall %+v, want cursor-grok47-high alerted", p)
 	}
 	// Its cursor seats claimed again from 06:11: the episode ends.
 	resumed := false
@@ -295,20 +291,6 @@ func TestClaimStallGuardReplaysTheOct31Outage(t *testing.T) {
 	}
 	at, _ = firstStall("beads/adopt-pr-review-codex", oct31(t, "05:00:00"))
 	within("beads/adopt-pr-review-codex", at, oct31(t, "11:04:35"), 5*time.Minute)
-
-	// While a lane stays held its alerts are the probes', a few an hour at
-	// most, never a storm.
-	for template, alerts := range byTemplate {
-		stalls := 0
-		for _, e := range alerts {
-			if e.Type == events.AgentClaimsStalled {
-				stalls++
-			}
-		}
-		if stalls > 30 {
-			t.Errorf("%s raised %d stall alerts in 16 hours", template, stalls)
-		}
-	}
 
 	// The negative control: every other template on the city that day.
 	dead := map[string]bool{"gascity/adopt-pr-review-codex": true, "beads/adopt-pr-review-codex": true, "gascity/cp-grok": true}

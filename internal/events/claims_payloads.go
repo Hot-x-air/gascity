@@ -4,7 +4,9 @@ import "time"
 
 // What the claims-stall guard did about a stall (AgentClaimsPayload.Action).
 const (
-	// AgentClaimsHeld: the template's default routed-work demand is withheld,
+	// AgentClaimsAlerted: no change to demand or seats.
+	AgentClaimsAlerted = "alerted"
+	// AgentClaimsHeld (historical): the template's default routed-work demand is withheld,
 	// one probe seat admitted each time the hold runs out (Until).
 	AgentClaimsHeld = "held"
 )
@@ -14,7 +16,7 @@ const (
 	// AgentClaimsCauseSeats: Seats seats in a row failed to claim the work
 	// routed to them while it waited (agent.claims_stalled).
 	AgentClaimsCauseSeats = "seats"
-	// AgentClaimsCauseProbe: the probe seat admitted after a hold failed to
+	// AgentClaimsCauseProbe (historical): the probe seat admitted after a hold failed to
 	// claim too, or did not start within its grace, and the hold was
 	// extended (agent.claims_stalled).
 	AgentClaimsCauseProbe = "probe"
@@ -32,8 +34,8 @@ const (
 // its seats ran on. Episode names one stall, from the trip to what ends it,
 // stable across the alerts it raises: an operator's dedupe key. Since is when
 // the episode began; Seats how many seats failed in the streak that tripped
-// it, or in the episode so far; Until when the next probe seat may spawn while
-// the template is held.
+// it, or in the episode so far. Until is only populated by older controllers
+// that held demand and later admitted a probe.
 type AgentClaimsPayload struct {
 	Template string     `json:"template"`
 	Provider string     `json:"provider"`

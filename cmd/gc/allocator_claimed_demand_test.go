@@ -260,12 +260,9 @@ func TestAllocator_FrozenLedgerClaimLeavesItsBindingTwinASeat(t *testing.T) {
 	}
 }
 
-// The cut runs before the claim-stall guard, so the one row a held template
-// admits as its probe when the hold runs out is unassigned work, never a row
-// a seat already claimed. A probe spent on a claimed row starts no seat, and
-// the guard scores a probe that never woke as failed: it doubles the hold and
-// alerts again.
-func TestGatherDemandAdmitsTheStallProbeFromUnclaimedWork(t *testing.T) {
+// A stalled template still has all its unclaimed work as demand; the
+// independent claimed-work cut still removes rows that are already claimed.
+func TestGatherDemandKeepsUnclaimedWorkDuringClaimStall(t *testing.T) {
 	h := newClaimStallHarness(t)
 	h.guard.configure(claimedDemandCity())
 	h.demand["worker"] = []string{"w-1", "w-2", "w-3"}
@@ -274,26 +271,25 @@ func TestGatherDemandAdmitsTheStallProbeFromUnclaimedWork(t *testing.T) {
 		h.advance(30 * time.Second)
 		h.wake(seat)
 		h.pass("worker")
-		h.advance(claimStallDeadline)
+		h.advance(claimStallAlertAfter)
 		h.pass("worker")
 	}
 	if len(h.stalls()) != 1 {
-		t.Fatalf("stalls = %d, want worker held after %d seats never claimed", len(h.stalls()), claimStallTrip)
+		t.Fatalf("stalls = %d, want a worker alert after %d seats never claimed", len(h.stalls()), claimStallTrip)
 	}
-	h.advance(claimStallHoldBase)
 	cityPath := t.TempDir()
 	t.Cleanup(registerClaimStallGuard(context.Background(), cityPath, h.guard))
 
-	cache, _ := newDemandCache(t, false, claimedByGC1("w-1"), routedDemandBead("w-2"))
+	cache, _ := newDemandCache(t, false, claimedByGC1("w-1"), routedDemandBead("w-2"), routedDemandBead("w-3"))
 	v, err := gatherDemand(demandGatherEnv{
 		CityPath: cityPath, Cfg: claimedDemandCity(), CityStore: cache,
 		OpenSessions: sessionInfosFromBeads([]beads.Bead{claimedSeatRow()}),
-	}, recordedOpen(routedDemandBead("w-1"), routedDemandBead("w-2"))(cache))
+	}, recordedOpen(routedDemandBead("w-1"), routedDemandBead("w-2"), routedDemandBead("w-3"))(cache))
 	if err != nil {
 		t.Fatalf("gatherDemand: %v", err)
 	}
-	if got := v.Collected.DefaultDemand["worker"].WorkBeadIDs; !slices.Equal(got, []string{"w-2"}) {
-		t.Fatalf("worker demand = %v, want the probe admitted for unclaimed w-2 (claimed demand %+v)", got, v.ClaimedDemand)
+	if got := v.Collected.DefaultDemand["worker"].WorkBeadIDs; !slices.Equal(got, []string{"w-2", "w-3"}) {
+		t.Fatalf("worker demand = %v, want both unclaimed beads (claimed demand %+v)", got, v.ClaimedDemand)
 	}
 }
 
