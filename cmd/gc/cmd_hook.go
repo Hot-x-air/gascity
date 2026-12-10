@@ -608,6 +608,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			SessionID:          sessionID,
 			IdentityCandidates: identityCandidates,
 			RouteTargets:       routeTargets,
+			RoutedClaimFilter:  a.RoutedClaimFilter(),
 			Env:                queryEnv,
 			DrainAck:           opts.DrainAck,
 			JSON:               opts.JSON,

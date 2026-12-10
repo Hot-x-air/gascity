@@ -198,6 +198,11 @@ type hookClaimOptions struct {
 	// (ga-7rj87d) when a route-matched candidate's only claim blocker is an
 	// existing assignee. Off by default; wired from config.Agent.
 	AutoReclaimStaleClaims bool
+	// RoutedClaimFilter is the agent's routed claim filter
+	// (config.Agent.RoutedClaimAllow). A routed candidate it refuses is never
+	// claimed, reclaimed or pre-assigned to this session. The zero value
+	// refuses nothing.
+	RoutedClaimFilter config.RoutedClaimFilter
 	// RuntimeActor is this process's BEADS_ACTOR: the identity every later bd
 	// mutation from the worker's shell runs as. Adoption re-stamps a bead held
 	// under a legacy spelling only when this equals Assignee, so the rewrite
@@ -1136,7 +1141,9 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		reclaimedFrom := ""
 		// gc.exclude_claimants is checked before the reclaim lane too: an
 		// excluded session must not even revert a stale lease it cannot take.
-		if hookClaimExcludesSession(candidate, opts) {
+		// The routed claim filter likewise: work this agent is not for is
+		// left routed for a seat that is (gc-snsf.109).
+		if hookClaimExcludesSession(candidate, opts) || hookClaimRoutedFilterRefuses(candidate, opts) {
 			continue
 		}
 		if !hookCandidateClaimable(candidate, opts.RouteTargets, now) {
@@ -2297,7 +2304,8 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 			hookClaimWorktreeHeldElsewhere(sibling, opts.PoolSeat.WorkDir) ||
 			stoppedSibling(sibling) ||
 			// An excluded sibling stays routed for an eligible seat.
-			hookClaimExcludesSession(sibling, opts) {
+			hookClaimExcludesSession(sibling, opts) ||
+			hookClaimRoutedFilterRefuses(sibling, opts) {
 			continue
 		}
 		if err := ops.AssignContinuation(ctx, dir, opts.Env, sibling.ID, pinAssignee); err != nil {
@@ -4523,6 +4531,14 @@ func hookClaimHasIdentity(assignee string, identities []string) bool {
 func hookClaimExclusionIdentities(opts hookClaimOptions) []string {
 	identities := append([]string{opts.Assignee, opts.SessionID, opts.RuntimeActor}, opts.IdentityCandidates...)
 	return append(identities, hookClaimEnvValue(opts.Env, "GC_ALIAS"), hookClaimEnvValue(opts.Env, "GC_AGENT"))
+}
+
+// hookClaimRoutedFilterRefuses reports whether the agent's routed claim filter
+// (config.Agent.RoutedClaimAllow) refuses bead. The generated routed tier
+// already drops these rows; this is the claim-time backstop for a custom or
+// stale query and for any reader that fails open (gc-snsf.109).
+func hookClaimRoutedFilterRefuses(bead beads.Bead, opts hookClaimOptions) bool {
+	return !opts.RoutedClaimFilter.Allows(bead.Labels, bead.Metadata)
 }
 
 // hookClaimExcludesSession reports whether bead's gc.exclude_claimants names

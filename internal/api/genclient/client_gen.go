@@ -2199,6 +2199,7 @@ type AgentPatch struct {
 	Provider                *string            `json:"Provider"`
 	ResumeCommand           *string            `json:"ResumeCommand"`
 	Rig                     string             `json:"Rig"`
+	RoutedClaimAllow        *[]string          `json:"RoutedClaimAllow"`
 	ScaleCheck              *string            `json:"ScaleCheck"`
 	ScaleCheckAuthoritative *bool              `json:"ScaleCheckAuthoritative"`
 	Scope                   *string            `json:"Scope"`
