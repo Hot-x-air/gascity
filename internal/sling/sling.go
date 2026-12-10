@@ -1026,6 +1026,22 @@ func BeadPriorityOverride(store BeadQuerier, beadID string) *int {
 	return ClonePriorityPtr(bead.Priority)
 }
 
+// BeadExcludedClaimants returns the identities the work bead's
+// gc.exclude_claimants names, for a formula attached to it to copy onto its
+// steps (molecule.Options.ExcludeClaimants). A missing store or a read error
+// yields none, as BeadPriorityOverride does: the work bead keeps its own
+// exclusion either way.
+func BeadExcludedClaimants(store BeadQuerier, beadID string) []string {
+	if absentQuerier(store) || beadID == "" {
+		return nil
+	}
+	bead, err := store.Get(beadID)
+	if err != nil {
+		return nil
+	}
+	return beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+}
+
 // ClonePriorityPtr returns a copy of an *int, or nil if nil.
 func ClonePriorityPtr(v *int) *int {
 	if v == nil {

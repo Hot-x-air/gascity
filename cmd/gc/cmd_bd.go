@@ -606,6 +606,17 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	if code, handled := maybeRouteBdByID(cityPath, rigName, bdArgs, stdout, stderr); handled {
 		return code
 	}
+	// A direct claim honours gc.exclude_claimants (bd_claim_exclusion.go). bd
+	// knows nothing of the key, so the bead is read here, from the store the
+	// claim would run against, before bd is asked.
+	if len(bdPassthroughClaimIDs(bdArgs)) > 0 {
+		if store, err := openStoreAtForCityWithConfig(target.ScopeRoot, cityPath, cfg); err == nil {
+			if msg, refused := bdPassthroughClaimRefusal(store.Get, bdArgs); refused {
+				fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+		}
+	}
 	if id, expectedAssignee, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok || err != nil {
 		if err != nil {
 			fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr

@@ -236,6 +236,7 @@ func buildRecipeApplyPlan(recipe *formula.Recipe, opts Options) (*beads.GraphApp
 			}
 			node.Metadata = withRootMetadata(node.Metadata, opts.RootMetadata)
 		} else {
+			node.Metadata = withExcludedClaimants(node.Metadata, opts.ExcludeClaimants)
 			// graph.v2 workflows and their retry/Ralph attempt sub-recipes
 			// use step beads as independently routable actionable work, not
 			// scaffolding — skip the #1039 coercion so Ready() still surfaces
