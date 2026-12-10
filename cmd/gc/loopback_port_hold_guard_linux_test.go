@@ -35,6 +35,18 @@ func rawLoopbackSockaddr(domain, port int) syscall.Sockaddr {
 // with port (0 picks one) and returns the descriptor and the bound port. It
 // never calls listen(2).
 func rawBind(domain, port int, reuseAddr bool) (fd, bound int, err error) {
+	return rawBindInRange(domain, port, reuseAddr, 0)
+}
+
+// ipLocalPortRange is IP_LOCAL_PORT_RANGE (Linux 6.3+, include/uapi/linux/in.h):
+// a per-socket ephemeral range, low port in the low 16 bits and high port in the
+// high 16, that bind(0) draws from on either family. The syscall package does
+// not define it.
+const ipLocalPortRange = 51
+
+// rawBindInRange is rawBind with the socket's IP_LOCAL_PORT_RANGE set to
+// portRange first, unless portRange is 0.
+func rawBindInRange(domain, port int, reuseAddr bool, portRange int) (fd, bound int, err error) {
 	fd, err = syscall.Socket(domain, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return -1, 0, err
@@ -51,6 +63,11 @@ func rawBind(domain, port int, reuseAddr bool) (fd, bound int, err error) {
 	if reuseAddr {
 		if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
 			return fail(err)
+		}
+	}
+	if portRange != 0 {
+		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, ipLocalPortRange, portRange); err != nil {
+			return fail(fmt.Errorf("set IP_LOCAL_PORT_RANGE: %w", err))
 		}
 	}
 	if err := syscall.Bind(fd, rawLoopbackSockaddr(domain, port)); err != nil {
@@ -180,15 +197,114 @@ func TestPortHelpersHoldTheNumberUntilCleanup(t *testing.T) {
 	}
 }
 
+// bindZeroOnlyPort makes one raw bind(0) without SO_REUSEADDR on the loopback
+// address of domain, with the socket's ephemeral range narrowed to port alone,
+// so port is the kernel's only candidate. It returns the port the kernel handed
+// out, or the bind error: EADDRINUSE when port is taken, ENOPROTOOPT when the
+// kernel lacks IP_LOCAL_PORT_RANGE.
+func bindZeroOnlyPort(domain, port int) (int, error) {
+	fd, bound, err := rawBindInRange(domain, 0, false, port|port<<16)
+	if err != nil {
+		return 0, err
+	}
+	_ = syscall.Close(fd)
+	return bound, nil
+}
+
 // TestReservedLoopbackPortIsNeverReturnedByRawBindZero pins AC3a: a held number
-// is never handed out by bind(0) in either family. Unguarded, the kernel
-// returns a just-closed number about once in 5,700 picks on a loaded executor
-// (architect measurement for ga-os7kifr), so 50,000 picks per family make a
-// missing guard fail with probability above 0.9998.
+// is never handed out by bind(0) in either family. Each family's bind(0) has
+// its ephemeral range narrowed to the held number alone, so the kernel's only
+// candidate is that number: unguarded it hands it out on the one pick (see
+// TestBindZeroOnlyPortHandsOutAReleasedNumber), guarded it must refuse with
+// EADDRINUSE. That proves the property in a few binds instead of 100,000, which
+// matters where a bind is slow: WSL mirrored networking traps every bind in its
+// port tracker, about 12 to 24 ms each, so the sweep below takes 20 to 40
+// minutes there (gc-snsf.119).
 func TestReservedLoopbackPortIsNeverReturnedByRawBindZero(t *testing.T) {
-	const picks = 50000
 	held := reserveRandomTCPPort(t)
-	for _, domain := range loopbackDomains(t) {
+	domains := loopbackDomains(t)
+	for _, domain := range domains {
+		port, err := bindZeroOnlyPort(domain, held)
+		switch {
+		case errors.Is(err, syscall.ENOPROTOOPT):
+			bindZeroSweep(t, held, domains)
+			return
+		case err == nil && port == held:
+			t.Fatalf("bind(0) on %s returned the held port %d", loopbackDomainName(domain), held)
+		case err == nil:
+			t.Fatalf("bind(0) on %s narrowed to %d returned %d: the range did not apply", loopbackDomainName(domain), held, port)
+		case !errors.Is(err, syscall.EADDRINUSE):
+			t.Fatalf("bind(0) on %s narrowed to %d: %v, want EADDRINUSE", loopbackDomainName(domain), held, err)
+		}
+	}
+}
+
+// TestBindZeroOnlyPortHandsOutAReleasedNumber is the positive control for the
+// narrowed probe above: once a hold is released, a bind(0) narrowed to its
+// number is handed that number on each family, and a 127.0.0.1 socket alone
+// does not keep it off [::1]. So the probe sees a missing guard or a missing
+// [::1] twin in one pick. A foreign bind can take the number in the window
+// after the release, so the control retries with a fresh number.
+func TestBindZeroOnlyPortHandsOutAReleasedNumber(t *testing.T) {
+	domains := loopbackDomains(t)
+	const tries = 8
+	var err error
+	for try := 0; try < tries; try++ {
+		if err = releasedNumberIsHandedOut(domains); err == nil {
+			return
+		}
+		if errors.Is(err, syscall.ENOPROTOOPT) {
+			t.Skip("kernel has no IP_LOCAL_PORT_RANGE; the reserved-port test falls back to its bind(0) sweep")
+		}
+	}
+	t.Fatalf("a released number was not handed out in %d tries: %v", tries, err)
+}
+
+// releasedNumberIsHandedOut holds a number on both families, drops the [::1]
+// twin and checks a narrowed [::1] bind(0) gets the number while 127.0.0.1 still
+// holds it, then drops that hold too and checks every family gets it.
+func releasedNumberIsHandedOut(domains []int) error {
+	port, fds, err := holdLoopbackPortFDs(v4Candidate)
+	if err != nil {
+		return err
+	}
+	if len(fds) > 1 {
+		closeFDs(fds[1:])
+		if err := bindZeroGets(syscall.AF_INET6, port); err != nil {
+			closeFDs(fds[:1])
+			return fmt.Errorf("[::1] with only 127.0.0.1:%d held: %w", port, err)
+		}
+	}
+	closeFDs(fds[:1])
+	for _, domain := range domains {
+		if err := bindZeroGets(domain, port); err != nil {
+			return fmt.Errorf("%s after releasing %d: %w", loopbackDomainName(domain), port, err)
+		}
+	}
+	return nil
+}
+
+// bindZeroGets reports whether a bind(0) narrowed to port is handed port.
+func bindZeroGets(domain, port int) error {
+	got, err := bindZeroOnlyPort(domain, port)
+	if err != nil {
+		return err
+	}
+	if got != port {
+		return fmt.Errorf("narrowed to %d, handed out %d", port, got)
+	}
+	return nil
+}
+
+// bindZeroSweep is the reserved-port check on a kernel without
+// IP_LOCAL_PORT_RANGE. Unguarded, the kernel returns a just-closed number about
+// once in 5,700 picks on a loaded executor (architect measurement for
+// ga-os7kifr), so 50,000 picks per family make a missing guard fail with
+// probability above 0.9998.
+func bindZeroSweep(t *testing.T, held int, domains []int) {
+	t.Helper()
+	const picks = 50000
+	for _, domain := range domains {
 		for i := 0; i < picks; i++ {
 			fd, port, err := rawBind(domain, 0, false)
 			if err != nil {
