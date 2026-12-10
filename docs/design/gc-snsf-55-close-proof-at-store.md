@@ -1,4 +1,7 @@
-# gc-snsf.55 — Enforce worker bead close proof at the owning store
+---
+title: "gc-snsf.55 — Enforce worker bead close proof at the owning store"
+description: Design for requiring a merged pull request as close proof at the bead store, not only in the worker guard.
+---
 
 Status: design, awaiting lane:ask review. Not deployed. No behaviour changed yet.
 
