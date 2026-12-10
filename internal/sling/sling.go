@@ -1538,6 +1538,12 @@ func InstantiateCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 // stampSlingExcludedClaimants copies the work's claim restrictions before
 // materialization exposes any routed step. Graph.v2 launches identify work by
 // their input convoy (including tracks-only members), not gc.source_bead_id.
+//
+// Every step excludes the input's own seats and every member's seats. The
+// member entries are also marked member-only (gc.member_exclude_claimants), so
+// a drain item, which works one member, inherits from the run root and the
+// drain control only the input's own list and adds its own member's
+// (gc-je5sg F2).
 func stampSlingExcludedClaimants(recipe *formula.Recipe, opts molecule.Options, sourceBeadID string, deps SlingDeps) error {
 	inputID := strings.TrimSpace(sourceBeadID)
 	if inputID == "" && graphroute.IsCompiledGraphWorkflow(recipe) {
@@ -1550,24 +1556,54 @@ func stampSlingExcludedClaimants(recipe *formula.Recipe, opts molecule.Options, 
 	if err != nil {
 		return fmt.Errorf("reading claim exclusions from %s: %w", inputID, err)
 	}
-	restrictions := map[string]string{}
-	restrictions = beadmeta.MergeExcludedClaimants(restrictions, input.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	restrictions := beadmeta.MergeExcludedClaimants(nil, input.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 	if input.Type == "convoy" {
-		members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: deps.Store}, inputID, true)
+		members, err := slingExclusionConvoyMembers(deps, inputID)
 		if err != nil {
-			return fmt.Errorf("reading claim exclusions from convoy %s: %w", inputID, err)
+			return err
 		}
 		for _, member := range members {
-			if convoycore.IsUnresolvedTrackedItem(member) {
-				return fmt.Errorf("reading claim exclusions from convoy %s: member %s is unresolved", inputID, member.ID)
-			}
-			restrictions = beadmeta.MergeExcludedClaimants(restrictions, member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+			restrictions = beadmeta.MergeMemberExcludedClaimants(restrictions, member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 		}
 	}
 	for i := range recipe.Steps {
-		recipe.Steps[i].Metadata = beadmeta.MergeExcludedClaimants(recipe.Steps[i].Metadata, restrictions[beadmeta.ExcludeClaimantsMetadataKey])
+		recipe.Steps[i].Metadata = beadmeta.InheritExcludedClaimants(recipe.Steps[i].Metadata, restrictions)
 	}
 	return nil
+}
+
+// slingExclusionConvoyMembers returns every member of convoy inputID, open or
+// closed, for its claim exclusions. The membership edges live with the convoy
+// in deps.Store; on a split-store city a member can live in a rig store, so a
+// member deps.Store cannot resolve is read again through
+// deps.ExecutionWorkStore, the leg that routes a primary miss to the owning
+// store (gc-je5sg F1).
+//
+// A member that no store resolves fails the launch. A purged bead and an
+// unreachable one look the same here, and skipping either would silently drop
+// the seats it excludes; the operator untracks a purged member to go on.
+func slingExclusionConvoyMembers(deps SlingDeps, inputID string) ([]beads.Bead, error) {
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: deps.Store}, inputID, true)
+	if err != nil {
+		return nil, fmt.Errorf("reading claim exclusions from convoy %s: %w", inputID, err)
+	}
+	for i, member := range members {
+		if !convoycore.IsUnresolvedTrackedItem(member) {
+			continue
+		}
+		if deps.ExecutionWorkStore != nil {
+			resolved, err := deps.ExecutionWorkStore.Get(member.ID)
+			switch {
+			case err == nil:
+				members[i] = resolved
+				continue
+			case !errors.Is(err, beads.ErrNotFound):
+				return nil, fmt.Errorf("reading claim exclusions from convoy %s: reading member %s: %w", inputID, member.ID, err)
+			}
+		}
+		return nil, fmt.Errorf("reading claim exclusions from convoy %s: member %s is not in any store; untrack it from the convoy if it was purged", inputID, member.ID)
+	}
+	return members, nil
 }
 
 // materializeCompiledSlingFormula performs the routing, dedupe lookup, and

@@ -4162,6 +4162,75 @@ func TestProcessDrainItemStepsInheritExcludedClaimants(t *testing.T) {
 	}
 }
 
+// gc-je5sg F2/F3: sling stamps the run root and the drain control with every
+// member's seats (the steps that work the whole input need them) and marks
+// those entries member-only. Each drain item excludes exactly its own
+// member's seats plus the convoy's own list, never another member's.
+func TestProcessDrainItemStepsExcludeOnlyTheirOwnMember(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	store, drain := seedDrainWorkflow(t)
+	runRootID := drain.Metadata[beadmeta.RootBeadIDMetadataKey]
+	convoyID := mustGetBead(t, store, runRootID).Metadata["gc.input_convoy_id"]
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: beadstest.Work(store)}, convoyID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 2 {
+		t.Fatalf("seeded %d members, want 2", len(members))
+	}
+	authors := map[string]string{members[0].ID: "author-a", members[1].ID: "author-b"}
+	launch := beadmeta.MergeExcludedClaimants(nil, "convoy-owner")
+	for _, member := range members {
+		if err := store.SetMetadata(member.ID, beadmeta.ExcludeClaimantsMetadataKey, authors[member.ID]); err != nil {
+			t.Fatal(err)
+		}
+		launch = beadmeta.MergeMemberExcludedClaimants(launch, authors[member.ID])
+	}
+	for _, id := range []string{runRootID, drain.ID} {
+		for _, key := range []string{beadmeta.ExcludeClaimantsMetadataKey, beadmeta.MemberExcludeClaimantsMetadataKey} {
+			if err := store.SetMetadata(id, key, launch[key]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, drain.ID), ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}); err != nil {
+		t.Fatal(err)
+	}
+	manifest := mustDrainManifest(t, mustGetBead(t, store, drain.ID))
+	items := 0
+	for _, row := range manifest.Rows {
+		if row.ItemRootID == "" {
+			continue
+		}
+		items++
+		own := authors[row.MemberID]
+		if own == "" {
+			t.Fatalf("row %+v names no seeded member", row)
+		}
+		root := mustGetBead(t, store, row.ItemRootID)
+		steps, err := beads.DirectMembers(store, root.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(steps) == 0 {
+			t.Fatalf("item root %s has no steps", root.ID)
+		}
+		for _, b := range append(steps, root) {
+			for _, seat := range []string{"convoy-owner", "author-a", "author-b"} {
+				want := seat == "convoy-owner" || seat == own
+				if got := beadmeta.ExcludesClaimant(b.Metadata, seat); got != want {
+					t.Errorf("item %s (member %s) step %s excludes %s = %v, want %v; metadata=%v", root.ID, row.MemberID, b.ID, seat, got, want, b.Metadata)
+				}
+			}
+		}
+	}
+	if items != 2 {
+		t.Fatalf("launched %d drain items, want 2", items)
+	}
+}
+
 // TestProcessDrainItemRootsDoNotInventInitiator pins that a drain launched by
 // an unattributed run leaves its item roots unattributed: the stamp is only
 // ever inherited.

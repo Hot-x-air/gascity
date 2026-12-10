@@ -892,7 +892,7 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 	}
 	rootStoreRef := strings.TrimSpace(control.Metadata[beadmeta.RootStoreRefMetadataKey])
 	for i := range recipe.Steps {
-		recipe.Steps[i].Metadata = beadmeta.MergeExcludedClaimants(recipe.Steps[i].Metadata, control.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+		recipe.Steps[i].Metadata = beadmeta.InheritExcludedClaimants(recipe.Steps[i].Metadata, control.Metadata)
 		if recipe.Steps[i].Metadata[beadmeta.KindMetadataKey] == beadmeta.KindSpec {
 			continue
 		}

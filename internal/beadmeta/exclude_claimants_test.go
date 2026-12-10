@@ -75,3 +75,62 @@ func TestExcludesClaimant(t *testing.T) {
 		})
 	}
 }
+
+// A convoy launch excludes every member's seats on the steps that work the
+// whole input, but records which entries came only from members so a
+// per-member child (a drain item) does not inherit another member's seats.
+func TestMemberExcludedClaimantsStayScoped(t *testing.T) {
+	launch := MergeExcludedClaimants(nil, "convoy-owner")
+	launch = MergeMemberExcludedClaimants(launch, "author-a")
+	launch = MergeMemberExcludedClaimants(launch, "author-b, convoy-owner")
+	if got := launch[ExcludeClaimantsMetadataKey]; got != "convoy-owner,author-a,author-b" {
+		t.Fatalf("launch exclusions = %q", got)
+	}
+	if got := launch[MemberExcludeClaimantsMetadataKey]; got != "author-a,author-b" {
+		t.Fatalf("member-only exclusions = %q", got)
+	}
+	if got := InheritableExcludedClaimants(launch); got != "convoy-owner" {
+		t.Fatalf("inheritable exclusions = %q, want the convoy's own list only", got)
+	}
+
+	// A step that declares its own exclusion keeps it inheritable even when a
+	// member also names that seat, and still excludes every member's seats.
+	step := InheritExcludedClaimants(MergeExcludedClaimants(nil, "author-a"), launch)
+	if got := step[ExcludeClaimantsMetadataKey]; got != "author-a,convoy-owner,author-b" {
+		t.Fatalf("step exclusions = %q", got)
+	}
+	if got := InheritableExcludedClaimants(step); got != "author-a,convoy-owner" {
+		t.Fatalf("step inheritable exclusions = %q", got)
+	}
+	if got := step[MemberExcludeClaimantsMetadataKey]; got != "author-b" {
+		t.Fatalf("step member-only exclusions = %q", got)
+	}
+
+	// A retry or fan-out child of that step carries the same split.
+	child := InheritExcludedClaimants(nil, step)
+	if child[ExcludeClaimantsMetadataKey] != step[ExcludeClaimantsMetadataKey] || child[MemberExcludeClaimantsMetadataKey] != "author-b" {
+		t.Fatalf("child = %v, want the parent's split", child)
+	}
+
+	// Without member entries nothing extra is stamped, and a bead without the
+	// member key passes its whole list on.
+	plain := InheritExcludedClaimants(nil, MergeExcludedClaimants(nil, "author-one"))
+	if _, ok := plain[MemberExcludeClaimantsMetadataKey]; ok || plain[ExcludeClaimantsMetadataKey] != "author-one" {
+		t.Fatalf("plain inherit = %v", plain)
+	}
+	if got := InheritableExcludedClaimants(plain); got != "author-one" {
+		t.Fatalf("plain inheritable = %q", got)
+	}
+	if got := InheritExcludedClaimants(nil, map[string]string{"other": "x"}); got != nil {
+		t.Fatalf("inheriting nothing allocated %v", got)
+	}
+}
+
+func TestMemberExcludeClaimantsMetadataKeyPinned(t *testing.T) {
+	if MemberExcludeClaimantsMetadataKey != "gc.member_exclude_claimants" {
+		t.Fatalf("MemberExcludeClaimantsMetadataKey = %q", MemberExcludeClaimantsMetadataKey)
+	}
+	if !slices.Contains(KnownMetadataKeys, MemberExcludeClaimantsMetadataKey) {
+		t.Fatalf("MemberExcludeClaimantsMetadataKey is not registered in KnownMetadataKeys")
+	}
+}

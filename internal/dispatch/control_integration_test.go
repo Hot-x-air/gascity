@@ -1099,6 +1099,7 @@ func TestSpawnNextAttemptPropagatesRoutingMetadata(t *testing.T) {
 			"gc.control_epoch":                   "1",
 			"gc.execution_routed_to":             "polecat",
 			beadmeta.ExcludeClaimantsMetadataKey: "author-one,author-two",
+			beadmeta.MemberExcludeClaimantsMetadataKey: "author-two",
 		},
 	})
 
@@ -1129,6 +1130,10 @@ func TestSpawnNextAttemptPropagatesRoutingMetadata(t *testing.T) {
 	}
 	if beadmeta.ExcludesClaimant(attempt2.Metadata, "unrelated-reviewer") {
 		t.Error("new retry attempt excludes an unrelated reviewer")
+	}
+	// gc-je5sg F2: member-only marks survive a retry.
+	if got := beadmeta.InheritableExcludedClaimants(attempt2.Metadata); got != "author-one" {
+		t.Errorf("new retry attempt passes on %q to per-member children, want author-one", got)
 	}
 
 	// Check routing metadata.
@@ -1477,6 +1482,7 @@ retry = { max_attempts = 2 }
 			"gc.bond_vars":                       `{"reviewer":"{item.name}"}`,
 			"gc.fanout_mode":                     "parallel",
 			beadmeta.ExcludeClaimantsMetadataKey: "author-one,author-two",
+			beadmeta.MemberExcludeClaimantsMetadataKey: "author-two",
 		},
 	})
 	mustDepAdd(t, store, fanout.ID, source.ID, "blocks")
@@ -1510,6 +1516,11 @@ retry = { max_attempts = 2 }
 	for _, b := range []beads.Bead{member, retry} {
 		if !beadmeta.ExcludesClaimant(b.Metadata, "author-one") || !beadmeta.ExcludesClaimant(b.Metadata, "author-two") || beadmeta.ExcludesClaimant(b.Metadata, "unrelated-reviewer") {
 			t.Errorf("fanout step %s did not preserve exactly the inherited exclusions: %v", b.ID, b.Metadata)
+		}
+		// gc-je5sg F2: member-only marks survive fan-out, so a drain inside
+		// the fragment still keeps other members' seats off its items.
+		if got := beadmeta.InheritableExcludedClaimants(b.Metadata); got != "author-one" {
+			t.Errorf("fanout step %s passes on %q to per-member children, want author-one", b.ID, got)
 		}
 	}
 }

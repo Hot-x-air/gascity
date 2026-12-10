@@ -2,6 +2,7 @@ package sling
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -337,5 +338,110 @@ func TestSlingExclusionsFailClosedOnUnreadableInput(t *testing.T) {
 				t.Fatalf("created workflow despite unreadable exclusions: %v", roots)
 			}
 		})
+	}
+}
+
+// routedReadStore is the shape cmd/gc gives SlingDeps.ExecutionWorkStore on a
+// split-store city: a read leg whose primary miss is routed to the store that
+// owns the id.
+type routedReadStore struct {
+	beads.Store
+	owning beads.Store
+}
+
+func (s routedReadStore) Get(id string) (beads.Bead, error) {
+	b, err := s.Store.Get(id)
+	if errors.Is(err, beads.ErrNotFound) {
+		return s.owning.Get(id)
+	}
+	return b, err
+}
+
+// gc-je5sg F1/F2: a convoy launch reads members that live in a rig store
+// through the execution work leg, excludes every member's seats on the steps
+// that work the whole input, and leaves only the convoy's own list for a
+// per-member child (drain item) to inherit from the run root.
+func TestSlingExclusionsReadSplitStoreConvoyMembers(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	rig := beads.NewMemStore()
+	rig.HonorExplicitIDs = true
+	rigMember, err := rig.Create(beads.Bead{
+		ID: "rig-7", Title: "rig work", Type: "task",
+		Metadata: beadmeta.MergeExcludedClaimants(nil, "rig-author"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rigMember.ID != "rig-7" {
+		t.Fatalf("rig member id = %q, want rig-7", rigMember.ID)
+	}
+	cityMember, err := deps.Store.Create(beads.Bead{
+		Title: "city work", Type: "task",
+		Metadata: beadmeta.MergeExcludedClaimants(nil, "city-author"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convoy, err := deps.Store.Create(beads.Bead{
+		Title: "input", Type: "convoy",
+		Metadata: beadmeta.MergeExcludedClaimants(nil, "convoy-owner"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{cityMember.ID, rigMember.ID} {
+		if err := deps.Store.DepAdd(convoy.ID, id, "tracks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deps.ExecutionWorkStore = routedReadStore{Store: deps.Store.Store, owning: rig}
+	res, err := InstantiateSlingFormula(t.Context(), "graph-work", deps.Cfg.FormulaLayers.City,
+		molecule.Options{Vars: map[string]string{"convoy_id": convoy.ID}}, "", "", "", config.Agent{Name: "mayor"}, deps)
+	if err != nil {
+		t.Fatalf("split-store convoy launch failed: %v", err)
+	}
+	all, err := deps.GraphStore.List(beads.ListQuery{IncludeClosed: true, AllowScan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, b := range all {
+		if b.ID != res.RootID && b.Metadata[beadmeta.RootBeadIDMetadataKey] != res.RootID {
+			continue
+		}
+		seen++
+		for _, seat := range []string{"convoy-owner", "city-author", "rig-author"} {
+			if !beadmeta.ExcludesClaimant(b.Metadata, seat) {
+				t.Errorf("step %s does not exclude %s: %v", b.ID, seat, b.Metadata)
+			}
+		}
+		if got := beadmeta.InheritableExcludedClaimants(b.Metadata); got != "convoy-owner" {
+			t.Errorf("step %s passes on %q to per-member children, want the convoy's own list", b.ID, got)
+		}
+	}
+	if seen < 2 {
+		t.Fatalf("checked %d steps, want root and child", seen)
+	}
+}
+
+// gc-je5sg F1: a member no store resolves (purged, or unreachable) still
+// blocks the launch, because skipping it would drop its restrictions silently.
+func TestSlingExclusionsFailClosedOnPurgedSplitStoreMember(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	deps.ExecutionWorkStore = routedReadStore{Store: deps.Store.Store, owning: beads.NewMemStore()}
+	input, err := deps.Store.Create(beads.Bead{Title: "input", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.DepAdd(input.ID, "rig-purged", "tracks"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = InstantiateSlingFormula(t.Context(), "graph-work", deps.Cfg.FormulaLayers.City,
+		molecule.Options{Vars: map[string]string{"convoy_id": input.ID}}, "", "", "", config.Agent{Name: "mayor"}, deps)
+	if err == nil || !strings.Contains(err.Error(), "rig-purged") || !strings.Contains(err.Error(), "untrack") {
+		t.Fatalf("purged member must block the launch and name the remedy, got %v", err)
+	}
+	if roots := liveGraphV2Roots(t, deps.Store); len(roots) != 0 {
+		t.Fatalf("created workflow despite an unresolved member: %v", roots)
 	}
 }

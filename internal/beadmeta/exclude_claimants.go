@@ -27,12 +27,14 @@ func ExcludedClaimants(value string) []string {
 // value) to metadata's own gc.exclude_claimants and returns metadata. The
 // result keeps metadata's members first, then extra's new members once. An
 // extra with no members returns metadata unchanged; otherwise a nil metadata
-// is allocated.
+// is allocated. Entries already marked member-only (gc.member_exclude_claimants)
+// stay marked.
 //
 // The claim path reads gc.exclude_claimants on the bead it is about to serve,
-// never on the work bead a workflow step was launched for, so whatever creates
-// steps for an excluded work bead (sling, retries, fan-out, drain items) merges
-// the work bead's list into every step it creates (gc-snsf.97).
+// never on the work bead a workflow step was launched for, so the step creators
+// gc sling, retry attempts, fan-out fragments and drain items merge the work
+// bead's list into every step they create (gc-snsf.97). `gc formula cook
+// --attach` does not yet.
 func MergeExcludedClaimants(metadata map[string]string, extra string) map[string]string {
 	add := ExcludedClaimants(extra)
 	if len(add) == 0 {
@@ -80,4 +82,84 @@ func ExcludesClaimant(metadata map[string]string, identities ...string) bool {
 		}
 	}
 	return false
+}
+
+// MemberExcludeClaimantsMetadataKey (gc.member_exclude_claimants, declared in
+// keys.go) names, comma-separated, the gc.exclude_claimants entries a bead
+// carries only because a member of its input convoy excludes them. The claim
+// path ignores it: it reads gc.exclude_claimants, which keeps every entry. A
+// per-member child (a drain item) inherits a parent's list without these
+// entries and adds its own member's list, so one member's seats never stop
+// work on another member (gc-je5sg). Absent means every entry is inheritable.
+
+// MergeMemberExcludedClaimants adds extra, the gc.exclude_claimants value of a
+// member of metadata's input convoy, to metadata's gc.exclude_claimants and
+// records the entries that are only there because of a member in
+// gc.member_exclude_claimants. It returns metadata, allocating a nil one only
+// when extra has members.
+func MergeMemberExcludedClaimants(metadata map[string]string, extra string) map[string]string {
+	if len(ExcludedClaimants(extra)) == 0 {
+		return metadata
+	}
+	inheritable := inheritableExcludedClaimants(metadata)
+	metadata = MergeExcludedClaimants(metadata, extra)
+	return setMemberExcludedClaimants(metadata, inheritable)
+}
+
+// InheritExcludedClaimants merges parent's claim restrictions into a child
+// step's metadata and returns it: retries, fan-out fragments and sling's
+// steps take every entry of parent's gc.exclude_claimants, and keep parent's
+// member-only entries marked as member-only unless the child declares them
+// itself. A parent without exclusions returns metadata unchanged.
+func InheritExcludedClaimants(metadata, parent map[string]string) map[string]string {
+	if len(ExcludedClaimants(parent[ExcludeClaimantsMetadataKey])) == 0 {
+		return metadata
+	}
+	inheritable := appendNewClaimants(inheritableExcludedClaimants(metadata), inheritableExcludedClaimants(parent))
+	metadata = MergeExcludedClaimants(metadata, parent[ExcludeClaimantsMetadataKey])
+	return setMemberExcludedClaimants(metadata, inheritable)
+}
+
+// InheritableExcludedClaimants returns, as a gc.exclude_claimants value, the
+// entries of metadata's gc.exclude_claimants that a per-member child inherits:
+// every entry not marked in gc.member_exclude_claimants.
+func InheritableExcludedClaimants(metadata map[string]string) string {
+	return strings.Join(inheritableExcludedClaimants(metadata), ",")
+}
+
+func inheritableExcludedClaimants(metadata map[string]string) []string {
+	memberOnly := ExcludedClaimants(metadata[MemberExcludeClaimantsMetadataKey])
+	var out []string
+	for _, member := range ExcludedClaimants(metadata[ExcludeClaimantsMetadataKey]) {
+		if !slices.Contains(memberOnly, member) {
+			out = append(out, member)
+		}
+	}
+	return out
+}
+
+// setMemberExcludedClaimants marks every gc.exclude_claimants entry outside
+// inheritable as member-only, and drops the key when none is.
+func setMemberExcludedClaimants(metadata map[string]string, inheritable []string) map[string]string {
+	var memberOnly []string
+	for _, member := range ExcludedClaimants(metadata[ExcludeClaimantsMetadataKey]) {
+		if !slices.Contains(inheritable, member) {
+			memberOnly = append(memberOnly, member)
+		}
+	}
+	if len(memberOnly) == 0 {
+		delete(metadata, MemberExcludeClaimantsMetadataKey)
+		return metadata
+	}
+	metadata[MemberExcludeClaimantsMetadataKey] = strings.Join(memberOnly, ",")
+	return metadata
+}
+
+func appendNewClaimants(list, extra []string) []string {
+	for _, member := range extra {
+		if !slices.Contains(list, member) {
+			list = append(list, member)
+		}
+	}
+	return list
 }

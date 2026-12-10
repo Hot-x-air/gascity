@@ -263,6 +263,7 @@ const (
 	LeaseOwnerMetadataKey               = "gc.lease_owner"
 	LogicalBeadIDMetadataKey            = "gc.logical_bead_id"
 	MaxAttemptsMetadataKey              = "gc.max_attempts"
+	MemberExcludeClaimantsMetadataKey   = "gc.member_exclude_claimants"
 	MissingRootBeadIDMetadataKey        = "gc.missing_root_bead_id"
 	ModelMetadataKey                    = "gc.model"
 	NativeStepDependenciesMetadataKey   = "gc.native_step_dependencies.v1"
@@ -737,6 +738,7 @@ var KnownMetadataKeys = []string{
 	LeaseOwnerMetadataKey,
 	LogicalBeadIDMetadataKey,
 	MaxAttemptsMetadataKey,
+	MemberExcludeClaimantsMetadataKey,
 	MissingRootBeadIDMetadataKey,
 	ModelMetadataKey,
 	NativeStepDependenciesMetadataKey,
