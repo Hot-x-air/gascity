@@ -5,7 +5,9 @@ import "strings"
 // ExcludeClaimantsMetadataKey (gc.exclude_claimants, declared in keys.go)
 // names, comma-separated, the fully qualified identities that must not claim,
 // adopt or be continuation-pinned to a bead even when it is routed to their
-// pool. A pack writes it; `gc hook --claim` enforces it.
+// pool. A pack writes it; `gc hook --claim` and `gc bd update <id> --claim`
+// enforce it, and a formula slung onto the bead copies it onto every step it
+// pours (molecule.Options.ExcludeClaimants).
 
 // ExcludedClaimants parses a gc.exclude_claimants value into its member
 // identities: comma-separated, each trimmed, empty members dropped. A nil
