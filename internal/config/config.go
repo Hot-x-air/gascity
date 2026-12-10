@@ -761,6 +761,9 @@ type AgentOverride struct {
 	// AutoReclaimStaleClaims overrides Agent.AutoReclaimStaleClaims (see that
 	// field for semantics).
 	AutoReclaimStaleClaims *bool `toml:"auto_reclaim_stale_claims,omitempty"`
+	// RoutedClaimAllow replaces Agent.RoutedClaimAllow (see that field for
+	// semantics). An empty list leaves the agent's value unchanged.
+	RoutedClaimAllow []string `toml:"routed_claim_allow,omitempty"`
 	// InstallAgentHooks overrides the agent's install_agent_hooks list.
 	InstallAgentHooks []string `toml:"install_agent_hooks,omitempty"`
 	// Skills is a tombstone field retained for v0.15.1 backwards
@@ -3978,6 +3981,15 @@ type Agent struct {
 	// route-matched candidate's only claim blocker is an existing assignee.
 	// Off by default; staleness is decided entirely by bd's own lease TTL.
 	AutoReclaimStaleClaims bool `toml:"auto_reclaim_stale_claims,omitempty"`
+	// RoutedClaimAllow narrows the routed pool tier to the routed work this
+	// agent is for. Each entry is "label:<name>" (admit a bead carrying that
+	// label) or "formula:<name>" (admit a bead belonging to that formula's
+	// workflow: gc.formula_name, else the first segment of gc.step_id); a
+	// name ending in "*" matches by prefix. When set, a ready unassigned bead
+	// routed to this agent is served, claimed and counted as pool demand only
+	// if some entry admits it. Empty (the default) admits all routed work.
+	// Work already assigned to a session is never filtered.
+	RoutedClaimAllow []string `toml:"routed_claim_allow,omitempty"`
 	// InstallAgentHooks overrides workspace-level install_agent_hooks for this agent.
 	// When set, replaces (not adds to) the workspace default.
 	InstallAgentHooks []string `toml:"install_agent_hooks,omitempty"`
@@ -4156,6 +4168,7 @@ func (a Agent) Clone() Agent {
 	out.ProcessNames = append([]string(nil), a.ProcessNames...)
 	out.NamepoolNames = append([]string(nil), a.NamepoolNames...)
 	out.InstallAgentHooks = append([]string(nil), a.InstallAgentHooks...)
+	out.RoutedClaimAllow = append([]string(nil), a.RoutedClaimAllow...)
 	out.Skills = append([]string(nil), a.Skills...)
 	out.MCP = append([]string(nil), a.MCP...)
 	out.SessionSetup = append([]string(nil), a.SessionSetup...)
@@ -4691,6 +4704,9 @@ func ValidateAgents(agents []Agent) error {
 			// valid
 		default:
 			return fmt.Errorf("agent %q: lifecycle must be %q or empty, got %q", a.QualifiedName(), AgentLifecycleOneShot, a.Lifecycle)
+		}
+		if _, err := ParseRoutedClaimAllow(a.RoutedClaimAllow); err != nil {
+			return fmt.Errorf("agent %q: %w", a.QualifiedName(), err)
 		}
 		// PromptFlag required when prompt_mode = "flag".
 		if a.PromptMode == "flag" && a.PromptFlag == "" {
