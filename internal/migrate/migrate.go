@@ -93,6 +93,7 @@ type agentFile struct {
 	MaxSessionAgeJitter     string                  `toml:"max_session_age_jitter,omitempty"`
 	SleepAfterIdle          string                  `toml:"sleep_after_idle,omitempty"`
 	AutoReclaimStaleClaims  bool                    `toml:"auto_reclaim_stale_claims,omitempty"`
+	RoutedClaimAllow        []string                `toml:"routed_claim_allow,omitempty"`
 	AssignedWorkDeferLimit  *int                    `toml:"assigned_work_defer_limit,omitempty"`
 	InstallAgentHooks       []string                `toml:"install_agent_hooks,omitempty"`
 	HooksInstalled          *bool                   `toml:"hooks_installed,omitempty"`
@@ -952,6 +953,7 @@ func agentConfigFromAgent(agent config.Agent) agentFile {
 		MaxSessionAgeJitter:     agent.MaxSessionAgeJitter,
 		SleepAfterIdle:          agent.SleepAfterIdle,
 		AutoReclaimStaleClaims:  agent.AutoReclaimStaleClaims,
+		RoutedClaimAllow:        agent.RoutedClaimAllow,
 		AssignedWorkDeferLimit:  agent.AssignedWorkDeferLimit,
 		InstallAgentHooks:       agent.InstallAgentHooks,
 		HooksInstalled:          agent.HooksInstalled,
