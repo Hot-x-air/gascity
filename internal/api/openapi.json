@@ -458,6 +458,15 @@
           "Rig": {
             "type": "string"
           },
+          "RoutedClaimAllow": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "ScaleCheck": {
             "type": [
               "string",
@@ -609,6 +618,7 @@
           "AssignedWorkDeferLimit",
           "SleepAfterIdle",
           "AutoReclaimStaleClaims",
+          "RoutedClaimAllow",
           "InstallAgentHooks",
           "Skills",
           "MCP",

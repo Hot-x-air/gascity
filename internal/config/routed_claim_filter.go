@@ -202,16 +202,6 @@ func (f RoutedClaimFilter) jqPredicate() string {
 	return `(` + strings.Join(clauses, ` or `) + `)`
 }
 
-// routedClaimJQClause returns a jq select(...) clause keeping only rows the
-// filter allows, or "" for the zero filter so an unfiltered agent's query is
-// byte-for-byte unchanged.
-func (f RoutedClaimFilter) routedClaimJQClause() string {
-	if !f.Active() {
-		return ""
-	}
-	return ` | select(` + f.jqPredicate() + `)`
-}
-
 // routedClaimFilterScript drops, in place, the rows of the JSON array in
 // shellVar the filter does not allow. Like excludeClaimantsFilterScript it
 // runs right after a routed read and before the tier picks its row, so a
