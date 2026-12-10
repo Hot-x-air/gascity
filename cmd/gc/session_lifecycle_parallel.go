@@ -2942,7 +2942,7 @@ func commitAsyncStartResultWithContext(
 		return false
 	}
 	if sp != nil && refreshed.err == nil && !startOutcomeDefersCommit(refreshed.outcome) && !startResultRequiresStoreOnlyCommit(refreshed) {
-		_ = clearReconcilerDrainAckMetadata(sp, refreshed.prepared.candidate.name())
+		_ = clearDrainAckResidueAfterStart(sp, refreshed.prepared.candidate.name(), refreshed.prepared.cfg.Env[runtime.InstanceTokenEnv])
 	}
 	verdict := commitStartResultTraced(refreshed, sessFront, clk, rec, wave, stdout, stderr, trace)
 	if verdict == startCommitStale {
@@ -6060,7 +6060,7 @@ func executePlannedStartsTraced(
 					continue
 				}
 				if result.err == nil && !startOutcomeDefersCommit(result.outcome) && !startResultRequiresStoreOnlyCommit(result) {
-					_ = clearReconcilerDrainAckMetadata(sp, result.prepared.candidate.name())
+					_ = clearDrainAckResidueAfterStart(sp, result.prepared.candidate.name(), result.prepared.cfg.Env[runtime.InstanceTokenEnv])
 				}
 				switch commitStartResultTraced(result, sessFront, clk, rec, wave, stdout, stderr, trace) {
 				case startCommitSucceeded:
