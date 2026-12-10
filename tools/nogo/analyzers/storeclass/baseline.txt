@@ -1562,7 +1562,6 @@ cmd/gc/session_resolve.go	resolveSessionID	mint	1
 cmd/gc/session_resolve.go	resolveSessionID	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDAllowClosedWithConfig	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamed	raw-param	1
-cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamedBeforeReopen	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamedWithMetadata	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDWithConfig	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDWithOptions	mint	1

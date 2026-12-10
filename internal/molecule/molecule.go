@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +67,14 @@ type Options struct {
 	// who initiated it) that must be present before any worker can claim
 	// the work.
 	RootMetadata map[string]string
+
+	// ExcludeClaimants is merged into gc.exclude_claimants on every non-root
+	// bead, atomically with its creation, alongside any members the step
+	// already declares. Sling copies the work bead's exclusions here so a
+	// workflow step is never visible to the pool without them: `gc hook
+	// --claim` enforces the key on the bead it claims, and a step that lacked
+	// it was handed to the very identity the work bead excluded.
+	ExcludeClaimants []string
 
 	nativeStepTopologyPrepared bool
 	stampAttachRootID          bool
@@ -991,6 +1000,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 			stampFormulaVars(vars, &b)
 			b.Metadata = withRootMetadata(b.Metadata, opts.RootMetadata)
 		} else {
+			b.Metadata = withExcludedClaimants(b.Metadata, opts.ExcludeClaimants)
 			// graph.v2 workflows and their retry/Ralph attempt sub-recipes
 			// use step beads as independently routable actionable work, not
 			// scaffolding — skip the #1039 coercion so Ready() still surfaces
@@ -1639,6 +1649,29 @@ func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 	}
 	for k, v := range rootMeta {
 		meta[k] = v
+	}
+	return meta
+}
+
+// withExcludedClaimants returns meta with every member of excluded added to its
+// gc.exclude_claimants, keeping the members it already names and their order.
+// Both step-creation paths (per-bead create and graph-apply) share it so
+// Options.ExcludeClaimants lands identically.
+func withExcludedClaimants(meta map[string]string, excluded []string) map[string]string {
+	if len(excluded) == 0 {
+		return meta
+	}
+	if meta == nil {
+		meta = make(map[string]string, 1)
+	}
+	members := beadmeta.ExcludedClaimants(meta[beadmeta.ExcludeClaimantsMetadataKey])
+	for _, identity := range excluded {
+		if identity = strings.TrimSpace(identity); identity != "" && !slices.Contains(members, identity) {
+			members = append(members, identity)
+		}
+	}
+	if len(members) > 0 {
+		meta[beadmeta.ExcludeClaimantsMetadataKey] = strings.Join(members, ",")
 	}
 	return meta
 }
