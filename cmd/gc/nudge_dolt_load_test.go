@@ -331,19 +331,58 @@ func TestClosedTargetExpiryKeepsNudgeForLiveSuccessor(t *testing.T) {
 // fakeClosedTargetExpirer is a closedTargetNudgeExpirer over a fixed target
 // list that records what it was asked to expire.
 type fakeClosedTargetExpirer struct {
-	targets []string
-	calls   int
-	closed  map[string]bool
+	targets    []string
+	targetsErr error
+	expireErr  error
+	calls      int
+	closed     map[string]bool
 }
 
 func (f *fakeClosedTargetExpirer) PendingSessionTargets() ([]string, error) {
-	return f.targets, nil
+	return f.targets, f.targetsErr
 }
 
 func (f *fakeClosedTargetExpirer) ExpireForClosedSessions(closed, _ map[string]bool, _ time.Time) (int, error) {
 	f.calls++
 	f.closed = closed
+	if f.expireErr != nil {
+		return 0, f.expireErr
+	}
 	return len(closed), nil
+}
+
+func TestClosedTargetExpiryReturnsQueueErrors(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	store := openNudgeBeadStore(dir).Store
+	sess := createClosedTargetTestSession(t, store, "sess-closed", "")
+	if err := store.Close(sess.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	now := time.Now().Add(nudgeClosedTargetGrace + time.Minute)
+	listErr := errors.New("list pending session targets")
+	expireErr := errors.New("expire closed sessions")
+	for _, tc := range []struct {
+		name      string
+		queue     fakeClosedTargetExpirer
+		wantErr   error
+		wantCalls int
+	}{
+		{name: "list", queue: fakeClosedTargetExpirer{targetsErr: listErr}, wantErr: listErr},
+		{name: "expire", queue: fakeClosedTargetExpirer{targets: []string{sess.ID}, expireErr: expireErr}, wantErr: expireErr, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks closedTargetNudgeChecks
+			emptyCensus := func() ([]session.Info, error) { return nil, nil }
+			n, err := expireNudgesForClosedSessions(&tc.queue, dir, &config.City{}, beads.SessionStore{Store: store}, emptyCensus, &checks, now)
+			if n != 0 || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expire = %d, %v; want 0, %v", n, err, tc.wantErr)
+			}
+			if tc.queue.calls != tc.wantCalls {
+				t.Fatalf("ExpireForClosedSessions calls = %d, want %d", tc.queue.calls, tc.wantCalls)
+			}
+		})
+	}
 }
 
 // gc-snsf.247 review F5: a session is expired only on a read in the same pass
