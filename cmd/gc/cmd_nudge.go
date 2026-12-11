@@ -1193,6 +1193,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 	var lastFreeOS time.Time
 	var idleTicksSinceObserve int
 	gate := newNudgePollGate()
+	sessionCache := &nudgePollSessionCache{}
 	skips := &nudgePollSkips{cityPath: target.cityPath}
 	defer func() { skips.flush(time.Now(), stderr) }()
 	for {
@@ -1242,7 +1243,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
 			return 0
 		}
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		obs, err := sessionCache.observe(target, sessStore, sp)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe
@@ -1823,7 +1824,15 @@ func canRequestManagedNudgeWake(target nudgeTarget, store beads.Store) bool {
 // hold: a held session keeps the nudge queued.
 func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message string, stderr io.Writer) (sessionNudgeResult, error) {
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
-	outcome, err := enqueueManagedNudgeThenWake(target, store, item)
+	var outcome session.WakeRequestOutcome
+	var err error
+	if sessionNudgeAlreadyPending(target, item) {
+		// The identical copy already queued is what the woken session reads;
+		// queue no second one, but still ask for the wake (gc-snsf.247).
+		outcome, err = requestManagedNudgeWake(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
+	} else {
+		outcome, err = enqueueManagedNudgeThenWake(target, store, item)
+	}
 	if err != nil {
 		return sessionNudgeResult{}, err
 	}
@@ -2063,8 +2072,11 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 // queueSessionNudgeWithNote is queueSessionNudgeWithWorker with note, the
 // downgrade wording that replaces the one undelivered names ("" keeps it).
 func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, undelivered worker.NudgeUndeliveredReason, note string) (sessionNudgeResult, error) {
-	if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))); err != nil {
-		return sessionNudgeResult{}, err
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+	if !sessionNudgeAlreadyPending(target, item) {
+		if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+			return sessionNudgeResult{}, err
+		}
 	}
 	// The observe is a session-class read; route through the session store
 	// (identity today). The enqueue above stays on its own nudge store.
@@ -3920,6 +3932,50 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 		add(&dead, item)
 	}
 	return pending, inFlight, dead, nil
+}
+
+// sessionNudgeAlreadyPending reports whether an identical session nudge is
+// already pending for target's session generation and due no later than item.
+// The session would read the same text once either way, so gc session nudge
+// queues no copy: one session collected up to 34 queued "check for assigned
+// work" nudges, 5.7 a minute arriving city-wide, each a wisp row and an open
+// shadow bead (gc-snsf.247). A failed read answers false and the copy is
+// queued as before.
+//
+// Only a fresh copy absorbs the new one: one with no failed delivery attempt
+// and at least half of item's lifetime left, so a copy near its expiry or its
+// attempt limit never stands in for a request it may not deliver. A target
+// sent the same text all day so queues at most one copy per half-lifetime.
+func sessionNudgeAlreadyPending(target nudgeTarget, item queuedNudge) bool {
+	pending, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, item.CreatedAt)
+	if err != nil {
+		return false
+	}
+	for _, existing := range pending {
+		if existing.Reference == nil && item.Reference == nil &&
+			existing.Agent == item.Agent && existing.SessionID == item.SessionID &&
+			existing.ContinuationEpoch == item.ContinuationEpoch &&
+			existing.Source == item.Source && existing.Message == item.Message &&
+			!existing.DeliverAfter.After(item.DeliverAfter) &&
+			queuedNudgeFreshEnoughToCoalesce(existing, item) {
+			return true
+		}
+	}
+	return false
+}
+
+// queuedNudgeFreshEnoughToCoalesce reports whether existing may stand in for
+// item: it has no failed delivery attempt, and it expires no earlier than half
+// of item's lifetime from now (item.CreatedAt).
+func queuedNudgeFreshEnoughToCoalesce(existing, item queuedNudge) bool {
+	if existing.Attempts > 0 || existing.LastError != "" {
+		return false
+	}
+	if existing.ExpiresAt.IsZero() || item.ExpiresAt.IsZero() {
+		return existing.ExpiresAt.IsZero() && item.ExpiresAt.IsZero()
+	}
+	halfLife := item.ExpiresAt.Sub(item.CreatedAt) / 2
+	return !existing.ExpiresAt.Before(item.CreatedAt.Add(halfLife))
 }
 
 func listQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {

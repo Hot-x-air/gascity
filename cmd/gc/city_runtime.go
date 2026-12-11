@@ -237,7 +237,11 @@ type CityRuntime struct {
 	orderSweepWatchdogNotClosedBackoff time.Duration
 	orderTrackingRetentionWatchdogLast time.Time
 	nudgeMailSweepWatchdogLast         time.Time
-	wispIndexMigrationApplied          bool
+	// nudgeClosedTargetChecks is this city's closed-target expiry state
+	// (gc-snsf.247), kept per runtime so cities sharing a supervisor process
+	// never see each other's session ids.
+	nudgeClosedTargetChecks   closedTargetNudgeChecks
+	wispIndexMigrationApplied bool
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
@@ -2474,9 +2478,14 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(cfg *config.City, now time.Time
 	// payers left (a crash, a failing store), so a legacy-dispatcher city
 	// converges with only the controller running. The supervisor dispatcher
 	// runs the same maintenance every pass.
-	if _, err := openNudgeQueue(cr.cityPath, nudgeStore).Queue.Maintain(context.Background(), now); err != nil && cr.stderr != nil {
+	nudgeQueue := openNudgeQueue(cr.cityPath, nudgeStore)
+	if _, err := nudgeQueue.Queue.Maintain(context.Background(), now); err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: nudge queue maintenance: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
+	// Then expire the nudges fenced to a closed session that no live successor
+	// may adopt (gc-snsf.247). It runs here, not in the supervisor dispatcher,
+	// so a legacy-dispatcher city with gc nudge poll sidecars runs it too.
+	cr.expireClosedTargetNudges(cfg, nudgeQueue.Queue, now)
 	// Load nudge state to protect live nudge IDs. A missing state file is not an
 	// error (LoadState returns empty state), so any error here is a real
 	// read/parse failure: fail closed and skip this sweep rather than sweeping
