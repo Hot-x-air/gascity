@@ -11,10 +11,12 @@ import (
 )
 
 // idListBd answers bd list with the rows --id names (every closed row when
-// there is no --id) and bd query with no rows, recording each bd list call.
+// there is no --id) and bd query with no rows, recording each bd list and bd
+// query call.
 type idListBd struct {
 	mu          sync.Mutex
 	lists       []string
+	queries     []string
 	refuseIDArg bool
 	closedRows  []string
 }
@@ -26,6 +28,9 @@ func (f *idListBd) runner(_, name string, args ...string) ([]byte, error) {
 	}
 	switch args[0] {
 	case "query":
+		f.mu.Lock()
+		f.queries = append(f.queries, full)
+		f.mu.Unlock()
 		return []byte(`[]`), nil
 	case "list":
 	default:
@@ -49,6 +54,12 @@ func (f *idListBd) runner(_, name string, args ...string) ([]byte, error) {
 		parts = append(parts, fmt.Sprintf(`{"id":%q,"title":"t","status":"closed","issue_type":"task","created_at":"2026-12-11T00:00:00Z"}`, id))
 	}
 	return []byte("[" + strings.Join(parts, ",") + "]"), nil
+}
+
+func (f *idListBd) queryCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.queries...)
 }
 
 func (f *idListBd) listCalls() []string {
@@ -99,6 +110,45 @@ func TestBdStoreListIDPushdownFallsBackWhenRefused(t *testing.T) {
 	}
 	if strings.Contains(calls[2], "--id=") {
 		t.Fatalf("read after refusal still sent --id: %q", calls[2])
+	}
+}
+
+// gc-snsf.247 (review F4): the same lookup's wisp leg, bd query, is narrowed
+// to the ID set too, not left reading every closed wisp.
+func TestBdStoreListPushesIDsToBdQueryWispLeg(t *testing.T) {
+	fake := &idListBd{closedRows: []string{"gc-a"}}
+	s := beads.NewBdStore("/city", fake.runner)
+	if _, err := s.List(beads.ListQuery{IDs: []string{"gc-a", "gc-wisp-b"}, TierMode: beads.TierBoth, Status: "closed"}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	queries := fake.queryCalls()
+	if len(queries) != 1 {
+		t.Fatalf("bd query calls = %v, want 1", queries)
+	}
+	want := "ephemeral=true AND status=closed AND (id=gc-a OR id=gc-wisp-b)"
+	if !strings.Contains(queries[0], want) {
+		t.Fatalf("bd query call = %q, want the clause %q", queries[0], want)
+	}
+}
+
+// An ID bd query would read as a wildcard, or a set over the cap, is not
+// pushed to the wisp leg; the read stays unnarrowed and Go filters it.
+func TestBdStoreListDoesNotPushUnsafeIDsToBdQuery(t *testing.T) {
+	big := make([]string, 501)
+	for i := range big {
+		big[i] = fmt.Sprintf("gc-%d", i)
+	}
+	for _, ids := range [][]string{{"gc-*"}, {"gc-a", "rig/agent.name"}, big} {
+		fake := &idListBd{}
+		s := beads.NewBdStore("/city", fake.runner)
+		if _, err := s.List(beads.ListQuery{IDs: ids, TierMode: beads.TierBoth, Status: "closed"}); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		for _, q := range fake.queryCalls() {
+			if strings.Contains(q, "id=") {
+				t.Fatalf("pushed an unsafe ID set to bd query: %q", q)
+			}
+		}
 	}
 }
 

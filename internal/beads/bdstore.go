@@ -3355,6 +3355,10 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	// An ID set narrows the read too, as --id does for the bd list leg.
+	if idClause, ok := bdQueryIDClause(serverQuery.IDs); ok {
+		clauses = append(clauses, idClause)
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {

@@ -1,41 +1,47 @@
 package main
 
 import (
-	"sync"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
-// A queued nudge fenced to a session bead that has closed can never be
-// delivered: the dispatcher walks only open sessions, and the poller of a
-// closed session has exited. Until its 24-hour expiry such an item sits in
-// Pending, and its open shadow bead is one more row every unindexed wisp scan
-// parses (gc-snsf.247: 6,934 queued nudges for 217 closed sessions). The
-// dispatcher expires them each pass, as a dead letter with a reason; the shadow
-// beads are terminalized and closed through the shadow-debt ledger, never
-// deleted.
+// A queued nudge fenced to a session bead that has closed waits for a
+// successor: the claim path's Leg B (queuedNudgeClaimableForTarget) lets a
+// fence-holding session with the same queue key adopt it, and dead-lettering it
+// on a respawn is the bug adoption fixed (ga-bow, #5816). When no such session
+// exists the item sits in Pending until its 24-hour expiry, and its open shadow
+// bead is one more row every unindexed wisp scan parses (gc-snsf.247: 6,934
+// queued nudges for 217 closed sessions). The nudge-mail sweep watchdog, which
+// runs in every dispatcher mode, expires those items as dead letters with a
+// reason; the shadow beads are terminalized and closed through the shadow-debt
+// ledger, never deleted.
 
 // nudgeClosedTargetReason is the last_error and terminal reason stamped on a
 // nudge expired because its target session bead is closed.
 const nudgeClosedTargetReason = "target session closed"
 
-// nudgeClosedTargetConfirmBudget caps the session beads one dispatch pass reads
-// to confirm they are closed. The remaining candidates wait for later passes.
+// nudgeClosedTargetConfirmBudget caps the session beads one pass reads to
+// confirm they are closed. The remaining candidates wait for later passes.
 const nudgeClosedTargetConfirmBudget = 25
-
-// nudgeConfirmedClosedSessions remembers, for the life of the process, the
-// session bead ids a store read has confirmed closed, so each is read once.
-// A session that reopens shows up in the open snapshot, which is checked first.
-var nudgeConfirmedClosedSessions sync.Map
 
 // nudgeClosedTargetRecheckAfter is how long a candidate the store did not
 // confirm closed (open, missing or unreadable) is left before it is read
 // again, so a session the snapshot misses is not read on every pass.
 const nudgeClosedTargetRecheckAfter = 10 * time.Minute
 
-// nudgeClosedTargetCheckedAt remembers when each such candidate was read.
-var nudgeClosedTargetCheckedAt sync.Map
+// closedTargetNudgeChecks remembers, for one city runtime, when each candidate
+// the store did not confirm closed was last read. It only skips work: a
+// session is expired only on a read, in the same pass, that finds it closed.
+// Entries for sessions no pending item names any more are dropped each pass.
+// The zero value is ready to use; it is not safe for concurrent passes.
+type closedTargetNudgeChecks struct {
+	checkedAt map[string]time.Time
+}
 
 // closedTargetNudgeExpirer is the optional queue surface the closed-target pass
 // needs. The file queue implements it; a queue that does not is left alone.
@@ -44,40 +50,50 @@ type closedTargetNudgeExpirer interface {
 	// items are fenced to.
 	PendingSessionTargets() ([]string, error)
 	// ExpireForClosedSessions dead-letters every pending item fenced to one of
-	// closed, owing its shadow an expired record, and reports how many.
-	ExpireForClosedSessions(closed map[string]bool, now time.Time) (int, error)
+	// closed whose agent no key in adoptable names, owing its shadow an
+	// expired record, and reports how many.
+	ExpireForClosedSessions(closed, adoptable map[string]bool, now time.Time) (int, error)
 }
 
 // expireNudgesForClosedSessions expires the pending nudges whose target
-// session bead is confirmed closed. A candidate is any fenced session id that
-// is not in the open snapshot; it counts as closed only when a store read says
-// so, so a session the snapshot missed, or one the store cannot find, keeps
-// its nudges.
-func expireNudgesForClosedSessions(queue any, sessStore beads.Store, sessionBeads *sessionBeadSnapshot, now time.Time) (int, error) {
+// session bead is confirmed closed and that no live successor may adopt.
+//
+// liveCensus lists the open sessions, read once per pass and only when an item
+// is fenced to a session. A candidate is any fenced session id the census does
+// not list; it counts as closed only when a store read in this pass says so,
+// so a session the census missed, or one the store cannot find, keeps its
+// nudges. Every queue key of a listed session that holds a nudge fence
+// (sessionHoldsNudgeFence) marks the items queued under it as adoptable, and
+// those stay for that successor. A census that fails expires nothing.
+func expireNudgesForClosedSessions(queue any, cityPath string, cfg *config.City, sessStore beads.SessionStore, liveCensus func() ([]session.Info, error), checks *closedTargetNudgeChecks, now time.Time) (int, error) {
 	expirer, ok := queue.(closedTargetNudgeExpirer)
-	if !ok || sessStore == nil || sessionBeads == nil {
+	if !ok || beads.IsNilStore(sessStore) || liveCensus == nil || checks == nil {
 		return 0, nil
 	}
 	targets, err := expirer.PendingSessionTargets()
-	if err != nil || len(targets) == 0 {
+	if err != nil {
 		return 0, err
 	}
-	open := make(map[string]bool)
-	for _, info := range sessionBeads.OpenInfos() {
+	checks.prune(targets)
+	if len(targets) == 0 {
+		return 0, nil
+	}
+	live, err := liveCensus()
+	if err != nil {
+		return 0, err
+	}
+	open := make(map[string]bool, len(live))
+	for _, info := range live {
 		open[info.ID] = true
 	}
 	closed := make(map[string]bool)
 	budget := nudgeClosedTargetConfirmBudget
 	for _, id := range targets {
 		if open[id] {
-			nudgeConfirmedClosedSessions.Delete(id)
+			delete(checks.checkedAt, id)
 			continue
 		}
-		if _, known := nudgeConfirmedClosedSessions.Load(id); known {
-			closed[id] = true
-			continue
-		}
-		if at, checked := nudgeClosedTargetCheckedAt.Load(id); checked && now.Sub(at.(time.Time)) < nudgeClosedTargetRecheckAfter {
+		if at, checked := checks.checkedAt[id]; checked && now.Sub(at) < nudgeClosedTargetRecheckAfter {
 			continue
 		}
 		if budget == 0 {
@@ -86,15 +102,86 @@ func expireNudgesForClosedSessions(queue any, sessStore beads.Store, sessionBead
 		budget--
 		b, err := sessStore.Get(id)
 		if err != nil || b.Status != "closed" {
-			nudgeClosedTargetCheckedAt.Store(id, now)
+			checks.record(id, now)
 			continue
 		}
-		nudgeClosedTargetCheckedAt.Delete(id)
-		nudgeConfirmedClosedSessions.Store(id, struct{}{})
+		delete(checks.checkedAt, id)
 		closed[id] = true
 	}
 	if len(closed) == 0 {
 		return 0, nil
 	}
-	return expirer.ExpireForClosedSessions(closed, now)
+	return expirer.ExpireForClosedSessions(closed, nudgeAdoptableQueueKeys(cityPath, cfg, live), now)
+}
+
+// expireClosedTargetNudges runs the closed-target expiry for this city from
+// the nudge-mail sweep watchdog, which every dispatcher mode runs. The census
+// reads the session beads live, past the cache, so a successor another
+// process created since the last reconcile still keeps its nudges.
+func (cr *CityRuntime) expireClosedTargetNudges(cfg *config.City, queue any, now time.Time) {
+	sessions := cr.sessionsBeadStore()
+	census := func() ([]session.Info, error) {
+		snap, err := loadSessionBeadSnapshotLive(sessions, true)
+		if err != nil {
+			return nil, err
+		}
+		return snap.OpenInfos(), nil
+	}
+	n, err := expireNudgesForClosedSessions(queue, cr.cityPath, cfg, sessions, census, &cr.nudgeClosedTargetChecks, now)
+	if cr.stderr == nil {
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: expiring nudges for closed sessions: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
+	}
+	if n > 0 {
+		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: expired %d queued nudges for closed sessions\n", cr.logPrefix, n) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// nudgeAdoptableQueueKeys returns every queue key of the sessions in infos
+// that hold a nudge fence: an item queued under one of them may be adopted by
+// that session when its own fenced session is gone.
+func nudgeAdoptableQueueKeys(cityPath string, cfg *config.City, infos []session.Info) map[string]bool {
+	keys := make(map[string]bool)
+	for _, info := range infos {
+		if !sessionHoldsNudgeFence(info) {
+			continue
+		}
+		for _, key := range resolveNudgeTargetFromSessionInfo(cityPath, cfg, info).queueKeys() {
+			keys[key] = true
+		}
+	}
+	return keys
+}
+
+// prune drops the entries for sessions no pending item is fenced to.
+func (c *closedTargetNudgeChecks) prune(targets []string) {
+	if len(c.checkedAt) == 0 {
+		return
+	}
+	pending := make(map[string]bool, len(targets))
+	for _, id := range targets {
+		pending[id] = true
+	}
+	for id := range c.checkedAt {
+		if !pending[id] {
+			delete(c.checkedAt, id)
+		}
+	}
+}
+
+// record notes that id was read at now and not confirmed closed.
+func (c *closedTargetNudgeChecks) record(id string, now time.Time) {
+	if c.checkedAt == nil {
+		c.checkedAt = make(map[string]time.Time)
+	}
+	c.checkedAt[id] = now
+}
+
+// nudgeItemAdoptable reports whether agent, a queued item's Agent, is a queue
+// key of a fence-holding session.
+func nudgeItemAdoptable(adoptable map[string]bool, agent string) bool {
+	agent = strings.TrimSpace(agent)
+	return agent != "" && adoptable[agent]
 }

@@ -1532,26 +1532,29 @@ func (q *fileNudgeQueue) RepinClaims(ids []string, batch string) error {
 }
 
 // PendingSessionTargets returns the distinct session ids pending items are
-// fenced to, in queue order.
+// fenced to, in queue order. It reads the queue without the lock, as DueKeys
+// does: ExpireForClosedSessions rechecks every item under the lock.
 func (q *fileNudgeQueue) PendingSessionTargets() ([]string, error) {
+	state, err := nudgequeue.LoadState(q.cityPath)
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	err := withNudgeQueueState(q.cityPath, "closed-target scan", func(state *nudgeQueueState) error {
-		seen := make(map[string]bool)
-		for _, item := range state.Pending {
-			if item.SessionID == "" || seen[item.SessionID] {
-				continue
-			}
-			seen[item.SessionID] = true
-			out = append(out, item.SessionID)
+	seen := make(map[string]bool)
+	for _, item := range state.Pending {
+		if item.SessionID == "" || seen[item.SessionID] {
+			continue
 		}
-		return nil
-	})
-	return out, err
+		seen[item.SessionID] = true
+		out = append(out, item.SessionID)
+	}
+	return out, nil
 }
 
 // ExpireForClosedSessions dead-letters the pending items fenced to a closed
-// session, then pays their shadows' terminal records.
-func (q *fileNudgeQueue) ExpireForClosedSessions(closed map[string]bool, now time.Time) (int, error) {
+// session that no fence-holding session may adopt, then pays their shadows'
+// terminal records.
+func (q *fileNudgeQueue) ExpireForClosedSessions(closed, adoptable map[string]bool, now time.Time) (int, error) {
 	if len(closed) == 0 {
 		return 0, nil
 	}
@@ -1559,7 +1562,7 @@ func (q *fileNudgeQueue) ExpireForClosedSessions(closed map[string]bool, now tim
 	ledger := newNudgeShadowLedger(now)
 	err := updateNudgeQueueState(q.cityPath, "closed-target expiry", func(state *nudgeQueueState) error {
 		ledger.reset()
-		expired = expireQueuedNudgesForClosedSessions(state, ledger, closed, now)
+		expired = expireQueuedNudgesForClosedSessions(state, ledger, closed, adoptable, now)
 		return nil
 	})
 	if err != nil {
@@ -1570,12 +1573,14 @@ func (q *fileNudgeQueue) ExpireForClosedSessions(closed map[string]bool, now tim
 }
 
 // expireQueuedNudgesForClosedSessions is the in-lock half of
-// ExpireForClosedSessions. It is pure: it touches no store.
-func expireQueuedNudgesForClosedSessions(state *nudgeQueueState, ledger *nudgeShadowLedger, closed map[string]bool, now time.Time) int {
+// ExpireForClosedSessions. It is pure: it touches no store. An item whose
+// Agent is a queue key in adoptable is kept for that successor (Leg B of
+// queuedNudgeClaimableForTarget).
+func expireQueuedNudgesForClosedSessions(state *nudgeQueueState, ledger *nudgeShadowLedger, closed, adoptable map[string]bool, now time.Time) int {
 	expired := 0
 	kept := state.Pending[:0]
 	for _, item := range state.Pending {
-		if item.SessionID != "" && closed[item.SessionID] {
+		if item.SessionID != "" && closed[item.SessionID] && !nudgeItemAdoptable(adoptable, item.Agent) {
 			item.LastError = nudgeClosedTargetReason
 			expireQueuedNudge(state, ledger, item, now)
 			expired++

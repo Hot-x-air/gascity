@@ -41,3 +41,24 @@ func (s *BdStore) runBDListWithIDs(args []string, ids []string) ([]byte, error) 
 	s.listIDPushdownOff.Store(true)
 	return s.runBDTransientRead(args...)
 }
+
+// bdQueryIDClause returns the bd query clause that narrows the wisp leg of an
+// ID-set read to ids, "(id=a OR id=b ...)", or false when the set cannot be
+// pushed: empty, larger than bdListIDPushdownMax, or holding an ID that is not
+// a plain bead ID (isWispQueryableID; bd query treats * in an id as a
+// wildcard). The bd list --id pushdown narrows only the issues leg; without
+// this the same closed-blocker lookup still read every closed wisp
+// (gc-snsf.247). applyListQuery still filters the rows bd returns by exact ID.
+func bdQueryIDClause(ids []string) (string, bool) {
+	if len(ids) == 0 || len(ids) > bdListIDPushdownMax {
+		return "", false
+	}
+	terms := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if !isWispQueryableID(id) {
+			return "", false
+		}
+		terms = append(terms, "id="+id)
+	}
+	return "(" + strings.Join(terms, " OR ") + ")", true
+}
