@@ -790,24 +790,10 @@ func noMaintenanceDeadline() time.Time {
 	return time.Now().Add(24 * time.Hour)
 }
 
-// recordNudgeDispatchSkips merges a dispatch tick's per-reason skip counts
-// into the queue state's running totals. Called at most once per tick, after
-// the per-session loop finishes, so it never nests inside the loop's own
-// withNudgeQueueState-backed calls (claimDueQueuedNudgesForTarget et al) —
-// the queue lock is a per-process flock and is not reentrant.
+// recordNudgeDispatchSkips runs after the dispatch loop has released its
+// queue locks. The queue lock is not reentrant.
 func recordNudgeDispatchSkips(cityPath string, counts map[string]int64) error {
-	if len(counts) == 0 {
-		return nil
-	}
-	return withNudgeQueueState(cityPath, "record_skips", func(state *nudgeQueueState) error {
-		if state.DispatchSkips == nil {
-			state.DispatchSkips = make(map[string]int64, len(counts))
-		}
-		for reason, n := range counts {
-			state.DispatchSkips[reason] += n
-		}
-		return nil
-	})
+	return nudgequeue.RecordDispatchSkipsWithin(cityPath, counts, nudgeQueueLockWait())
 }
 
 // nudgeMaintenanceSweepBudget bounds how long a single
@@ -1519,11 +1505,7 @@ func (q *fileNudgeQueue) RecordDispatchSkips(counts map[string]int64) error {
 
 // DispatchSkips reads the persisted skip totals without the lock.
 func (q *fileNudgeQueue) DispatchSkips() (map[string]int64, error) {
-	state, err := nudgequeue.LoadState(q.cityPath)
-	if err != nil {
-		return nil, err
-	}
-	return state.DispatchSkips, nil
+	return nudgequeue.LoadDispatchSkips(q.cityPath)
 }
 
 // RepinClaims pins the in-flight ids to batch, all or nothing.

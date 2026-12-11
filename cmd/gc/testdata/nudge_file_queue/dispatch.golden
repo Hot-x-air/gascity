@@ -120,7 +120,7 @@ state.json:
 
 ### dispatch one supervisor pass
 result: delivered=0 err=<nil>
-rewrote_state: true
+rewrote_state: false
 store_opens: 0 store_closes: 0 census_calls: 0 wake_pings: 0
 state.json:
 {
@@ -167,11 +167,7 @@ state.json:
       "lease_until": "TZERO-1",
       "dead_at": "TZERO-1"
     }
-  ],
-  "dispatch_skips": {
-    "not-matched": 2,
-    "not-running": 1
-  }
+  ]
 }
 
 ### read the dispatch skip counters
@@ -223,10 +219,6 @@ state.json:
       "lease_until": "TZERO-1",
       "dead_at": "TZERO-1"
     }
-  ],
-  "dispatch_skips": {
-    "not-matched": 2,
-    "not-running": 1
-  }
+  ]
 }
 

@@ -2740,8 +2740,29 @@ func TestCmdNudgeStatusSurfacesDispatchSkips(t *testing.T) {
 	}
 	t.Setenv("GC_CITY", cityDir)
 
-	if err := recordNudgeDispatchSkips(cityDir, map[string]int64{"not-running": 3, "observe-error": 1}); err != nil {
+	// Seed a queue and the legacy-format total as an upgrade would find them.
+	if err := nudgequeue.WithState(cityDir, func(state *nudgequeue.State) error {
+		state.Pending = []nudgequeue.Item{newQueuedNudge("mayor", "pending", time.Now())}
+		state.DispatchSkips = map[string]int64{"not-running": 2}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queuePath := nudgequeue.StatePath(cityDir)
+	before, err := os.Stat(queuePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := recordNudgeDispatchSkips(cityDir, map[string]int64{"not-running": 1, "observe-error": 1}); err != nil {
 		t.Fatalf("recordNudgeDispatchSkips: %v", err)
+	}
+	after, err := os.Stat(queuePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Error("recording skip telemetry rewrote the delivery queue")
 	}
 
 	var jsonOut, jsonErr bytes.Buffer

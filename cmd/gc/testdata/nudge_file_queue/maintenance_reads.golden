@@ -1065,7 +1065,7 @@ state.json:
 
 ### record dispatch skips
 result: <nil>
-rewrote_state: true
+rewrote_state: false
 store_opens: 0 store_closes: 0 census_calls: 0 wake_pings: 0
 state.json:
 {
@@ -1161,16 +1161,12 @@ state.json:
         "last_error": "injected shadow write failure"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 2
-  }
+  ]
 }
 
 ### record dispatch skips again
 result: <nil>
-rewrote_state: true
+rewrote_state: false
 store_opens: 0 store_closes: 0 census_calls: 0 wake_pings: 0
 state.json:
 {
@@ -1266,11 +1262,7 @@ state.json:
         "last_error": "injected shadow write failure"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### record no dispatch skips
@@ -1371,11 +1363,7 @@ state.json:
         "last_error": "injected shadow write failure"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### read the dispatch skips
@@ -1476,11 +1464,7 @@ state.json:
         "last_error": "injected shadow write failure"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### a sweep with no store keeps shadowed dead letters
@@ -1560,11 +1544,7 @@ state.json:
         "last_error": "no nudges store is open"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### a sweep inside the debounce does nothing
@@ -1642,11 +1622,7 @@ state.json:
         "last_error": "no nudges store is open"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### a sweep inside the failed payment's backoff leaves the debt
@@ -1724,11 +1700,7 @@ state.json:
         "last_error": "no nudges store is open"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### a sweep after the backoff repairs and confirms; the next pass prunes
@@ -1808,11 +1780,7 @@ state.json:
         "not_before": "TZERO-1"
       }
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### list for alpha (status)
@@ -1866,11 +1834,7 @@ state.json:
       "lease_until": "TZERO-1",
       "dead_at": "TZERO-1"
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### list for the exact agent
@@ -1924,11 +1888,7 @@ state.json:
       "lease_until": "TZERO-1",
       "dead_at": "TZERO-1"
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### list for the empty agent
@@ -1982,11 +1942,7 @@ state.json:
       "lease_until": "TZERO-1",
       "dead_at": "TZERO-1"
     }
-  ],
-  "dispatch_skips": {
-    "kill-pending": 1,
-    "not-matched": 3
-  }
+  ]
 }
 
 ### an unreadable queue is not empty and has no due work
