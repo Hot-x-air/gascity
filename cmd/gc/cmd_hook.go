@@ -327,6 +327,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	if opts.Inject {
 		return 0
 	}
+	// The claim's answer deadline and window run from here (hookCity.startedAt).
+	invokedAt := time.Now()
 	// One composed city config for the whole invocation. The front door loads
 	// it, and the claim's helpers and the drain-ack load it again on their own;
 	// each composition walks city.toml and every pack include, ~0.15-0.2 s on
@@ -385,6 +387,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// do the same immediately after loadCityConfig.
 	resolveRigPaths(cityPath, cfg.Rigs)
 	city := newHookCity(cityPath, cfg)
+	city.startedAt = invokedAt
 
 	// Fence a stale/superseded/unregistered runtime session BEFORE the
 	// city-suspension, agent-resolution, and agent-suspension early returns
@@ -939,6 +942,7 @@ func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryE
 	// views see a claim within a poll (hook_claim_bead_events.go). They are
 	// wrapped before the class route, whose binding writes announce themselves.
 	base := city.claimOps()
+	base.InvokedAt = city.startedAt
 	base.ProvisionWorktree = provisionWorktree
 	ops, proceed := routedHookClaimOps(withHookClaimBeadEvents(base, city.path), opened, err, city.recorder, stderr)
 	if !proceed {
