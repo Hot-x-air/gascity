@@ -337,11 +337,7 @@ func TestDispatchAllQueuedNudgesDeliversStarvedNudgeToBusySession(t *testing.T) 
 	if len(pending) != 0 || len(inFlight) != 0 || len(dead) != 0 {
 		t.Fatalf("queue not drained: pending=%d inFlight=%d dead=%d", len(pending), len(inFlight), len(dead))
 	}
-	state, err := nudgequeue.LoadState(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := state.DispatchSkips["not-delivered"]; got != 0 {
+	if got := readNudgeDispatchSkips(t, dir)["not-delivered"]; got != 0 {
 		t.Fatalf("not-delivered skips = %d, want 0 for a delivered starved item", got)
 	}
 }
@@ -400,11 +396,7 @@ func TestDispatchAllQueuedNudgesAdoptsStarvedNudgeForBusySuccessor(t *testing.T)
 	if len(pending) != 0 || len(inFlight) != 0 || len(dead) != 0 {
 		t.Fatalf("queue not drained: pending=%d inFlight=%d dead=%d", len(pending), len(inFlight), len(dead))
 	}
-	state, err := nudgequeue.LoadState(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := state.DispatchSkips["not-delivered"]; got != 0 {
+	if got := readNudgeDispatchSkips(t, dir)["not-delivered"]; got != 0 {
 		t.Fatalf("not-delivered skips = %d, want 0 for an adopted starved item", got)
 	}
 }
@@ -653,12 +645,8 @@ func TestDispatchAllQueuedNudgesHoldsNudgesForKillFencedSession(t *testing.T) {
 	if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
 		t.Fatalf("queue = pending %d, inFlight %d, dead %d; want the nudge still pending", len(pending), len(inFlight), len(dead))
 	}
-	state, err := nudgequeue.LoadState(dir)
-	if err != nil {
-		t.Fatalf("LoadState: %v", err)
-	}
-	if got := state.DispatchSkips["kill-pending"]; got != 1 {
-		t.Fatalf("DispatchSkips[kill-pending] = %d, want 1 (full map: %#v)", got, state.DispatchSkips)
+	if got := readNudgeDispatchSkips(t, dir)["kill-pending"]; got != 1 {
+		t.Fatalf("DispatchSkips[kill-pending] = %d, want 1", got)
 	}
 }
 
@@ -912,12 +900,8 @@ func TestDispatchAllQueuedNudgesRecordsSkipReasons(t *testing.T) {
 		t.Fatalf("debug output missing agent=worker, got: %q", debugOut.String())
 	}
 
-	state, err := nudgequeue.LoadState(dir)
-	if err != nil {
-		t.Fatalf("LoadState: %v", err)
-	}
-	if got := state.DispatchSkips["not-running"]; got != 1 {
-		t.Fatalf("DispatchSkips[not-running] = %d, want 1 (full map: %#v)", got, state.DispatchSkips)
+	if got := readNudgeDispatchSkips(t, dir)["not-running"]; got != 1 {
+		t.Fatalf("DispatchSkips[not-running] = %d, want 1", got)
 	}
 
 	// The routine skip: a fresh city whose queue holds a pending item for one
@@ -941,13 +925,18 @@ func TestDispatchAllQueuedNudgesRecordsSkipReasons(t *testing.T) {
 		t.Fatalf("debug output missing not-matched skip line, got: %q", unmatchedOut.String())
 	}
 
-	otherState, err := nudgequeue.LoadState(otherDir)
+	if got := readNudgeDispatchSkips(t, otherDir)["not-matched"]; got != 1 {
+		t.Fatalf("DispatchSkips[not-matched] = %d, want 1", got)
+	}
+}
+
+func readNudgeDispatchSkips(t *testing.T, cityPath string) map[string]int64 {
+	t.Helper()
+	skips, err := openNudgeQueue(cityPath, beads.NudgesStore{}).Skips.DispatchSkips()
 	if err != nil {
-		t.Fatalf("LoadState: %v", err)
+		t.Fatal(err)
 	}
-	if got := otherState.DispatchSkips["not-matched"]; got != 1 {
-		t.Fatalf("DispatchSkips[not-matched] = %d, want 1 (full map: %#v)", got, otherState.DispatchSkips)
-	}
+	return skips
 }
 
 func TestNudgeDispatcherIsSupervisor(t *testing.T) {
