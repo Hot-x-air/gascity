@@ -11,7 +11,8 @@
 # This order is exactly that workaround, shipped. It subscribes to
 # bead.updated events; whenever a bead carries a gc.routed_to target it
 # runs `gc session nudge <target> "<message>"`. Idempotent: a given
-# (bead, routed_to) pair is nudged at most once. Dedup state lives in
+# (bead, routed_to) pair is marked once. One successful wake serves all
+# newly routed beads for that target in this scan. Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
 # pack-scoped — multi-city installs never cross-pollinate.
 #
@@ -161,6 +162,7 @@ echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
+NUDGED_TARGETS=""
 while IFS="$(printf '\t')" read -r bead_id routed_to; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
@@ -170,10 +172,14 @@ while IFS="$(printf '\t')" read -r bead_id routed_to; do
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
         continue
     fi
-    if nudge_routed_target "$routed_to"; then
-        STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+    # The message names the work queue, not the bead. One accepted wake is
+    # enough for the target to check every assignment observed in this scan.
+    if [[ "$NUDGED_TARGETS" != *$'\n'"$routed_to"$'\n'* ]]; then
+        nudge_routed_target "$routed_to" || continue
+        NUDGED_TARGETS+=$'\n'"$routed_to"$'\n'
         NUDGED=$((NUDGED + 1))
     fi
+    STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
 done <<EOF
 $PAIRS
 EOF
@@ -190,5 +196,5 @@ printf '%s\n' "$STATE" > "$TMP"
 mv -f "$TMP" "$STATE_FILE"
 
 if [ "$NUDGED" -gt 0 ]; then
-    echo "nudge-on-route: nudged $NUDGED newly-routed bead(s)"
+    echo "nudge-on-route: nudged $NUDGED target(s) with newly routed work"
 fi

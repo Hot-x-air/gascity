@@ -56,6 +56,14 @@ func TestNudgeOnRouteMatchesEveryBeadUpdatedShape(t *testing.T) {
 			wantTo: "gascity/builder",
 		},
 		{
+			name: "distinct beads routed in one scan only wake their shared target once",
+			events: []string{
+				`{"seq":1,"type":"bead.created","payload":{"bead":{"id":"ga-first","status":"open","metadata":{"gc.routed_to":"gascity/builder"}}}}`,
+				`{"seq":2,"type":"bead.updated","payload":{"id":"ga-second","status":"open","metadata":{"gc.routed_to":"gascity/builder"}}}`,
+			},
+			wantTo: "gascity/builder",
+		},
+		{
 			name: "one routing seen in both shapes is nudged once",
 			events: []string{
 				`{"seq":1,"type":"bead.updated","actor":"gc","subject":"ga-routed","payload":{"bead":{"id":"ga-routed","status":"open","metadata":{"gc.routed_to":"gascity/builder"}}}}`,

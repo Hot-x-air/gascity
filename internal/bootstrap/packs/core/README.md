@@ -53,10 +53,11 @@ has no members (a single-session agent or an explicit slot). Without this,
 nudges to a pool base silently no-op — defeating the warm-idle pool wake this
 order exists to provide.
 
-**Idempotence.** A `(bead, routed_to)` pair is nudged at most once. The
-reconciler re-emits `bead.updated` for an actively-routed bead, so the dedup
-state's last-seen timestamp is refreshed on every sighting and the pair is
-never pruned-then-renudged while the routing is live.
+**Idempotence.** One successful wake per target per event scan marks all
+newly routed `(bead, routed_to)` pairs for that target. The message asks the
+target to check its queue; it does not carry a particular bead. The reconciler
+re-emits `bead.updated` for an actively routed bead, so the dedup state refreshes
+the pair's last-seen time without sending another wake.
 
 **Dedup state.** `$GC_PACK_STATE_DIR/nudge-on-route-state.json` — a JSON object
 mapping `"<bead>|<routed_to>"` to an ISO timestamp. `GC_PACK_STATE_DIR`
@@ -67,8 +68,8 @@ older than the retention window are pruned on each run.
 
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
-| `GC_NUDGE_ON_ROUTE_LOOKBACK` | `2m` | Event lookback window |
-| `GC_NUDGE_ON_ROUTE_RETENTION` | `1h` | Dedup-entry retention (Ns/Nm/Nh) |
+| `GC_NUDGE_ON_ROUTE_WINDOW` | `1h` | Maximum event lookback, falling back to `GC_NUDGE_ON_ROUTE_LOOKBACK` when set |
+| `GC_NUDGE_ON_ROUTE_RETENTION` | `2h` | Dedup-entry retention (Ns/Nm/Nh) |
 | `GC_NUDGE_ON_ROUTE_MESSAGE` | `check for assigned work` | Nudge text |
 
 ## `cascade-nudge-on-blocker-close`
