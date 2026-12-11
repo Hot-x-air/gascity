@@ -17,7 +17,9 @@ gc hook --claim --drain-ack --json
 
 If the result action is `work`, read the returned `bead_id` with
 `gc bd show <id>`. If the result action is `drain`, the drain was
-acknowledged for you: your session is done — exit.
+acknowledged for you: your session is done — exit. A `drain` with reason
+`deadline` is not done: the claim ran out of time, acknowledged nothing, and
+you run the same claim again in a new tool call.
 
 **Never look for your work with `gc bd list --assignee=<your alias>` or
 `gc bd ready`.** Pool work is invisible to those queries twice over: an
