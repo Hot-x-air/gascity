@@ -1056,6 +1056,10 @@ cmd/gc/nudge_dispatcher.go	dispatchQueuedNudges	raw-param	2
 cmd/gc/nudge_file_queue.go	enqueueQueuedNudgeWithStoreAndClock	unwrap	2
 cmd/gc/nudge_file_queue.go	nudgeMaintenanceStore	raw-field	1
 cmd/gc/nudge_file_queue.go	nudgeMaintenanceStore.ensureOpen	unwrap	1
+cmd/gc/nudge_poll_session_cache.go	nudgeObserveCachedSession	raw-var	1
+cmd/gc/nudge_poll_session_cache.go	nudgePollSessionCache.observe	raw-param	1
+cmd/gc/nudge_poll_session_cache.go	workerObserveNudgeTargetByCachedID	mint	1
+cmd/gc/nudge_poll_session_cache.go	workerObserveNudgeTargetByCachedID	raw-param	1
 cmd/gc/nudge_shadow_debts.go	payAndConfirmNudgeShadowDebtsBy	unwrap	1
 cmd/gc/op_record.go	cliOp	raw-field	1
 cmd/gc/op_record.go	cliOpenOpStore	mint	1
@@ -1562,7 +1566,6 @@ cmd/gc/session_resolve.go	resolveSessionID	mint	1
 cmd/gc/session_resolve.go	resolveSessionID	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDAllowClosedWithConfig	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamed	raw-param	1
-cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamedBeforeReopen	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamedWithMetadata	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDWithConfig	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDWithOptions	mint	1

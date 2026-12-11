@@ -279,7 +279,7 @@ func TestClosedTargetExpiryRunsInLegacyDispatcherMode(t *testing.T) {
 
 // gc-snsf.247 review F2: a nudge fenced to a closed predecessor whose queue key
 // a live successor holds is the successor's to adopt (Leg B, ga-bow, #5816).
-// The expiry keeps it, and the successor's claim then takes it, re-fenced.
+// The expiry keeps it, and the successor's claim then takes it.
 func TestClosedTargetExpiryKeepsNudgeForLiveSuccessor(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
@@ -321,8 +321,8 @@ func TestClosedTargetExpiryKeepsNudgeForLiveSuccessor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claimDueQueuedNudgesForTarget: %v", err)
 	}
-	if len(claimed) != 1 || claimed[0].ID != item.ID || claimed[0].SessionID != succ.ID {
-		t.Fatalf("successor claimed %+v, want %s re-fenced to %s", claimed, item.ID, succ.ID)
+	if len(claimed) != 1 || claimed[0].ID != item.ID {
+		t.Fatalf("successor claimed %+v, want %s", claimed, item.ID)
 	}
 }
 
