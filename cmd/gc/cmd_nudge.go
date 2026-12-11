@@ -1193,6 +1193,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 	var lastFreeOS time.Time
 	var idleTicksSinceObserve int
 	gate := newNudgePollGate()
+	sessionCache := &nudgePollSessionCache{}
 	skips := &nudgePollSkips{cityPath: target.cityPath}
 	defer func() { skips.flush(time.Now(), stderr) }()
 	for {
@@ -1242,7 +1243,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
 			return 0
 		}
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		obs, err := sessionCache.observe(target, sessStore, sp)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe

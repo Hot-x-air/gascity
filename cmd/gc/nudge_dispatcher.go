@@ -137,18 +137,26 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 	if _, err := queue.Queue.Maintain(context.Background(), now); err != nil {
 		return 0, fmt.Errorf("nudge queue maintenance sweep: %w", err)
 	}
+	// Nudges fenced to a closed session can never be claimed by the per-session
+	// loop below; expire them now rather than at their 24-hour deadline
+	// (gc-snsf.247). A failure here costs only this pass's cleanup.
+	var firstErr error
+	if _, err := expireNudgesForClosedSessions(queue.Queue, sessStore, sessionBeads, now); err != nil {
+		firstErr = fmt.Errorf("expiring nudges for closed sessions: %w", err)
+	}
 	// The agents with a due pending item, or with an in-flight item whose
 	// lease has expired: that one is recoverable on the next claim attempt,
 	// so including its agent retries without waiting for the patrol tick.
 	// A record DueKeys cannot decode costs only its own agent this pass: the
 	// agents it did read are dispatched, and the partial result is reported.
-	var firstErr error
 	dueKeys, err := queue.Queue.DueKeys(now)
 	if err != nil {
 		if !beads.IsPartialResult(err) {
 			return 0, fmt.Errorf("loading nudge queue: %w", err)
 		}
-		firstErr = fmt.Errorf("loading nudge queue: %w", err)
+		if firstErr == nil {
+			firstErr = fmt.Errorf("loading nudge queue: %w", err)
+		}
 	}
 	if len(dueKeys) == 0 {
 		return 0, firstErr
