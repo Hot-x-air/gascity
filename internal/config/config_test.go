@@ -6690,6 +6690,44 @@ esac
 	}
 }
 
+// A work bead a graph workflow took over reopens without the fallback route:
+// its workflow step is the job's demand unit, and a gc.run_target on the bead
+// makes one job two claimable items (gc-snsf.263). A workflow member with the
+// same execution route and no pool route still gets the fallback.
+func TestEffectiveOnDeathWithholdsFallbackRouteFromAGraphTakeover(t *testing.T) {
+	a := Agent{
+		Name:              "dog-1",
+		Dir:               "hello-world",
+		MinActiveSessions: ptrInt(0), MaxActiveSessions: ptrInt(5),
+		PoolName: "hello-world/dog",
+	}
+
+	log := runLifecycleHookCommand(t, a.EffectiveOnDeath(), `#!/bin/sh
+set -eu
+case "$1" in
+  list)
+    printf '%s\n' "$*" >> "$BD_LOG"
+    printf '[{"id":"ga-takeover","metadata":{"gc.execution_routed_to":"hello-world/dog"}},{"id":"ga-member","metadata":{"gc.execution_routed_to":"hello-world/dog","gc.root_bead_id":"ga-root"}}]'
+    ;;
+  update)
+    printf '%s\n' "$*" >> "$BD_LOG"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`)
+	if !strings.Contains(log, "update ga-takeover --assignee  --status open\n") {
+		t.Fatalf("hook log = %q, want the graph takeover reopened with no route", log)
+	}
+	if strings.Contains(log, "update ga-takeover --assignee  --status open --set-metadata") {
+		t.Fatalf("hook log = %q, want no fallback gc.run_target on a graph takeover", log)
+	}
+	if !strings.Contains(log, "update ga-member --assignee  --status open --set-metadata gc.run_target=hello-world/dog") {
+		t.Fatalf("hook log = %q, want the workflow member's lost route backfilled", log)
+	}
+}
+
 func TestEffectiveOnDeathForBeadsBD105ReopensEphemeralInProgressWork(t *testing.T) {
 	a := Agent{
 		Name:              "dog-1",
