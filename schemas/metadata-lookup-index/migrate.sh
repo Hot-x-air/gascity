@@ -8,9 +8,16 @@
 #
 # Runs online against the live sql-server: CREATE INDEX is ordinary DDL, so no
 # Dolt restart or config change is needed. Idempotent: an index already in
-# place is checked, not recreated. Every index is checked against the planner
-# afterwards, and the change is committed to Dolt history so it survives
-# reset and sync.
+# place is checked, not recreated, and every index is checked against the
+# planner afterwards.
+#
+# What reaches Dolt history: only the two issues indexes. bd lists wisps in
+# dolt_ignore, so wisps is never versioned and its two indexes live only in
+# the working set, like its rows: a reset or a sync that rebuilds the working
+# set drops them. Each run re-creates any missing wisps index, so rerun this
+# script after such an event. The issues commit is decided from HEAD, not
+# from what this run changed: a rerun after a refused or failed commit still
+# commits, and the run ends by checking HEAD has both issues indexes.
 #
 # Connection discovery is the wisps-composite-index migration's (see its
 # migrate.sh): GC_DOLT_DATABASE, GC_DOLT_HOST, GC_DOLT_PORT, GC_DOLT_USER and
@@ -29,14 +36,15 @@ ensure_metadata_tables
 
 info "using Dolt database $DOLT_DB on $DOLT_HOST:$DOLT_PORT as $DOLT_USER"
 
-if [ "$(metadata_tables_have_row_changes)" = 1 ]; then
-    die "wisps or issues has uncommitted row changes; refusing to start (nothing changed)"
+has_rows=$(versioned_table_has_row_changes) || exit 1
+if [ "$has_rows" = 1 ]; then
+    die "$VERSIONED_TABLE has uncommitted row changes; refusing to start (nothing changed)"
 fi
 
-changed=false
 for entry in "${METADATA_INDEXES[@]}"; do
     IFS='|' read -r table name key <<<"$entry"
-    if [ "$(metadata_index_present "$table" "$name")" = 1 ]; then
+    present=$(metadata_index_present "$table" "$name") || exit 1
+    if [ "$present" = 1 ]; then
         verify_metadata_index_definition "$table" "$name" "$key"
         info "index $name already exists on $table"
         continue
@@ -48,7 +56,6 @@ for entry in "${METADATA_INDEXES[@]}"; do
     " >/dev/null
     info "created $name on $table in $(( $(date +%s) - started ))s"
     verify_metadata_index_definition "$table" "$name" "$key"
-    changed=true
 done
 
 for entry in "${METADATA_INDEXES[@]}"; do
@@ -57,10 +64,16 @@ for entry in "${METADATA_INDEXES[@]}"; do
 done
 info "planner uses every metadata lookup index"
 
-if [ "$changed" = false ]; then
-    info "all metadata lookup indexes already exist; no changes needed"
-    exit 0
+in_head=$(head_index_count) || exit 1
+if [ "$in_head" = "$(versioned_index_count)" ]; then
+    info "HEAD already has the $VERSIONED_TABLE lookup indexes; nothing to commit"
+else
+    commit_metadata_index_change "schema: add gc.root_bead_id and gc.source_bead_id lookup indexes on $VERSIONED_TABLE (gc-snsf.248)"
 fi
 
-commit_metadata_index_change "schema: add gc.root_bead_id and gc.source_bead_id lookup indexes (gc-snsf.248)"
-info "created and committed the metadata lookup indexes"
+for entry in "${METADATA_INDEXES[@]}"; do
+    IFS='|' read -r table name key <<<"$entry"
+    [ "$table" = "$VERSIONED_TABLE" ] || continue
+    verify_metadata_index_definition "$table" "$name" "$key" HEAD
+done
+info "HEAD has the $VERSIONED_TABLE lookup indexes; the wisps lookup indexes are in the working set only (wisps is dolt_ignore'd)"

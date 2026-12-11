@@ -34,6 +34,17 @@ METADATA_INDEXES=(
     "issues|idx_issues_gc_source_bead_id|gc.source_bead_id"
 )
 
+# VERSIONED_TABLE is the one table whose index change reaches Dolt history.
+# bd lists wisps in dolt_ignore, so wisps is never versioned: DOLT_ADD skips
+# it, HEAD has no wisps table, and its two indexes live only in the working
+# set. migrate.sh therefore re-creates any missing wisps index on every run.
+VERSIONED_TABLE=issues
+
+# REFUSAL_TABLE is the table name the commit session stages instead of issues
+# when issues has row changes. No such table exists, so DOLT_ADD fails and
+# nothing is staged; the caller recognises the refusal by this name.
+REFUSAL_TABLE=gc-metadata-index-refused-issues-has-row-changes
+
 metadata_index_expression() {
     local key="$1"
     printf "JSON_UNQUOTE(JSON_EXTRACT(metadata, '\$.\"%s\"'))" "$key"
@@ -51,7 +62,10 @@ ensure_metadata_tables() {
     done
 }
 
-# metadata_index_present prints 1 when index name exists on table, else 0.
+# metadata_index_present prints 1 when index name exists on table in the
+# working set, else 0. It dies when it cannot read the indexes, so call it as
+# present=$(metadata_index_present ...) || exit 1: a die inside a bare
+# "$(...)" comparison only ends the subshell and compares as a missing index.
 metadata_index_present() {
     local table="$1" name="$2" output
     if ! output=$(dolt_sql_csv "USE \`$DOLT_DB\`; SHOW INDEX FROM \`$table\`;" 2>&1); then
@@ -70,16 +84,19 @@ normalize_index_sql() {
 }
 
 # verify_metadata_index_definition dies unless SHOW CREATE TABLE shows index
-# name over exactly the expected expression.
+# name over exactly the expected expression. An optional fourth argument names
+# a revision (HEAD) to read the table as of instead of the working set.
 verify_metadata_index_definition() {
     local table="$1" name="$2" key="$3" output want
-    if ! output=$(dolt_sql_csv "USE \`$DOLT_DB\`; SHOW CREATE TABLE \`$table\`;" 2>&1); then
-        die "cannot read the definition of $table: $output"
+    local rev="${4:-}" as_of=""
+    [ -z "$rev" ] || as_of=" AS OF '$rev'"
+    if ! output=$(dolt_sql_csv "USE \`$DOLT_DB\`; SHOW CREATE TABLE \`$table\`$as_of;" 2>&1); then
+        die "cannot read the definition of $table${rev:+ at $rev}: $output"
     fi
     # shellcheck disable=SC2016 # the backticks are SQL identifier quotes
     want=$(printf 'KEY `%s` ((%s))' "$name" "$(metadata_index_expression "$key")" | normalize_index_sql "$table")
     if ! printf '%s\n' "$output" | normalize_index_sql "$table" | grep -F -- "$want" >/dev/null; then
-        die "index $name on $table does not match ($(metadata_index_expression "$key"))"
+        die "index $name on $table${rev:+ at $rev} is missing or does not match ($(metadata_index_expression "$key"))"
     fi
 }
 
@@ -95,35 +112,90 @@ verify_metadata_index_plan() {
     fi
 }
 
-# metadata_tables_have_row_changes prints 1 when wisps or issues has row
-# changes in the working set that HEAD does not have, else 0.
-metadata_tables_have_row_changes() {
+# versioned_table_has_row_changes prints 1 when issues has row changes in the
+# working set that HEAD does not have, else 0. wisps is dolt_ignore'd, so it
+# has no diff and is never staged. It dies when it cannot read
+# dolt_diff_summary: call it as has=$(versioned_table_has_row_changes) ||
+# exit 1, so a failed read stops the run instead of reading as "no changes".
+versioned_table_has_row_changes() {
     local output
-    if ! output=$(dolt_sql_csv "USE \`$DOLT_DB\`; SELECT to_table_name, data_change FROM dolt_diff_summary('HEAD', 'WORKING') WHERE to_table_name IN ('wisps','issues');" 2>&1); then
+    if ! output=$(dolt_sql_csv "USE \`$DOLT_DB\`; SELECT to_table_name, data_change FROM dolt_diff_summary('HEAD', 'WORKING') WHERE to_table_name = '$VERSIONED_TABLE';" 2>&1); then
         die "cannot read dolt_diff_summary for $DOLT_DB: $output"
     fi
     printf '%s\n' "$output" | tail -n +2 | tr -d '\r' | awk -F, '$2 == "true" || $2 == "1" { found = 1 } END { print found ? 1 : 0 }'
 }
 
-# commit_metadata_index_change commits the schema of wisps and issues.
-# DOLT_ADD of the two tables would also stage uncommitted row changes in them,
-# so it refuses when either table has a working-set data diff.
+# head_index_count prints how many of the issues lookup indexes HEAD's
+# definition of issues has, by name. SHOW INDEX takes no AS OF on Dolt 2.7.2;
+# SHOW CREATE TABLE does. It dies when it cannot read HEAD: call it as
+# n=$(head_index_count) || exit 1.
+head_index_count() {
+    local output entry table name count=0
+    if ! output=$(dolt_sql_csv "USE \`$DOLT_DB\`; SHOW CREATE TABLE \`$VERSIONED_TABLE\` AS OF 'HEAD';" 2>&1); then
+        die "cannot read the definition of $VERSIONED_TABLE at HEAD: $output"
+    fi
+    output=$(printf '%s\n' "$output" | normalize_index_sql "$VERSIONED_TABLE")
+    for entry in "${METADATA_INDEXES[@]}"; do
+        IFS='|' read -r table name _ <<<"$entry"
+        [ "$table" = "$VERSIONED_TABLE" ] || continue
+        # shellcheck disable=SC2016 # the backticks are SQL identifier quotes
+        if printf '%s\n' "$output" | grep -F -- "$(printf 'key`%s`(' "$name")" >/dev/null; then
+            count=$((count + 1))
+        fi
+    done
+    printf '%s\n' "$count"
+}
+
+# versioned_index_count prints how many lookup indexes METADATA_INDEXES lists
+# on issues.
+versioned_index_count() {
+    local entry table count=0
+    for entry in "${METADATA_INDEXES[@]}"; do
+        IFS='|' read -r table _ <<<"$entry"
+        [ "$table" = "$VERSIONED_TABLE" ] && count=$((count + 1))
+    done
+    printf '%s\n' "$count"
+}
+
+# commit_metadata_index_change commits the schema of issues, the one versioned
+# table the migration changes.
+#
+# DOLT_ADD stages a whole table, uncommitted rows included, so the check for
+# row changes, DOLT_ADD and DOLT_COMMIT run in one session and one SQL
+# transaction: the check reads the same snapshot DOLT_ADD stages from, and a
+# row another session writes meanwhile is not in it. The check picks the table
+# to stage. With row changes it picks REFUSAL_TABLE, which does not exist, so
+# DOLT_ADD fails and nothing is staged; if the check itself fails, the session
+# stops before DOLT_ADD. Either way the commit fails closed.
+#
+# Whether a commit is needed is the caller's decision, from HEAD (see
+# head_index_count), not from whether this run changed the working set: a run
+# whose commit was refused leaves the change in the working set, and the rerun
+# must still commit it.
 commit_metadata_index_change() {
     local message="$1" output
-    if [ "$(metadata_tables_have_row_changes)" = 1 ]; then
-        die "wisps or issues has uncommitted row changes; not committing them with the index change (the index change is in the working set; rerun to commit)"
-    fi
     if ! output=$(dolt_sql -q "
         USE \`$DOLT_DB\`;
-        CALL DOLT_ADD('wisps', 'issues');
+        START TRANSACTION;
+        SET @gc_metadata_index_stage = (
+            SELECT IF(COUNT(*) = 0, '$VERSIONED_TABLE', '$REFUSAL_TABLE')
+            FROM dolt_diff_summary('HEAD', 'WORKING')
+            WHERE to_table_name = '$VERSIONED_TABLE' AND data_change);
+        CALL DOLT_ADD(@gc_metadata_index_stage);
         CALL DOLT_COMMIT('-m', '$message', '--author', '$COMMIT_AUTHOR');
+        COMMIT;
     " 2>&1); then
         case "$output" in
+            # Match DOLT_ADD's own error, not the echoed SET query, which
+            # also names REFUSAL_TABLE when the check itself fails.
+            *"$REFUSAL_TABLE do not exist"*|*"not found: $REFUSAL_TABLE"*)
+                die "$VERSIONED_TABLE has uncommitted row changes; not committing them with the index change (the index change stays in the working set; rerun once those rows are committed)"
+                ;;
             *"nothing to commit"*|*"Nothing to commit"*)
                 # A concurrent writer's DOLT_COMMIT('-A') can take the
                 # change into its own commit first; the rehearsal saw this
-                # under a bd-like writer. HEAD has it either way.
-                info "nothing left to commit: the schema change is already in HEAD (a concurrent commit took it)"
+                # under a bd-like writer. The caller checks HEAD next.
+                info "nothing left to commit (a concurrent commit may have taken the change); checking HEAD"
                 return 0
                 ;;
             *)
