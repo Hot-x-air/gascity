@@ -126,6 +126,33 @@ func MembersOn(leg beads.FederatedReader, convoyID string, includeClosed bool) (
 	})
 }
 
+// MemberReads are the reads a convoy's membership walk makes of the convoy's
+// own store: its legacy children (List), its tracks edges (DepList) and each
+// tracked member (Get).
+type MemberReads = convoyReads
+
+// MembersVia is MembersOn over a plain read set rather than a federation leg:
+// the convoy's membership and every tracked member are read through reads,
+// the convoy's one store, with MembersOn's answers and errors. It exists for a
+// caller that serves those reads from batches it already made (cmd/gc's
+// claim-time input check, gc-snsf.238) and so holds no class handle.
+func MembersVia(reads MemberReads, convoyID string, includeClosed bool) ([]beads.Bead, error) {
+	if reads == nil {
+		return nil, fmt.Errorf("listing members of convoy %s: %w", convoyID, ErrNoConvoyClass)
+	}
+	return membersFrom(reads, convoyID, includeClosed, func(id string) (beads.Bead, error) {
+		item, err := reads.Get(id)
+		switch {
+		case err == nil:
+			return item, nil
+		case errors.Is(err, beads.ErrNotFound):
+			return beads.Bead{}, fmt.Errorf("resolving %s across convoy: %w", id, err)
+		default:
+			return beads.Bead{}, fmt.Errorf("reading %s from the convoy class store: %w", id, err)
+		}
+	})
+}
+
 // convoyReads are the reads a convoy's own store answers for its membership.
 type convoyReads interface {
 	Get(id string) (beads.Bead, error)

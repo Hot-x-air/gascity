@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -38,6 +39,12 @@ type hookCity struct {
 
 	mu    sync.Mutex
 	front *session.Store
+
+	// startedAt is when the `gc hook` invocation began. A claim measures its
+	// window and its answer deadline from here, so the config load, session
+	// fence and work query that run before the claim ops exist count against
+	// the caller's patience too (gc-snsf.238).
+	startedAt time.Time
 }
 
 // hookCityStoreOpener opens the city store behind a hook invocation's session
@@ -47,7 +54,7 @@ var hookCityStoreOpener = openCityStoreAtWithConfig
 // newHookCity is the city a `gc hook` invocation resolved at path and loaded
 // as cfg.
 func newHookCity(path string, cfg *config.City) *hookCity {
-	return &hookCity{path: path, cfg: cfg}
+	return &hookCity{path: path, cfg: cfg, startedAt: time.Now()}
 }
 
 // sessionFront returns the invocation's session front door, opening the city

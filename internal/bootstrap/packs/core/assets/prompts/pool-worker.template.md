@@ -76,6 +76,8 @@ the bead description directly.
 
 1. Find and claim work: `gc hook --claim --drain-ack --json`
 2. If the action is `drain`, exit. If the action is `work`, read `bead_id`.
+   A `drain` with reason `deadline` is not done: the claim ran out of time,
+   acknowledged nothing, and you run the same claim again in a new tool call.
 3. **Check for molecule:** `gc bd show <id>` — look for `molecule_id` in METADATA
 4. **If molecule exists:** `gc bd mol current <mol-id>` → work each step in order (show → do → close → repeat)
 5. **If no molecule:** execute the work directly from the bead description

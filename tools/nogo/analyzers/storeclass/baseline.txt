@@ -585,7 +585,6 @@ cmd/gc/cmd_hook_claim.go	hookWorkflowStoreWithBdStore	raw-result	1
 cmd/gc/cmd_hook_claim.go	preassignHookContinuationGroup	mint	1
 cmd/gc/cmd_hook_claim.go	skipDoneWorkflow	raw-param	1
 cmd/gc/cmd_hook_claim.go	workflowInputDoneAcross	raw-param	1
-cmd/gc/cmd_hook_claim.go	workflowStepAssignees	raw-param	1
 cmd/gc/cmd_mail.go	callerOwnMailIdentityCached	raw-param	1
 cmd/gc/cmd_mail.go	listLiveSessionMailboxesCached	raw-param	1
 cmd/gc/cmd_mail.go	listMailIdentitySessions	raw-param	1
@@ -1562,7 +1561,6 @@ cmd/gc/session_resolve.go	resolveSessionID	mint	1
 cmd/gc/session_resolve.go	resolveSessionID	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDAllowClosedWithConfig	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamed	raw-param	1
-cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamedBeforeReopen	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDMaterializingNamedWithMetadata	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDWithConfig	raw-param	1
 cmd/gc/session_resolve.go	resolveSessionIDWithOptions	mint	1
