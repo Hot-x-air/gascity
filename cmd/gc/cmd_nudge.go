@@ -2064,8 +2064,11 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 // queueSessionNudgeWithNote is queueSessionNudgeWithWorker with note, the
 // downgrade wording that replaces the one undelivered names ("" keeps it).
 func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, undelivered worker.NudgeUndeliveredReason, note string) (sessionNudgeResult, error) {
-	if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))); err != nil {
-		return sessionNudgeResult{}, err
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+	if !sessionNudgeAlreadyPending(target, item) {
+		if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+			return sessionNudgeResult{}, err
+		}
 	}
 	// The observe is a session-class read; route through the session store
 	// (identity today). The enqueue above stays on its own nudge store.
@@ -3921,6 +3924,30 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 		add(&dead, item)
 	}
 	return pending, inFlight, dead, nil
+}
+
+// sessionNudgeAlreadyPending reports whether an identical session nudge is
+// already pending for target's session generation and due no later than item.
+// The session would read the same text once either way, so gc session nudge
+// queues no copy: one session collected up to 34 queued "check for assigned
+// work" nudges, 5.7 a minute arriving city-wide, each a wisp row and an open
+// shadow bead (gc-snsf.247). A failed read answers false and the copy is
+// queued as before.
+func sessionNudgeAlreadyPending(target nudgeTarget, item queuedNudge) bool {
+	pending, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, item.CreatedAt)
+	if err != nil {
+		return false
+	}
+	for _, existing := range pending {
+		if existing.Reference == nil && item.Reference == nil &&
+			existing.Agent == item.Agent && existing.SessionID == item.SessionID &&
+			existing.ContinuationEpoch == item.ContinuationEpoch &&
+			existing.Source == item.Source && existing.Message == item.Message &&
+			!existing.DeliverAfter.After(item.DeliverAfter) {
+			return true
+		}
+	}
+	return false
 }
 
 func listQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {

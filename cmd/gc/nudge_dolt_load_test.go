@@ -134,57 +134,43 @@ func TestNudgePollSessionCacheMissesOnReusedRuntimeName(t *testing.T) {
 	}
 }
 
-// gc-snsf.247: an identical pending nudge for the same session is kept once.
-func TestEnqueueCoalescesIdenticalPendingNudge(t *testing.T) {
+// gc-snsf.247: gc session nudge queues no copy of an identical nudge already
+// pending for the same session generation.
+func TestSessionNudgeSkipsIdenticalPendingNudge(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
-	now := time.Now().Add(-time.Minute)
-	opts := queuedNudgeOptions{SessionID: "gc-sess-1"}
-	first := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", now, opts)
-	second := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", now.Add(time.Second), opts)
-	second.ExpiresAt = first.ExpiresAt.Add(time.Hour)
-	other := newQueuedNudgeWithOptions("worker", "review PR 12", "session", now, opts)
-	for _, item := range []queuedNudge{first, second, other} {
-		if err := enqueueQueuedNudge(dir, item); err != nil {
-			t.Fatalf("enqueueQueuedNudge(%s): %v", item.ID, err)
+	store := openNudgeBeadStore(dir)
+	fake := runtime.NewFake()
+	target := nudgeTarget{
+		cityPath:    dir,
+		agent:       config.Agent{Name: "worker"},
+		resolved:    &config.ResolvedProvider{Name: "codex"},
+		sessionID:   "gc-sess-1",
+		sessionName: "sess-worker",
+	}
+	for _, msg := range []string{"check for assigned work", "check for assigned work", "review PR 12", "check for assigned work"} {
+		res, err := queueSessionNudgeWithNote(target, store, fake, msg, "", "")
+		if err != nil || !res.queued {
+			t.Fatalf("queueSessionNudgeWithNote(%q) = %+v, %v; want queued", msg, res, err)
 		}
 	}
-	pending, _, _, err := listQueuedNudges(dir, "worker", time.Now())
+	pending, _, _, err := listQueuedNudgesForTarget(dir, target, time.Now())
 	if err != nil {
-		t.Fatalf("listQueuedNudges: %v", err)
+		t.Fatalf("listQueuedNudgesForTarget: %v", err)
 	}
 	if len(pending) != 2 {
 		t.Fatalf("pending = %d, want 2 (one check-for-work, one other)", len(pending))
 	}
-	for _, p := range pending {
-		if p.Message == "check for assigned work" {
-			if p.ID != first.ID {
-				t.Fatalf("kept %s, want the first %s", p.ID, first.ID)
-			}
-			if !p.ExpiresAt.Equal(second.ExpiresAt) {
-				t.Fatalf("kept expiry %v, want the later %v", p.ExpiresAt, second.ExpiresAt)
-			}
-		}
-	}
-	// The copy got no open shadow bead.
-	shadows, err := openNudgeBeadStore(dir).List(beads.ListQuery{Label: "nudge:" + second.ID, IncludeClosed: true, TierMode: beads.TierBoth})
-	if err != nil {
-		t.Fatalf("List shadows: %v", err)
-	}
-	for _, s := range shadows {
-		if s.Status != "closed" {
-			t.Fatalf("coalesced copy has open shadow %s", s.ID)
-		}
-	}
 
-	// A different session generation is not a duplicate.
-	fresh := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", now, queuedNudgeOptions{SessionID: "gc-sess-2"})
-	if err := enqueueQueuedNudge(dir, fresh); err != nil {
-		t.Fatalf("enqueueQueuedNudge(fresh): %v", err)
+	// Another session generation is not a duplicate.
+	other := target
+	other.sessionID = "gc-sess-2"
+	if _, err := queueSessionNudgeWithNote(other, store, fake, "check for assigned work", "", ""); err != nil {
+		t.Fatalf("queueSessionNudgeWithNote(other session): %v", err)
 	}
-	pending, _, _, _ = listQueuedNudges(dir, "worker", time.Now())
-	if len(pending) != 3 {
-		t.Fatalf("pending = %d, want 3 after a nudge for another session", len(pending))
+	otherPending, _, _, _ := listQueuedNudgesForTarget(dir, other, time.Now())
+	if len(otherPending) != 1 {
+		t.Fatalf("other session pending = %d, want 1", len(otherPending))
 	}
 }
 

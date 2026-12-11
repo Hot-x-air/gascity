@@ -612,28 +612,6 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 	if ownStore {
 		defer closeBeadStoreHandle(opened) //nolint:errcheck // best-effort
 	}
-	// An identical pending nudge already delivers this one: keep it and write
-	// no shadow bead for the copy (gc-snsf.247). The check is repeated in the
-	// lock below for an identical nudge queued in between.
-	coalesced := false
-	duplicate := false
-	if err := withNudgeQueueState(cityPath, "enqueue coalesce check", func(state *nudgeQueueState) error {
-		duplicate = !queuedNudgeExists(state, item.ID) && coalescibleQueuedNudgeIndex(state, item) >= 0
-		return nil
-	}); err != nil {
-		return err
-	}
-	if duplicate {
-		if err := updateNudgeQueueState(cityPath, "enqueue coalesce", func(state *nudgeQueueState) error {
-			coalesced = !queuedNudgeExists(state, item.ID) && coalesceQueuedNudge(state, item)
-			return nil
-		}); err != nil {
-			return err
-		}
-		if coalesced {
-			return nil
-		}
-	}
 	beadID, created, err := ensureQueuedNudgeBead(store, item)
 	if err != nil {
 		return err
@@ -650,10 +628,6 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 		deadline := clk.Now().Add(nudgeEnqueueMaintenanceBudget)
 		maintainNudgeQueue(state, ledger, now, deadline, clk)
 		if queuedNudgeExists(state, item.ID) {
-			return nil
-		}
-		if coalesceQueuedNudge(state, item) {
-			coalesced = true
 			return nil
 		}
 		if err := dropRetiredDebtsOnShadow(state, item, clk.Now()); err != nil {
@@ -719,13 +693,6 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 			}
 		}
 		return err
-	}
-	if coalesced && created && store.Store != nil && beadID != "" {
-		// The copy's shadow was written before an identical nudge reached the
-		// queue; close it with the canonical rollback reason (never delete).
-		if rbErr := nudgeFrontDoor(store).RollbackEnqueue(beadID); rbErr != nil {
-			return fmt.Errorf("rollback coalesced nudge bead %q: %w", beadID, rbErr)
-		}
 	}
 	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
 	return nil
@@ -1562,4 +1529,61 @@ func (q *fileNudgeQueue) DispatchSkips() (map[string]int64, error) {
 // RepinClaims pins the in-flight ids to batch, all or nothing.
 func (q *fileNudgeQueue) RepinClaims(ids []string, batch string) error {
 	return pinQueuedNudgeClaims(q.cityPath, ids, batch)
+}
+
+// PendingSessionTargets returns the distinct session ids pending items are
+// fenced to, in queue order.
+func (q *fileNudgeQueue) PendingSessionTargets() ([]string, error) {
+	var out []string
+	err := withNudgeQueueState(q.cityPath, "closed-target scan", func(state *nudgeQueueState) error {
+		seen := make(map[string]bool)
+		for _, item := range state.Pending {
+			if item.SessionID == "" || seen[item.SessionID] {
+				continue
+			}
+			seen[item.SessionID] = true
+			out = append(out, item.SessionID)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// ExpireForClosedSessions dead-letters the pending items fenced to a closed
+// session, then pays their shadows' terminal records.
+func (q *fileNudgeQueue) ExpireForClosedSessions(closed map[string]bool, now time.Time) (int, error) {
+	if len(closed) == 0 {
+		return 0, nil
+	}
+	expired := 0
+	ledger := newNudgeShadowLedger(now)
+	err := updateNudgeQueueState(q.cityPath, "closed-target expiry", func(state *nudgeQueueState) error {
+		ledger.reset()
+		expired = expireQueuedNudgesForClosedSessions(state, ledger, closed, now)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	settleNudgeShadowDebts(q.cityPath, q.store, ledger.taken, nudgeControllerPayBudget, now)
+	return expired, nil
+}
+
+// expireQueuedNudgesForClosedSessions is the in-lock half of
+// ExpireForClosedSessions. It is pure: it touches no store.
+func expireQueuedNudgesForClosedSessions(state *nudgeQueueState, ledger *nudgeShadowLedger, closed map[string]bool, now time.Time) int {
+	expired := 0
+	kept := state.Pending[:0]
+	for _, item := range state.Pending {
+		if item.SessionID != "" && closed[item.SessionID] {
+			item.LastError = nudgeClosedTargetReason
+			expireQueuedNudge(state, ledger, item, now)
+			expired++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	state.Pending = kept
+	sortQueuedNudges(state)
+	return expired
 }
