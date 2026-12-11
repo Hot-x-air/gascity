@@ -182,3 +182,31 @@ func TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget(t *testing.T) {
 		t.Fatalf("kept = %v, want the settled workflow retired (stderr=%q)", kept, stderr.String())
 	}
 }
+
+// TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds is the
+// production shape of the test above (review finding F1): the invocation has
+// an InvokedAt, so the scan's reads end before the read deadline, and a
+// verdict that lands as they end is still retired, inside the write cap.
+func TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds(t *testing.T) {
+	scaleHookClaimBudgets(t)
+	ops := hookClaimOps{
+		InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
+			<-ctx.Done() // the verdict arrives just as the scan's reads end
+			return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
+		},
+		RetireWorkflow: func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > hookClaimWriteCap {
+				t.Errorf("retirement deadline = %v, want inside the %s write cap", deadline, hookClaimWriteCap)
+			}
+			return ctx.Err()
+		},
+		InvokedAt: time.Now(),
+	}
+	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}}
+
+	var stderr bytes.Buffer
+	kept := retireDoneWorkflowCandidates([]beads.Bead{retireScanStep("done-a", "root-done")}, opts, ops, "/work", &stderr)
+	if len(kept) != 0 {
+		t.Fatalf("kept = %v, want the settled workflow retired (stderr=%q)", kept, stderr.String())
+	}
+}

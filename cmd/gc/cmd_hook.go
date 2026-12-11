@@ -1016,7 +1016,11 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	if len(stores) > 0 {
 		primary = stores[0]
 	}
-	report := newHookStoreFailureReport("gc hook --claim", stderr, emitFailure)
+	// The work query runs only until the invocation's read deadline
+	// (hookClaimReadBudget): a read still running then is abandoned, and it
+	// may still report a failed store, so its stderr is cut off first.
+	queryStderr := &hookClaimCutoffWriter{w: stderr}
+	report := newHookStoreFailureReport("gc hook --claim", queryStderr, emitFailure)
 	noteStoreFailure := report.note
 	remaining := stores
 	// claimsErrored aggregates the per-store signal that a store reported ready
@@ -1028,25 +1032,36 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// store's claim keeps the invocation quiet about it.
 	var left []beads.Bead
 	for len(remaining) > 0 {
-		discovered, selected, err := selectStoreWithWorkRetrying(workQuery, remaining, primary, run, &ops, noteStoreFailure)
+		var (
+			claimOutput          string
+			selected, claimStore hookStore
+			err                  error
+		)
+		queryOps, legs := ops, remaining
+		answered := ops.readBeforeDeadline(func() {
+			var discovered string
+			discovered, selected, err = selectStoreWithWorkRetrying(workQuery, legs, primary, run, &queryOps, noteStoreFailure)
+			if err != nil || isZeroHookStore(selected) {
+				return
+			}
+			// On a multi-leg city this re-reads the selected store before the
+			// mutation, and a primary-leg failure there is surfaced exactly
+			// like a discovery failure: it is the same read of the same store,
+			// moments later, so it gets the same classification.
+			claimOutput, claimStore, err = claimStoreWithFallback(workQuery, legs, selected, primary, discovered, run, noteStoreFailure)
+		})
+		if !answered {
+			queryStderr.cutOff()
+			return writeHookClaimDeadline("the work query", claimOpts, ops, stdout, stderr)
+		}
 		if err != nil {
 			report.failed(workQuery, err)
 			return reportClaimWorkQueryFailure(err, stderr)
 		}
-		if isZeroHookStore(selected) {
-			break // no remaining store has ready work
-		}
-		// On a multi-leg city this re-reads the selected store before the
-		// mutation, and a primary-leg failure there is surfaced exactly like a
-		// discovery failure: it is the same read of the same store, moments
-		// later, so it gets the same classification.
-		claimOutput, claimStore, err := claimStoreWithFallback(workQuery, remaining, selected, primary, discovered, run, noteStoreFailure)
-		if err != nil {
-			report.failed(workQuery, err)
-			return reportClaimWorkQueryFailure(err, stderr)
-		}
-		if isZeroHookStore(claimStore) {
-			break // selected store emptied and no later store has ready work
+		if isZeroHookStore(selected) || isZeroHookStore(claimStore) {
+			// No remaining store has ready work, or the selected store
+			// emptied and no later store has any.
+			break
 		}
 		storeOpts := claimOpts
 		storeOpts.Env = queryEnv
@@ -1168,11 +1183,11 @@ var (
 func selectStoreWithWorkRetrying(workQuery string, stores []hookStore, primary hookStore, run hookStoreRunner, ops *hookClaimOps, noted ...hookStoreFailureNote) (string, hookStore, error) {
 	out, selected, err := bestStoreWithWork(workQuery, stores, primary, run, noted...)
 	for attempt := 0; err != nil && attempt < hookClaimQueryRetryAttempts; attempt++ {
-		if ops.claimWindowSpentAfter(hookClaimQueryRetryInterval) {
+		if ops.claimWindowSpentAfter(hookClaimQueryRetryInterval) || ops.readDeadlinePassedAfter(hookClaimQueryRetryInterval) {
 			return out, selected, hookClaimRetryWindowClosed(err, ops)
 		}
 		ops.sleepOrWallClock(hookClaimQueryRetryInterval)
-		if ops.claimWindowSpentAfter(0) {
+		if ops.claimWindowSpentAfter(0) || ops.readDeadlinePassed() {
 			return out, selected, hookClaimRetryWindowClosed(err, ops)
 		}
 		out, selected, err = bestStoreWithWork(workQuery, stores, primary, run, noted...)
@@ -1184,7 +1199,36 @@ func selectStoreWithWorkRetrying(workQuery string, stores []hookStore, primary h
 // the retry budget stopped early. It is a wrapped suffix, so errors.Is/As and the
 // kill/timeout markers classifyWorkQueryFailure matches on stay intact.
 func hookClaimRetryWindowClosed(err error, ops *hookClaimOps) error {
+	if !ops.claimWindowSpentAfter(hookClaimQueryRetryInterval) {
+		return fmt.Errorf("%w (claim-read retries stopped: the %s read deadline passes before the next retry could run)", err, hookClaimReadBudget)
+	}
 	return fmt.Errorf("%w (claim-read retries stopped: the %s claim window closes before the next retry could run)", err, ops.claimWindowOrDefault())
+}
+
+// hookClaimCutoffWriter forwards writes to w until cutOff, and drops them
+// after it. The claim's work query writes its store-failure reports through
+// one, so a query abandoned at the read deadline cannot write over the
+// deadline answer.
+type hookClaimCutoffWriter struct {
+	mu  sync.Mutex
+	w   io.Writer
+	cut bool
+}
+
+func (c *hookClaimCutoffWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cut {
+		return len(p), nil
+	}
+	return c.w.Write(p)
+}
+
+// cutOff stops forwarding: every later write is dropped.
+func (c *hookClaimCutoffWriter) cutOff() {
+	c.mu.Lock()
+	c.cut = true
+	c.mu.Unlock()
 }
 
 func hookClaimPrimaryRouteTarget(a *config.Agent) string {
