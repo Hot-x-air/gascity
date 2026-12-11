@@ -952,7 +952,16 @@ func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryE
 	// whatever is left on the way out (a release, a reclaim, a claim that
 	// stopped on an error).
 	defer ops.announceBeadEvents()
-	run := hookRigLegRunner(city.path, city.cfg, stores, shellWorkQueryWithEnv)
+	// The work query runs under the claim's read context, so a query still
+	// running at the read deadline is killed, process group and all, before
+	// the deadline answer (hookClaimOps.AbandonReads) rather than left to
+	// outlive `gc hook` (gc-snsf.267).
+	readCtx, abandonReads := context.WithCancel(context.Background())
+	defer abandonReads()
+	ops.AbandonReads = abandonReads
+	run := hookRigLegRunner(city.path, city.cfg, stores, func(command, dir string, env []string) (string, error) {
+		return shellWorkQueryWithEnvContext(readCtx, command, dir, env)
+	})
 	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, run, emitFailure, stdout, stderr)
 }
 
@@ -1017,8 +1026,8 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		primary = stores[0]
 	}
 	// The work query runs only until the invocation's read deadline
-	// (hookClaimReadBudget): a read still running then is abandoned, and it
-	// may still report a failed store, so its stderr is cut off first.
+	// (hookClaimReadBudget): a read still running then is stopped, and as it
+	// stops it may report a failed store, so its stderr is cut off first.
 	queryStderr := &hookClaimCutoffWriter{w: stderr}
 	report := newHookStoreFailureReport("gc hook --claim", queryStderr, emitFailure)
 	noteStoreFailure := report.note
@@ -1049,9 +1058,8 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 			// like a discovery failure: it is the same read of the same store,
 			// moments later, so it gets the same classification.
 			claimOutput, claimStore, err = claimStoreWithFallback(workQuery, legs, selected, primary, discovered, run, noteStoreFailure)
-		})
+		}, queryStderr.cutOff)
 		if !answered {
-			queryStderr.cutOff()
 			return writeHookClaimDeadline("the work query", claimOpts, ops, stdout, stderr)
 		}
 		if err != nil {
@@ -1401,8 +1409,16 @@ var hookWorkQueryTimeout = 150 * time.Second
 // a short bounded interval so startup hooks cannot strand sessions behind a
 // wedged data-plane command.
 func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
+	return shellWorkQueryWithEnvContext(context.Background(), command, dir, env)
+}
+
+// shellWorkQueryWithEnvContext is shellWorkQueryWithEnv under parent: ending
+// parent stops the query as its timeout does, killing its whole process group
+// on Unix and its job tree on Windows. The claim runs its work query under its
+// read context, so a query it abandons at the read deadline is stopped there.
+func shellWorkQueryWithEnvContext(parent context.Context, command, dir string, env []string) (string, error) {
 	if generated := generatedProgram(command); generated != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
+		ctx, cancel := context.WithTimeout(parent, hookWorkQueryTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
 		out, err := generated(ctx, dir, execenv.WithUsageMetricsDisabled(workQueryEnvForDir(env, dir)), &stderr)
@@ -1411,7 +1427,7 @@ func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
 	if reason := runtime.ShellCommandUnavailable(command); reason != "" {
 		return "", fmt.Errorf("work query refused: %s", reason)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
+	ctx, cancel := context.WithTimeout(parent, hookWorkQueryTimeout)
 	defer cancel()
 	cmd, err := runtime.ShellCommandContext(ctx, command)
 	if err != nil {

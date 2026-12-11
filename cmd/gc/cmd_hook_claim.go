@@ -360,6 +360,13 @@ type hookClaimOps struct {
 	// fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
+	// AbandonReads stops the reads this invocation started under its read
+	// context: it cancels that context, which kills a running work query's
+	// whole process group (prepareProviderOpCommand). readBeforeDeadline calls
+	// it when it abandons a read at the read deadline, so the query does not
+	// outlive `gc hook` (gc-snsf.267). Nil stops nothing: a read the caller
+	// started without a context is left to end on its own.
+	AbandonReads func()
 	// ClassRoute is the relocated coordination-class binding these seams
 	// escalate to, or nil on a city that relocates nothing. It is not a seam:
 	// it is here so claimHookWorkWithRunner — the only caller that knows the
@@ -586,7 +593,7 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		var pending bool
 		var err error
 		drainPending := ops.DrainPending
-		if !ops.readBeforeDeadline(func() { pending, err = drainPending(sessionID) }) {
+		if !ops.readBeforeDeadline(func() { pending, err = drainPending(sessionID) }, nil) {
 			return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the drain-pending probe", *opts, *ops, stdout, stderr)}
 		}
 		switch {
@@ -617,7 +624,7 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	var output string
 	var err error
 	runner := ops.Runner
-	if !ops.readBeforeDeadline(func() { output, err = runner(workQuery, dir) }) {
+	if !ops.readBeforeDeadline(func() { output, err = runner(workQuery, dir) }, nil) {
 		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the work query", *opts, *ops, stdout, stderr)}
 	}
 	if err != nil {
@@ -944,8 +951,8 @@ func (ops *hookClaimOps) claimMutationContext() (context.Context, context.Cancel
 // the drain probe, the work query and the done-workflow scan all stop by
 // InvokedAt + hookClaimReadBudget. It is also the last moment a write (a
 // claim, an adoption, a retirement) may start. A read still running then is
-// abandoned and the claim answers reason deadline with no claim, so its caller
-// runs it again (gc-snsf.245).
+// abandoned (a work query is stopped, gc-snsf.267) and the claim answers
+// reason deadline with no claim, so its caller runs it again (gc-snsf.245).
 var hookClaimReadBudget = 10 * time.Second
 
 // hookClaimWriteCap caps a write on the claim path. A write that starts
@@ -1007,14 +1014,15 @@ func (ops *hookClaimOps) answerBoundContext(limit time.Duration) (context.Contex
 
 // readBeforeDeadline runs read and waits for it until the invocation's read
 // deadline. It reports false when the deadline came first, or had already
-// passed so read never started: read is then left to finish on its own, and
-// nothing it sets may be used. A caller with no invocation window runs read to
-// the end.
+// passed so read never started; nothing read sets may then be used. A caller
+// with no invocation window runs read to the end.
 //
 // The reads it guards (the drain probe and the work query) take no context, so
-// this is the only way to stop waiting for them. An abandoned read is a read:
-// it changes nothing, and it ends with the process.
-func (ops *hookClaimOps) readBeforeDeadline(read func()) bool {
+// this is where they are stopped. A read abandoned at the deadline is stopped
+// before the deadline answer is written (stopAbandonedRead): mute, when not
+// nil, runs first, so the stopped read cannot report its own failure over the
+// answer.
+func (ops *hookClaimOps) readBeforeDeadline(read func(), mute func()) bool {
 	left, bounded := ops.readTimeLeft()
 	if !bounded {
 		read()
@@ -1034,7 +1042,40 @@ func (ops *hookClaimOps) readBeforeDeadline(read func()) bool {
 	case <-done:
 		return true
 	case <-timer.C:
+		if mute != nil {
+			mute()
+		}
+		ops.stopAbandonedRead(done)
 		return false
+	}
+}
+
+// hookClaimAbandonGrace bounds how long the claim waits, after AbandonReads,
+// for an abandoned read to return. A work query returns once its process
+// group has been killed and its pipes have closed (cmd.WaitDelay bounds the
+// pipes at 2 s), and exec runs the kill before its Wait returns, so a read
+// that returns inside the grace has been stopped.
+var hookClaimAbandonGrace = 3 * time.Second
+
+// stopAbandonedRead stops the read whose goroutine closes done: it calls
+// AbandonReads and waits for the read to return, at most hookClaimAbandonGrace
+// and never past the answer deadline (InvokedAt + hookClaimAnswerBudget), so
+// the answer still prints in time. With no AbandonReads it stops nothing and
+// does not wait.
+func (ops *hookClaimOps) stopAbandonedRead(done <-chan struct{}) {
+	if ops.AbandonReads == nil {
+		return
+	}
+	ops.AbandonReads()
+	grace := hookClaimAbandonGrace
+	if !ops.InvokedAt.IsZero() {
+		grace = max(0, min(grace, hookClaimAnswerBudget()-ops.invocationAge()))
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 

@@ -766,9 +766,12 @@ func TestDoHookClaimCapsTheClaimWriteAndAnswersInTime(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	var budget time.Duration
+	// The query ends 300 ms before the read deadline. Its run time is on the
+	// claim's clock, not slept: the invocation began that long ago and the
+	// query answers at once, so the claim write starts inside the read budget.
+	invokedAt := time.Now().Add(-(hookClaimReadBudget - 300*time.Millisecond))
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) {
-			time.Sleep(hookClaimReadBudget - 300*time.Millisecond) // the query ends inside the read budget
 			return string(output), nil
 		},
 		Claim: func(ctx context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
@@ -778,7 +781,7 @@ func TestDoHookClaimCapsTheClaimWriteAndAnswersInTime(t *testing.T) {
 			return beads.Bead{ID: beadID}, false, ctx.Err()
 		},
 		EmitClaimFailed: func(string, hookClaimOptions, error) {},
-		InvokedAt:       time.Now(),
+		InvokedAt:       invokedAt,
 	}
 
 	var stdout, stderr bytes.Buffer
