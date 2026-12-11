@@ -1,0 +1,17 @@
+# ICU 74 is linked statically into every Bazel-built binary on linux_amd64
+# (third_party/patches/go_icu_regex_static.patch, MODULE.bazel). Dolt's
+# go-icu-regex used to NEED the ICU 74 sonames at run time; hosts on a newer
+# distribution (Ubuntu 26.04 runners, Arch and CachyOS) ship another ICU
+# soname, and a copy of a binary outside its runfiles (testscript copies the
+# cmd/gc test binary to $TMPDIR/testscript-main*/bin as gc and bd) could not
+# find a runfiles copy either. This test copies //cmd/gc out of its runfiles
+# and runs it.
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "copied_binary_starts_test",
+    size = "small",
+    srcs = ["copied_binary_starts_test.sh"],
+    args = ["$(rootpath //cmd/gc)"],
+    data = ["//cmd/gc"],
+)

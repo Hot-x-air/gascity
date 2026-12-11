@@ -10,14 +10,17 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
-// shippedBeadWithPR builds a gated task bead with a shipped outcome and the
-// given pr_url, the exact population PRMergedOnClose judges.
-func shippedBeadWithPR(prURL string) beads.Bead {
+// testPRURL is the pull request every row names; only the probe varies.
+const testPRURL = "https://github.com/Hot-x-air/gascity/pull/8"
+
+// shippedBeadWithPR builds a gated task bead with a shipped outcome and
+// testPRURL as its pr_url, the exact population PRMergedOnClose judges.
+func shippedBeadWithPR() beads.Bead {
 	return beads.Bead{
 		Type: "task",
 		Metadata: map[string]string{
 			beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped,
-			PRURLMetadataKey:                prURL,
+			PRURLMetadataKey:                testPRURL,
 		},
 	}
 }
@@ -40,27 +43,27 @@ func TestPRMergedOnClose(t *testing.T) {
 	}{
 		{
 			name:  "shipped + merged PR satisfies the rule",
-			bead:  shippedBeadWithPR("https://github.com/Hot-x-air/gascity/pull/8"),
+			bead:  shippedBeadWithPR(),
 			probe: mergedProbe,
 			want:  0,
 		},
 		{
 			name:    "shipped + open PR is a violation",
-			bead:    shippedBeadWithPR("https://github.com/Hot-x-air/gascity/pull/8"),
+			bead:    shippedBeadWithPR(),
 			probe:   openProbe,
 			want:    1,
 			wantSub: "is not merged",
 		},
 		{
 			name:    "shipped + unanswered probe fails closed naming the error",
-			bead:    shippedBeadWithPR("https://github.com/Hot-x-air/gascity/pull/8"),
+			bead:    shippedBeadWithPR(),
 			probe:   failingProbe,
 			want:    1,
 			wantSub: "fail closed",
 		},
 		{
 			name:    "shipped + nil probe degrades to a violation rather than passing",
-			bead:    shippedBeadWithPR("https://github.com/Hot-x-air/gascity/pull/8"),
+			bead:    shippedBeadWithPR(),
 			probe:   nil,
 			want:    1,
 			wantSub: "probe is unavailable",
