@@ -3080,6 +3080,11 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // on some steps while sibling ParentID-only steps are un-stamped), it falls
 // back to the authoritative tree walk before reporting the root idle, so
 // single-flight is never weakened for un-stamped or partial-stamp data.
+//
+// The membership query must lift bd's default status exclusions, which hide
+// pinned rows and done or frozen custom statuses as well as closed rows.
+// gc treats the hidden non-closed statuses as open. The walk cannot recover a
+// member that has only a gc.root_bead_id stamp and no parent or dependency.
 func storeOpenDescendantIDs(store beads.Store, rootID string, skip func(beads.Bead) bool) ([]string, error) {
 	reader := beads.HandlesFor(store).Live
 	members, err := reader.List(beads.ListQuery{
