@@ -532,7 +532,9 @@ function rigDoltServerValue(rig: RigStoreHealth): string {
 function rigRollupStatus(rig: RigStoreHealth): { tone: StatusTone; label: string } {
   switch (rig.rollup) {
     case 'ok':
-      return { tone: 'ok', label: 'healthy' };
+      return rig.doltConnected === null
+        ? { tone: 'neutral', label: 'unverified' }
+        : { tone: 'ok', label: 'healthy' };
     case 'warn':
       return { tone: 'warn', label: 'warnings' };
     case 'down':
@@ -548,9 +550,11 @@ function rollupRank(rollup: RigStoreRollup): number {
 
 function rigStoreMeta(report: RigStoreHealthReport | null): string | undefined {
   if (report === null || report.rigs.length === 0) return undefined;
-  const counts = { ok: 0, warn: 0, down: 0 };
-  for (const rig of report.rigs) counts[rig.rollup] += 1;
-  return `${counts.ok} ok · ${counts.warn} warn · ${counts.down} down`;
+  const counts = { ok: 0, warn: 0, down: 0, unverified: 0 };
+  for (const rig of report.rigs) {
+    counts[rig.rollup === 'ok' && rig.doltConnected === null ? 'unverified' : rig.rollup] += 1;
+  }
+  return `${counts.ok} ok · ${counts.warn} warn · ${counts.down} down${counts.unverified ? ` · ${counts.unverified} unverified` : ''}`;
 }
 
 function rigStoreSummaryStatus(
@@ -558,6 +562,7 @@ function rigStoreSummaryStatus(
 ): { tone: StatusTone; label: string } | undefined {
   if (report.rigs.some((r) => r.rollup === 'down')) return { tone: 'stuck', label: 'attention' };
   if (report.rigs.some((r) => r.rollup === 'warn')) return { tone: 'warn', label: 'warnings' };
+  if (report.rigs.some((r) => r.doltConnected === null)) return { tone: 'neutral', label: 'unverified' };
   if (report.rigs.length > 0) return { tone: 'ok', label: 'healthy' };
   return undefined;
 }
@@ -974,6 +979,9 @@ function doltUsageOf(
   if (statusState.status === 'unavailable') {
     return { status: 'unavailable', reason: statusState.error };
   }
+  if (statusState.data.stores_not_read) {
+    return { status: 'unavailable', reason: storeChecksSkipped(statusState.data) };
+  }
   const storeHealth = statusState.data.store_health;
   if (storeHealth === undefined) {
     return {
@@ -1000,6 +1008,9 @@ function beadsUsageOf(
   if (statusState.status === 'unavailable') {
     return { status: 'unavailable', reason: statusState.error };
   }
+  if (statusState.data.stores_not_read) {
+    return { status: 'unavailable', reason: storeChecksSkipped(statusState.data) };
+  }
   return {
     status: 'available',
     value: statusState.data.work,
@@ -1008,6 +1019,12 @@ function beadsUsageOf(
       ? { stale: supervisorStatusStaleCopy(statusState.staleReason) }
       : {}),
   };
+}
+
+function storeChecksSkipped(status: StatusBody): string {
+  return status.suspended
+    ? 'store checks were skipped while the city is suspended'
+    : 'the supervisor did not read the stores';
 }
 
 function configComparisonOf(

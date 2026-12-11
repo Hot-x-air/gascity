@@ -55,9 +55,9 @@ test.describe('dashboard render smoke over the seeded corpus', () => {
     // runs-source-error branches, so assert seeded synopsis content that appears
     // ONLY once the home data loaded: the city name + the status-derived active
     // session count ("1 active sessions" = the one seeded session bead) and the
-    // census-derived running-run count ("1 running" = the in-progress anchor run).
+    // census-derived active-run count (the in-progress anchor run).
     await expect(
-      page.getByText('dashport-city · 1 active sessions · 1 running', { exact: false }),
+      page.getByText('dashport-city · 1 active sessions · 1 runs marked active', { exact: false }),
     ).toBeVisible();
     // Dial grid: the "active sessions" instrument carries the SAME status-derived
     // count (1). The dial-grid renders identically empty when the home data fails,

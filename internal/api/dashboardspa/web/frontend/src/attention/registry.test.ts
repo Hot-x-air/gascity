@@ -514,7 +514,7 @@ describe('createAttentionContributors', () => {
     ]);
   });
 
-  it('derives stale-threshold attention from bead and mail timestamps', () => {
+  it('ages unread mail but does not turn old work into an operator request', () => {
     const nowMs = Date.parse('2026-06-01T12:00:00.000Z');
     const model = composeAttention(
       createAttentionContributors({
@@ -550,16 +550,7 @@ describe('createAttentionContributors', () => {
       }),
     );
 
-    // gascity-dashboard-2j8e.3: a long-stale ready-unclaimed open bead surfaces
-    // (attention tier); an assigned in-progress bead is working-as-intended and
-    // no longer counts (the stale-assigned emitter was removed with the badge
-    // redefinition).
-    expect(model.byDomain.beads.items.map((item) => item.id)).toEqual([
-      'beads:B-stale-open:ready-unclaimed',
-    ]);
-    expect(model.byDomain.beads.items.map((item) => item.href)).toEqual([
-      '/beads?bead=B-stale-open',
-    ]);
+    expect(model.byDomain.beads.items).toEqual([]);
     expect(model.byDomain.mail.items.map((item) => item.id)).toContain(
       'mail:M-stale-unread:unread-stale',
     );
@@ -658,7 +649,7 @@ describe('createAttentionContributors', () => {
     ]);
   });
 
-  it('counts ready-unclaimed + escalated beads and excludes plain dependency-blocked (gascity-dashboard-2j8e.3)', () => {
+  it('counts explicit escalations but not ordinary or unassigned workflow work', () => {
     const nowMs = Date.parse('2026-06-01T12:00:00.000Z');
     const model = composeAttention(
       createAttentionContributors({
@@ -678,7 +669,8 @@ describe('createAttentionContributors', () => {
               id: 'B-dep',
               status: 'blocked',
             }),
-            // assigned in-progress work — excluded (no longer a bead alert).
+            bead({ id: 'B-unassigned-step', status: 'in_progress', title: 'Finalize workflow' }),
+            // Assigned in-progress work also is not an operator decision.
             bead({
               assignee: 'reviewer',
               created_at: '2026-05-29T11:00:00.000Z',
@@ -701,8 +693,8 @@ describe('createAttentionContributors', () => {
     );
 
     const ids = model.byDomain.beads.items.map((item) => item.id);
-    expect([...ids].sort()).toEqual(['beads:B-esc:escalated', 'beads:B-ready:ready-unclaimed']);
-    expect(model.byDomain.beads.attention).toBe(2);
+    expect(ids).toEqual(['beads:B-esc:escalated']);
+    expect(model.byDomain.beads.attention).toBe(1);
   });
 
   it('surfaces each open mayor-decision bead as an attention item linked to the bead view', () => {
@@ -735,6 +727,19 @@ describe('createAttentionContributors', () => {
         updatedAt: '2026-06-03T14:18:47.000Z',
       }),
     ]);
+  });
+
+  it('excludes an answered question that remains open for its requester to follow up', () => {
+    const model = composeAttention(createAttentionContributors({
+      beads: {
+        decisionLabel: 'storm-question',
+        decisions: [bead({
+          status: 'open', labels: ['storm-question'],
+          metadata: { 'storm.answer': 'a', 'storm.answered_at': '2026-06-03T14:18:47Z' },
+        })],
+      },
+    }));
+    expect(model.byDomain.beads.items).toEqual([]);
   });
 
   it('renders a mayor-decision with no decision.decide metadata using the title alone', () => {
@@ -812,6 +817,8 @@ describe('createAttentionContributors', () => {
     const ids = model.byDomain.beads.items.map((item) => item.id);
     expect(ids).toContain('beads:decisions-unavailable');
     expect(ids).toContain('beads:B-1:escalated');
+    expect(model.byDomain.beads.attention).toBe(1);
+    expect(model.byDomain.beads.unavailable).toBe(1);
   });
 });
 

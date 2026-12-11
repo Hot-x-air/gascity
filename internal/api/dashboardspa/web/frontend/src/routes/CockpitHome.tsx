@@ -222,11 +222,13 @@ export function CockpitHomePage() {
           key: 'mail',
           label: 'mail',
           value:
-            statusProvenance === null
-              ? `${status.mail.unread} unread`
-              : `${statusProvenance} · last reported ${status.mail.unread} unread`,
+            status.stores_not_read
+              ? status.suspended ? 'not measured while suspended' : 'not measured'
+              : statusProvenance === null
+                ? `${status.mail.unread} unread`
+                : `${statusProvenance} · last reported ${status.mail.unread} unread`,
           state:
-            statusProvenance !== null
+            status.stores_not_read || statusProvenance !== null
               ? ('unknown' as const)
               : status.mail.unread > 0
                 ? ('warning' as const)
@@ -295,9 +297,9 @@ export function CockpitHomePage() {
             ? 'no runs in flight'
             : undefined;
 
-  const synopsis = `${city ?? 'city'} · ${formatCount(activeSessions)} active sessions · ${formatCount(
+  const synopsis = `${city ?? 'city'}${status?.suspended ? ' · city suspended' : ''} · ${formatCount(activeSessions)} active sessions · ${formatCount(
     canonicalRuns?.status_counts.active,
-  )} running · ${usageAvailable ? formatCompact(usage.today.input_tokens + usage.today.output_tokens + usage.today.cache_read_tokens + usage.today.cache_creation_tokens) : '—'} tokens today`;
+  )} runs marked active · ${usageAvailable ? formatCompact(usage.today.input_tokens + usage.today.output_tokens + usage.today.cache_read_tokens + usage.today.cache_creation_tokens) : '—'} tokens today`;
 
   return (
     <section>

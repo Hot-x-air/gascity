@@ -438,6 +438,10 @@ describe('inProgressCardNote (gp-6xd)', () => {
     expect(note).toBe('worker-ci-1 · active 8m ago');
   });
 
+  it('describes an unassigned stored step without inferring that it stalled', () => {
+    expect(inProgressCardNote(bead({ status: 'in_progress' }), [], NOW)).toBe('No assignee recorded');
+  });
+
   it('shows the stalled reason when the session is gone', () => {
     const note = inProgressCardNote(
       bead({

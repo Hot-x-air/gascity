@@ -11,6 +11,7 @@ import {
   selectOperatorActionableUnread,
 } from 'gas-city-dashboard-shared';
 import {
+  explicitWaitingHoldText,
   selectBeadsNeedingAttention,
   type BeadAttentionReason,
   type BeadAttentionSession,
@@ -384,7 +385,7 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
   if (facts === undefined) return items;
   if (facts.error !== undefined && facts.error.length > 0) {
     items.push(
-      domainAttention('beads', {
+      domainUnavailable('beads', {
         id: 'beads:unavailable',
         title: 'Bead data unavailable',
         summary: facts.error,
@@ -394,7 +395,7 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
   }
   if (facts.partial === true) {
     items.push(
-      domainWatch('beads', {
+      domainUnavailable('beads', {
         id: 'beads:partial',
         title: 'Bead list incomplete',
         href: '/beads',
@@ -403,7 +404,7 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
   }
   if (facts.decisionsError !== undefined && facts.decisionsError.length > 0) {
     items.push(
-      domainAttention('beads', {
+      domainUnavailable('beads', {
         id: 'beads:decisions-unavailable',
         title: 'Decision queue unavailable',
         summary: facts.decisionsError,
@@ -413,7 +414,7 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
   }
   if (facts.escalationsError !== undefined && facts.escalationsError.length > 0) {
     items.push(
-      domainAttention('beads', {
+      domainUnavailable('beads', {
         id: 'beads:escalations-unavailable',
         title: 'Escalation queue unavailable',
         summary: facts.escalationsError,
@@ -421,20 +422,22 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
       }),
     );
   }
+  const seen = new Set<string>();
   for (const decision of facts.decisions ?? []) {
+    // A relayed answer leaves the bead open for its requester, not the operator.
+    if (decision.status === 'closed' || decision.metadata?.['storm.answered_at'] || seen.has(decision.id)) continue;
+    seen.add(decision.id);
     items.push(mayorDecisionAttention(decision));
   }
   const nowMs = facts.nowMs ?? Date.now();
-  // gascity-dashboard-2j8e.3: the Beads badge counts exactly the ready-unclaimed
-  // + abnormally-blocked (escalated / help-requested) set — plain
-  // dependency-blocked is excluded (bd `blocked` = "blocked by a dependency",
-  // working-as-intended queuing). Ready-unclaimed comes from the general list;
-  // escalations from the dedicated gc:escalation queue (the general list drops
-  // gc:-labelled beads). Marker beads surface via the decision queue above, so
-  // skip them in the general list (no double-surfacing). selectBeadsNeedingAttention
-  // is the membership SSOT the /beads page also reads, so the nav badge count
-  // and the page count cannot disagree.
-  const generic = (facts.items ?? []).filter((bead) => !isMayorDecision(bead, facts.decisionLabel));
+  // Queue age, missing assignees and worker inactivity are operational triage,
+  // not operator requests. Only explicitly addressed checkpoints belong here.
+  const generic = (facts.items ?? []).filter(
+    (bead) =>
+      !isMayorDecision(bead, facts.decisionLabel) &&
+      (explicitWaitingHoldText(bead) !== null ||
+        !(bead.labels ?? []).some((label) => label === 'hold:mayor' || label === 'hold:external')),
+  );
   for (const row of selectBeadsNeedingAttention(
     {
       beads: generic,
@@ -443,6 +446,9 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
     },
     nowMs,
   )) {
+    if (row.reason !== 'escalated' && row.reason !== 'waiting-human') continue;
+    if (seen.has(row.beadId)) continue;
+    seen.add(row.beadId);
     const builder = row.severity === 'attention' ? domainAttention : domainWatch;
     items.push(
       builder('beads', {
@@ -511,7 +517,7 @@ function deriveMailAttention(facts: MailAttentionFacts | undefined): readonly At
   if (facts === undefined) return items;
   if (facts.error !== undefined && facts.error.length > 0) {
     items.push(
-      domainAttention('mail', {
+      domainUnavailable('mail', {
         id: 'mail:unavailable',
         title: 'Mail data unavailable',
         summary: facts.error,
@@ -521,7 +527,7 @@ function deriveMailAttention(facts: MailAttentionFacts | undefined): readonly At
   }
   if (facts.partial === true) {
     items.push(
-      domainWatch('mail', {
+      domainUnavailable('mail', {
         id: 'mail:partial',
         title: 'Mail list incomplete',
         href: '/mail',

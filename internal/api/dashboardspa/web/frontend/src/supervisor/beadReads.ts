@@ -19,16 +19,16 @@ export interface SupervisorBeadList extends Omit<ListBodyBead, 'items' | 'total'
 export interface ListSupervisorBeadsOptions {
   includeClosed?: boolean;
   includeBookkeeping?: boolean;
+  paginateOpen?: boolean;
   rigFilter?: string;
   limit?: number;
   city?: string;
   signal?: AbortSignal;
 }
 
-// Pre-exposure load bounds (gascity-dashboard-q89b): board and detail-fallback
-// list fetches run per client, so keep them modest. Truncation degrades
-// visibly: upstream_total vs fetch_limit feeds the board's truncation notice.
+// The live queue can be walked; closed history is an on-demand recent window.
 const BEADS_FETCH_LIMIT = 1000;
+const OPEN_BOARD_MAX_PAGES = 16;
 const ASSIGNED_BEADS_FETCH_LIMIT = 200;
 const DETAIL_FALLBACK_FETCH_LIMIT = 1000;
 // The "real work" bead types the board fans out (one typed query each),
@@ -78,7 +78,26 @@ export async function listSupervisorBeads(
     listWith(baseQuery),
     listWith(inProgressQuery).catch(() => null),
   ]);
-  const windowItems = uniqueById(list.items ?? []);
+  const window = [...(list.items ?? [])];
+  let partial = list.partial === true;
+  let cursor = list.next_cursor;
+  const seenCursors = new Set<string>();
+  const walkOpen = options.paginateOpen === true && !includeClosed;
+  while (walkOpen && !partial && cursor && seenCursors.size < OPEN_BOARD_MAX_PAGES - 1) {
+    if (seenCursors.has(cursor)) break;
+    seenCursors.add(cursor);
+    try {
+      const page = await listWith({ ...baseQuery, cursor });
+      window.push(...(page.items ?? []));
+      partial = page.partial === true;
+      cursor = page.next_cursor;
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      partial = true;
+    }
+  }
+  if (cursor && walkOpen) partial = true;
+  const windowItems = uniqueById(window);
   const items = uniqueById([...windowItems, ...(inProgress?.items ?? [])]);
   const statusFiltered = includeClosed ? items : items.filter((bead) => bead.status !== 'closed');
   const filtered = includeBookkeeping ? statusFiltered : statusFiltered.filter(defaultBeadFilter);
@@ -86,6 +105,7 @@ export async function listSupervisorBeads(
   return {
     items: filtered,
     total: filtered.length,
+    ...(partial ? { partial: true } : {}),
     ...(upstreamTotal === undefined ? {} : { upstream_total: upstreamTotal }),
     // Counted from the WINDOW leg alone, against which `upstream_total` is
     // reported. Counting the merged array would let beads recovered by the
