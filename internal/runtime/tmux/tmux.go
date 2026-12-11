@@ -2850,16 +2850,9 @@ func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
 	return err
 }
 
-// pastesMultilineText reports whether text must reach target as one bracketed
-// paste even under maxSendKeysLiteralLen. Codex (codex-cli 0.162.1) reads
-// typed multi-line text as a paste burst and takes the submit Enter that
-// follows as one more newline, so the message stays drafted in its composer:
-// every Mayor startup prompt did. A bracketed paste arrives as one paste, and
-// the Enter after it submits.
-//
-// Single-line text never needs the paste, so it returns before reading the
-// pane's GC_PROVIDER: that read is a tmux round trip, and making it for every
-// send put an extra show-environment ahead of each send-keys (gc-snsf.274).
+// pastesMultilineText reports whether multi-line text for Codex or Pi needs a
+// bracketed paste even below maxSendKeysLiteralLen, so the following Enter
+// submits it. Single-line text skips the tmux round trip to read GC_PROVIDER.
 func (t *Tmux) pastesMultilineText(target, text string) bool {
 	if !strings.Contains(text, "\n") {
 		return false

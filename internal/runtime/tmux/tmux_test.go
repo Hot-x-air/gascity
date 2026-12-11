@@ -2677,11 +2677,9 @@ func (e *providerRecordingExecutor) executeCtx(_ context.Context, args []string)
 	return e.execute(args)
 }
 
-// TestSendLiteralTextPastesMultilineOnlyForCodexAndPi pins pastesMultilineText:
-// multi-line text to Codex or Pi goes as one bracketed paste, to other
-// providers it is typed, and single-line text is typed without reading the
-// pane's GC_PROVIDER first (gc-snsf.274: that extra show-environment ran ahead
-// of every send-keys and took the first scripted tmux reply).
+// TestSendLiteralTextPastesMultilineOnlyForCodexAndPi checks that short
+// multi-line text is pasted for Codex and Pi and typed for other providers.
+// Short single-line text is typed without reading the pane's GC_PROVIDER.
 func TestSendLiteralTextPastesMultilineOnlyForCodexAndPi(t *testing.T) {
 	cases := []struct {
 		provider  string
