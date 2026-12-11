@@ -297,14 +297,16 @@ func (a *beadsOrdersAdapter) graphRootHasOpenWork(root beads.Bead) (bool, error)
 // re-checks the root id on every dependency hop, which keeps the walk from
 // escaping the molecule through an out-of-molecule blocker edge.
 //
-// The scan reads only not-closed members (gc-snsf.248): closed ones never
-// counted, and the status predicate lets a bd-backed store narrow the
-// gc.root_bead_id scan through its status index instead of JSON-parsing every
-// row of both tiers. A member the backing's not-closed default leaves out (bd
-// also hides pinned and done or frozen custom statuses) only sends the check
-// to the walk, as an all-closed set does.
+// The membership query must lift bd's default status exclusions, which hide
+// pinned rows and done or frozen custom statuses as well as closed rows.
+// gc treats the hidden non-closed statuses as open. A member with no edges would
+// otherwise be invisible to both the membership query and the walk.
 func (a *beadsOrdersAdapter) graphHasOpenDescendants(rootID string) (bool, error) {
-	members, err := a.graph.List(graphOpenMembersQuery(rootID))
+	members, err := a.graph.List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
 	if err != nil {
 		return false, fmt.Errorf("listing wisp members of %s: %w", rootID, err)
 	}
@@ -314,16 +316,6 @@ func (a *beadsOrdersAdapter) graphHasOpenDescendants(rootID string) (bool, error
 		}
 	}
 	return a.graphHasOpenDescendantsByWalk(rootID)
-}
-
-// graphOpenMembersQuery is graphHasOpenDescendants' membership read: the
-// not-closed gc.root_bead_id members of rootID across both tiers. It leaves
-// IncludeClosed unset on purpose (gc-snsf.248).
-func graphOpenMembersQuery(rootID string) beads.ListQuery {
-	return beads.ListQuery{
-		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
-		TierMode: beads.TierBoth,
-	}
 }
 
 func (a *beadsOrdersAdapter) graphHasOpenDescendantsByWalk(rootID string) (bool, error) {

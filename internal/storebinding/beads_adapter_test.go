@@ -458,59 +458,66 @@ func TestBeadsOrdersAdapterIgnoresAForgedGraphRunLabel(t *testing.T) {
 	}
 }
 
-// rootMembershipQuerySpy records every gc.root_bead_id membership read.
-type rootMembershipQuerySpy struct {
+// bdHiddenStatusStore stands in for a bd-backed store's not-closed default.
+// bd's list without --all excludes closed rows, pinned rows and rows in a
+// workspace custom status of the done or frozen category
+// (workapi.BuildListFilter); with --all it returns them, and BdStore maps
+// every status other than closed and in_progress to open (mapBdStatus). The
+// ids in hidden are rows in such a status.
+type bdHiddenStatusStore struct {
 	beads.Store
-	queries []beads.ListQuery
+	hidden map[string]bool
 }
 
-func (s *rootMembershipQuerySpy) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if _, ok := query.Metadata["gc.root_bead_id"]; ok {
-		s.queries = append(s.queries, query)
+func (s *bdHiddenStatusStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(query)
+	if err != nil || query.IncludeClosed {
+		return rows, err
 	}
-	return s.Store.List(query)
-}
-
-// TestBeadsOrdersAdapterMembershipReadAsksForNotClosedMembers covers
-// gc-snsf.248: the open-work membership read leaves IncludeClosed unset, so a
-// bd-backed store puts a status predicate in front of the gc.root_bead_id JSON
-// scan, and the answer is unchanged. An open member with no edges (a spec
-// sidecar) is found only by that read; a closed member never counts.
-func TestBeadsOrdersAdapterMembershipReadAsksForNotClosedMembers(t *testing.T) {
-	spy := &rootMembershipQuerySpy{Store: beads.NewMemStore()}
-	adapter := newBeadsOrdersAdapter(beads.OrdersStore{Store: beads.NewMemStore()}, &beadsGraphAdapter{store: spy})
-	root, err := spy.Create(beads.Bead{ID: "root", Type: "molecule", Labels: []string{"order-run:membership"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done, err := spy.Create(beads.Bead{ID: "done", ParentID: root.ID, Metadata: map[string]string{"gc.root_bead_id": root.ID}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := spy.Close(done.ID); err != nil {
-		t.Fatal(err)
-	}
-	sidecar, err := spy.Create(beads.Bead{ID: "sidecar", Metadata: map[string]string{"gc.root_bead_id": root.ID}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if got, err := adapter.HasOpenWork("membership"); err != nil || !got {
-		t.Fatalf("HasOpenWork() with an open edge-less member = %v, %v; want true", got, err)
-	}
-	if err := spy.Close(sidecar.ID); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := adapter.HasOpenWork("membership"); err != nil || got {
-		t.Fatalf("HasOpenWork() with every member closed = %v, %v; want false", got, err)
-	}
-
-	if len(spy.queries) == 0 {
-		t.Fatal("no gc.root_bead_id membership read recorded")
-	}
-	for _, q := range spy.queries {
-		if q.IncludeClosed || q.Status != "" || q.TierMode != beads.TierBoth || q.Metadata["gc.root_bead_id"] != root.ID {
-			t.Fatalf("membership read = %+v; want not-closed default, TierBoth, gc.root_bead_id=%s", q, root.ID)
+	kept := rows[:0]
+	for _, b := range rows {
+		if !s.hidden[b.ID] {
+			kept = append(kept, b)
 		}
+	}
+	return kept, nil
+}
+
+// TestBeadsOrdersAdapterSeesHiddenStatusMemberWithNoEdges covers P20-4 on
+// PR 20 (gc-by5vqm): a member stamped with gc.root_bead_id but with no parent
+// or dependency edge, in a status bd's not-closed default hides (pinned, or a
+// done or frozen custom status), is reachable only through membership. The
+// not-closed read does not return it and the walk cannot reach it, so the
+// order must still report open work, as the full membership read before
+// gc-snsf.248 did. Nothing in gc or bd stops a member being set to such a
+// status: bd update accepts pinned and any configured custom status.
+func TestBeadsOrdersAdapterSeesHiddenStatusMemberWithNoEdges(t *testing.T) {
+	store := &bdHiddenStatusStore{Store: beads.NewMemStore(), hidden: map[string]bool{}}
+	adapter := newBeadsOrdersAdapter(beads.OrdersStore{Store: beads.NewMemStore()}, &beadsGraphAdapter{store: store})
+	root, err := store.Create(beads.Bead{ID: "root", Type: "molecule", Labels: []string{"order-run:hidden"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := store.Create(beads.Bead{ID: "done", ParentID: root.ID, Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(done.ID); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := store.Create(beads.Bead{ID: "pinned", Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.hidden[pinned.ID] = true
+
+	if got, err := adapter.HasOpenWork("hidden"); err != nil || !got {
+		t.Fatalf("HasOpenWork() with a hidden-status member and no edge = %v, %v; want true", got, err)
+	}
+	if err := store.Close(pinned.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := adapter.HasOpenWork("hidden"); err != nil || got {
+		t.Fatalf("HasOpenWork() once the hidden member closed = %v, %v; want false", got, err)
 	}
 }
