@@ -17,7 +17,9 @@ import (
 // reopen-source hands the bead back to the pool; both drop the key. A workflow
 // member (gc.root_bead_id set) or a control or topology bead (gc.kind set) is
 // not a takeover: a retry or ralph attempt step carries gc.execution_routed_to
-// beside its own route, and an empty route there is still a lost one.
+// beside its own route, and an empty route there is still a lost one. The
+// generated on_death hook (config.buildOnDeath) applies the same rule in jq;
+// change the two together.
 func graphWorkflowTookOver(b beads.Bead) bool {
 	return strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) != "" &&
 		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) == "" &&

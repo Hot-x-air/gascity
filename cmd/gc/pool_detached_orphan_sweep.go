@@ -229,17 +229,9 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	if strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) != "" {
 		return false // any non-empty kind is workflow-root/control/topology work, not fully-detached pool work
 	}
-	if strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) != "" &&
-		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) == "" {
-		// A graph workflow took this bead over: the sling restamp moved its
-		// route to gc.execution_routed_to and cleared the pool route, so the
-		// workflow's step is its only demand unit and its empty route is
-		// deliberate. The session back-reference is an earlier claim's. The
-		// takeover ends when a plain sling or gc workflow reopen-source hands
-		// the bead back to the pool: both drop the key. A workflow member is
-		// not exempt: a retry or ralph attempt step carries
-		// gc.execution_routed_to beside its own gc.routed_to, and an empty
-		// route there is still a lost one.
+	if graphWorkflowTookOver(b) {
+		// A graph workflow took this bead over, so its empty route is
+		// deliberate; the session back-reference is an earlier claim's.
 		return false
 	}
 	if strings.TrimSpace(b.Metadata[beadmeta.WorkBranchMetadataKey]) == "" {
