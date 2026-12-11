@@ -47,5 +47,7 @@ jobs:
           go test ./internal/sling/ -run 'TestValidateBuiltInRouteStoreReachableAllowsCityScopedTarget|TestDoSlingRefusesCrossStore' -count=1 -v
       - name: Unit tests — order scope (#2830)
         run: go test ./internal/orders/ -run 'TestParseScope|TestValidateRejectsUnknownScope|TestValidateAcceptsCityAndRigScope|TestParseEnv' -count=1 -v
+      - name: Unit tests — session-bead destroy guard (gc-snsf.258)
+        run: go test ./cmd/gc/ -run 'TestGcBdMolBurn|TestGcBdDelete|TestBdSessionBeadDestroyRefusal|TestGcBdBulkClose|TestGcBdWriteGuard' -count=1 -v
       - name: Unit tests — scale from zero (#2819)
         run: go test ./cmd/gc/ -run 'TestBuildDesiredState_ScaleFromZero' -count=1 -v
