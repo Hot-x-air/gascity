@@ -910,8 +910,8 @@ pre-push: ======================================================================
 ```
 
 Pre-commit prints the same shape with a `pre-commit:` prefix for
-`make check-docs-go`. The fixes that yield a passing local Bazel suite, in the
-order to try them:
+`make check-docs-go`. To select Bazel despite the old probe, use one of these
+routes:
 
 1. A remote executor. For the push, `GC_PREPUSH_SUITE=rbe` or `build:remote-exec`
    in `.bazelrc.local`. For commits that stage docs, `GC_PRECOMMIT_DOCS=bazel`
@@ -920,14 +920,11 @@ order to try them:
    `BAZEL_FLAGS=--config=remote-exec` when the executor lives under
    `build:remote-exec`. Pre-commit's `auto` does not look for an executor, so
    such a host falls back to the go twin until `GC_PRECOMMIT_DOCS=bazel` is set.
-2. Make ICU 74 resolvable to the host loader: a side-by-side `libicu74`
-   install, which is the host operator's decision, or a process-private
-   runtime, running Bazel under it with `--batch` so Bazel starts a fresh
-   server in that environment instead of reusing one started outside it.
-
-`GC_PREPUSH_SUITE=cache` and `GC_PRECOMMIT_DOCS=bazel` force the local Bazel
-run regardless of the probe. On a host the probe called `missing`, the tests
-then fail at startup, so use them only after one of the fixes above.
+2. On Linux x86_64, use local Bazel. `GC_PREPUSH_SUITE=cache` and
+   `GC_PRECOMMIT_DOCS=bazel` select Bazel despite the old hook probe. The
+   binaries carry ICU 74 statically, so a `missing` result from that probe
+   no longer requires installing ICU 74 on the host. Other platforms keep
+   their stock toolchain and host libraries.
 
 Do not work around a banner with a blanket `git commit --no-verify` or `git
 push --no-verify`: that skips every gate, including the ones that still work

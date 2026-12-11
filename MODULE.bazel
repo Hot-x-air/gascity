@@ -31,6 +31,9 @@ bazel_dep(name = "toolchains_llvm", version = "1.11.0")
 # Loaded by @llvm_dist_linux_x86_64's BUILD file (toolchains_llvm's template).
 bazel_dep(name = "rules_cc", version = "0.2.17")
 
+# The amd64-only copied-binary test names the Linux and x86_64 constraints.
+bazel_dep(name = "platforms", version = "1.1.0")
+
 # sh_test / py_test for the repo's shell guards and CI-policy unit tests
 # (Bazel 9 has no native shell or Python rules). Same versions the rest of
 # the module graph already resolves.

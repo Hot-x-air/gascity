@@ -80,7 +80,10 @@ sh_test(
         "//:go.sum",
         "//cmd/gc",
     ],
-    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "270000000"},
+    env = select({
+        "@rules_go//go/platform:linux_amd64": {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "270000000"},
+        "//conditions:default": {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "230000000"},
+    }),
 )
 
 go_test(
@@ -242,6 +245,7 @@ go_test(
         "//test/acceptance:BUILD.bazel",
         "//test/conversationlane:BUILD.bazel",
         "//test/integration:BUILD.bazel",
+        "//third_party/cc_toolchain:llvm_dist.bzl",
         "//tools/bazel/rules:go_repository_tools.bzl",
         "//tools/bazel/rules:go_test_run.sh",
         "//tools/bazel/rules:openapi_base_spec.bzl",

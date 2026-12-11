@@ -2,7 +2,11 @@ package scripts_test
 
 import (
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -106,29 +110,31 @@ func checkHermeticCCModule(module string) []error {
 
 	if dist, err := moduleCall(module, "llvm_dist", `name = "llvm_dist_linux_x86_64"`); err != nil {
 		errs = append(errs, err)
-	} else if m := regexp.MustCompile(`sha256 = "([^"]*)"`).FindStringSubmatch(dist); m == nil || !sha256HexRE.MatchString(m[1]) {
-		errs = append(errs, errors.New("llvm_dist must pin its archive by sha256"))
+	} else {
+		if m := regexp.MustCompile(`sha256 = "([^"]*)"`).FindStringSubmatch(dist); m == nil || !sha256HexRE.MatchString(m[1]) {
+			errs = append(errs, errors.New("llvm_dist must pin its archive by sha256"))
+		}
+		errs = append(errs, checkPinnedDebs(module, dist, "llvm_dist linker runtime", "ld_runtime_")...)
 	}
 
 	if _, err := moduleCall(module, "deb_sysroot", `name = "cc_sysroot_noble_amd64"`); err != nil {
 		errs = append(errs, err)
 	}
 	for _, m := range regexp.MustCompile(`(?ms)^deb_sysroot\(\n(.*?)^\)`).FindAllStringSubmatch(module, -1) {
-		errs = append(errs, checkDebSysroot(module, m[1])...)
+		errs = append(errs, checkPinnedDebs(module, m[1], "deb_sysroot", "")...)
 	}
 	return errs
 }
 
-// checkDebSysroot: every package is an amd64 pool .deb pinned by sha256, and
-// its URL templates give each package more than one host, keep the snapshot
-// the pins were taken from, and never start with a moving mirror.
-func checkDebSysroot(module, call string) []error {
+// checkPinnedDebs: every package is an amd64 pool .deb pinned by sha256,
+// whether used in the sysroot or by lld. Preserve a snapshot and a second
+// host for each package, without making a moving mirror the first source.
+func checkPinnedDebs(module, call, name, prefix string) []error {
 	var errs []error
-	name := "deb_sysroot"
 	if m := regexp.MustCompile(`name = "([^"]+)"`).FindStringSubmatch(call); m != nil {
 		name += " " + m[1]
 	}
-	urls, err := debSysrootURLs(module, call)
+	urls, err := debURLs(module, call, prefix+"urls")
 	if err != nil {
 		errs = append(errs, errors.New(name+": "+err.Error()))
 	} else {
@@ -153,7 +159,7 @@ func checkDebSysroot(module, call string) []error {
 			errs = append(errs, errors.New(name+": the first url must not be a moving mirror (archive.ubuntu.com drops superseded packages)"))
 		}
 	}
-	body := regexp.MustCompile(`(?s)packages = \{(.*?)\}`).FindStringSubmatch(call)
+	body := regexp.MustCompile(`(?ms)^[ \t]+` + prefix + `packages = \{(.*?)\}`).FindStringSubmatch(call)
 	if body == nil {
 		return append(errs, errors.New(name+" has no packages"))
 	}
@@ -169,10 +175,9 @@ func checkDebSysroot(module, call string) []error {
 	return errs
 }
 
-// debSysrootURLs returns a deb_sysroot call's url templates: an inline list,
-// or a top-level MODULE.bazel list constant.
-func debSysrootURLs(module, call string) ([]string, error) {
-	m := regexp.MustCompile(`(?s)urls = (\[.*?\]|[A-Z][A-Z0-9_]*),`).FindStringSubmatch(call)
+// debURLs returns a .deb URL template list, inline or a top-level constant.
+func debURLs(module, call, attr string) ([]string, error) {
+	m := regexp.MustCompile(`(?ms)^[ \t]+` + attr + ` = (\[.*?\]|[A-Z][A-Z0-9_]*),`).FindStringSubmatch(call)
 	if m == nil {
 		return nil, errors.New("no urls")
 	}
@@ -241,6 +246,55 @@ func TestBazelHermeticCCToolchain(t *testing.T) {
 	}
 }
 
+func TestLLDWrapperGlibcCompatibility(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the pinned linker wrapper only runs on Linux")
+	}
+	bzl := readFile(t, repoRoot(t), "third_party/cc_toolchain/llvm_dist.bzl")
+	wrapper := regexp.MustCompile(`(?s)_LD_LLD_WRAPPER = """(.*?)"""`).FindStringSubmatch(bzl)
+	if wrapper == nil {
+		t.Fatal("missing linker wrapper")
+	}
+	bin := t.TempDir()
+	put := func(name, script string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("ld.lld", wrapper[1])
+	put("lld", "#!/bin/sh\nprintf '%s\\n' \"$LD_LIBRARY_PATH\" \"$@\"\n")
+	for _, tc := range []struct {
+		name, version, status, inherited string
+		pinned                           bool
+	}{
+		{name: "unavailable", status: "1", inherited: "/host/lib"},
+		{name: "unknown", version: "musl 1.2.5", status: "0", inherited: "/host/lib"},
+		{name: "malformed", version: "glibc 2.x", status: "0"},
+		{name: "old", version: "glibc 2.37", status: "0", inherited: "/host/lib"},
+		{name: "boundary", version: "glibc 2.38", status: "0", pinned: true},
+		{name: "new", version: "glibc 2.39", status: "0", inherited: "/host/lib", pinned: true},
+		{name: "new major", version: "glibc 3.0", status: "0", pinned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			put("getconf", "#!/bin/sh\n[ \"$1\" = GNU_LIBC_VERSION ] || exit 2\nprintf '%s\\n' \"$LIBC_VERSION\"\nexit \"$LIBC_STATUS\"\n")
+			cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "ld.lld"), "-o", "a file")
+			cmd.Env = []string{"PATH=" + bin, "LIBC_VERSION=" + tc.version, "LIBC_STATUS=" + tc.status, "LD_LIBRARY_PATH=" + tc.inherited}
+			lib := tc.inherited
+			if tc.pinned {
+				lib = bin + "/../ld-runtime"
+				if tc.inherited != "" {
+					lib += ":" + tc.inherited
+				}
+			}
+			out, err := cmd.CombinedOutput()
+			if want := lib + "\n-flavor\ngnu\n-o\na file\n"; err != nil || string(out) != want {
+				t.Fatalf("ld.lld: got (%q, %v), want %q", out, err, want)
+			}
+		})
+	}
+}
+
 func TestBazelHermeticCCToolchainGuards(t *testing.T) {
 	sum := strings.Repeat("ab", 32)
 	module := `bazel_dep(name = "rules_go", version = "0.63.0")
@@ -264,6 +318,11 @@ deb_sysroot(
 llvm_dist(
     name = "llvm_dist_linux_x86_64",
     sha256 = "` + sum + `",
+    urls = ["https://example.org/llvm.tar.zst"],
+    ld_runtime_packages = {
+        "pool/main/l/libxml2/libxml2_2.9_amd64.deb": "` + sum + `",
+    },
+    ld_runtime_urls = NOBLE_DEB_URLS,
 )
 
 llvm_host_dist(
@@ -302,7 +361,10 @@ llvm.sysroot(
 		"no other-host dist":       strings.Replace(module, "llvm_host_dist(", "other(", 1),
 		"other-host dist version":  strings.Replace(module, "llvm_version = LLVM_VERSION", `llvm_version = "17.0.6"`, 1),
 		"other-host dist versions": strings.Replace(module, `llvm_versions = {"": LLVM_VERSION},`, "", 1),
-		"unpinned LLVM":            strings.Replace(module, `    sha256 = "`+sum+`",`+"\n)", "\n)", 1),
+		"unpinned LLVM":            strings.Replace(module, `    sha256 = "`+sum+`",`, "", 1),
+		"unpinned linker package":  strings.Replace(module, `libxml2_2.9_amd64.deb": "`+sum+`"`, `libxml2_2.9_amd64.deb": ""`, 1),
+		"no linker package list":   strings.Replace(module, "    ld_runtime_packages = {", "    other_packages = {", 1),
+		"bad linker URL list":      strings.Replace(module, "    ld_runtime_urls = NOBLE_DEB_URLS,", `    ld_runtime_urls = ["https://archive.ubuntu.com/ubuntu/{path}"],`, 1),
 		"moving mirror first":      strings.Replace(module, `"https://github.com/gastownhall/gascity/releases/download/toolchain-noble-debs-20261001/{sha256}.deb",`, `"https://archive.ubuntu.com/ubuntu/{path}",`, 1),
 		"no snapshot":              strings.Replace(module, `"https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/{path}",`, "", 1),
 		"moving snapshot":          strings.Replace(module, "/ubuntu/20261001T000000Z/{path}", "/ubuntu/{path}", 1),

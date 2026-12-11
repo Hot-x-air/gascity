@@ -47,8 +47,9 @@ is off). The first fetch downloads the 2GB LLVM release archive once and
 keeps ~700MB of it. Running the toolchain needs glibc 2.34+, `xz` (to unpack
 it), and the libstdc++6 and zlib1g that clang loads. lld also loads libxml2
 2.9 (`libxml2.so.2`), which newer hosts (Ubuntu 26.04, Arch, CachyOS) no
-longer ship, so the toolchain brings it, with its liblzma and ICU, from the
-same pinned Ubuntu 24.04 packages and runs lld with them
+longer ship. On glibc 2.38 and later the linker wrapper uses pinned
+libxml2, liblzma and ICU from Ubuntu 24.04. On glibc 2.34 to 2.37, lld
+keeps using the host libraries, including `libxml2.so.2`
 (`third_party/cc_toolchain/llvm_dist.bzl`). Bazel-built binaries load glibc
 and libstdc++ from the host and link ICU 74 (`libicu74`) statically from the
 sysroot (`third_party/patches/go_icu_regex_static.patch`), so they start on
