@@ -207,9 +207,12 @@ func (w workAssignment) releaseWorkBead(item beads.Bead, runTargetFallback strin
 	if clearDetached {
 		metadata[beadmeta.DetachedMetadataKey] = ""
 	}
+	// A bead a graph workflow took over gets no fallback: its step is the job's
+	// demand unit, and a route here makes the bead a second one (gc-snsf.263).
 	stampFallbackRoute := runTargetFallback != "" &&
 		strings.TrimSpace(item.Metadata[beadmeta.RunTargetMetadataKey]) == "" &&
-		strings.TrimSpace(item.Metadata[beadmeta.RoutedToMetadataKey]) == ""
+		strings.TrimSpace(item.Metadata[beadmeta.RoutedToMetadataKey]) == "" &&
+		!graphWorkflowTookOver(item)
 	if stampFallbackRoute {
 		metadata[beadmeta.RunTargetMetadataKey] = runTargetFallback
 	}
