@@ -97,6 +97,7 @@ func TestClaimReadRetryStopsWhenNextRetryWouldMissTheWindow(t *testing.T) {
 // read the loop does run must start strictly inside the window, and it stops at
 // the first retry that could not.
 func TestClaimReadRetryRunsOnlyRetriesThatStartInsideTheWindow(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	withProductionClaimRetryPacing(t)
 	window := retryWindowTestWindow
 	clock := newRetryWindowClock(50 * time.Second)
@@ -148,6 +149,7 @@ func TestClaimReadRetryDoesNotReadAfterASleepThatOverranTheWindow(t *testing.T) 
 // Control: the fence must not disable the retry. With window to spare the whole
 // budget runs, a transient fault being exactly what the loop exists for.
 func TestClaimReadRetryKeepsFullBudgetInsideTheWindow(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	withProductionClaimRetryPacing(t)
 	clock := newRetryWindowClock(time.Second)
 	ops := clock.ops()

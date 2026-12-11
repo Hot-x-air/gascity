@@ -585,7 +585,6 @@ cmd/gc/cmd_hook_claim.go	hookWorkflowStoreWithBdStore	raw-result	1
 cmd/gc/cmd_hook_claim.go	preassignHookContinuationGroup	mint	1
 cmd/gc/cmd_hook_claim.go	skipDoneWorkflow	raw-param	1
 cmd/gc/cmd_hook_claim.go	workflowInputDoneAcross	raw-param	1
-cmd/gc/cmd_hook_claim.go	workflowStepAssignees	raw-param	1
 cmd/gc/cmd_mail.go	callerOwnMailIdentityCached	raw-param	1
 cmd/gc/cmd_mail.go	listLiveSessionMailboxesCached	raw-param	1
 cmd/gc/cmd_mail.go	listMailIdentitySessions	raw-param	1

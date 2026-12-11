@@ -832,6 +832,10 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 		return workflowInputDoneAcross(ctx, route.class, beads.WorkStore{Store: work}, candidate, identityCandidates, prove)
 	}
 
+	// The batched check reads one store; a routed root may live in the
+	// binding, so the routed claim checks each root through the seam above.
+	ops.InputVerdicts = nil
+
 	ops.RetireWorkflow = func(ctx context.Context, dir string, env []string, verdict workflowInputVerdict) error {
 		resident, err := route.resolvesToBinding(ctx, base, dir, env, verdict.RootID)
 		if err != nil {

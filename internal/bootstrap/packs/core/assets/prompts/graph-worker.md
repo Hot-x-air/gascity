@@ -21,6 +21,8 @@ gc hook --claim --drain-ack --json
 
 If the result action is `drain`, your session has acknowledged drain and you
 are done. If the result action is `work`, use `bead_id` as the work bead.
+A `drain` with reason `deadline` is not done: the claim ran out of time,
+acknowledged nothing, and you run the same claim again in a new tool call.
 
 ## How To Work
 
