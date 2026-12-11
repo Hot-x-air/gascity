@@ -1823,6 +1823,7 @@ go_test(
         "gitignore_test.go",
         "graph_dispatch_mem_test.go",
         "graph_placement_s4_test.go",
+        "graph_takeover_route_test.go",
         "guarded_batch_discovery_test.go",
         "hangbudget_helpers_test.go",
         "hangbudget_test.go",
