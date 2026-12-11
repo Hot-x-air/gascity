@@ -3080,19 +3080,24 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // on some steps while sibling ParentID-only steps are un-stamped), it falls
 // back to the authoritative tree walk before reporting the root idle, so
 // single-flight is never weakened for un-stamped or partial-stamp data.
+//
+// The fast path reads only not-closed members (gc-snsf.248): it never used a
+// closed one, and the status predicate lets a bd-backed store narrow the
+// gc.root_bead_id scan through its status index instead of JSON-parsing every
+// row of both tiers, most of them closed. A member the backing's not-closed
+// default leaves out (bd also hides pinned and done or frozen custom
+// statuses) only sends the gate to the walk below, as an all-closed set does.
 func storeOpenDescendantIDs(store beads.Store, rootID string, skip func(beads.Bead) bool) ([]string, error) {
 	reader := beads.HandlesFor(store).Live
-	members, err := reader.List(beads.ListQuery{
-		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
-		IncludeClosed: true,
-		TierMode:      beads.TierBoth,
-	})
+	members, err := reader.List(storeOpenDescendantMembersQuery(rootID))
 	if err != nil {
 		return nil, fmt.Errorf("listing wisp members of %s: %w", rootID, err)
 	}
 	var open []string
 	for _, b := range members {
 		if b.ID == rootID || b.Status == "closed" {
+			// A backing that answers a superset can still hand back a
+			// closed row; it is never open work.
 			continue
 		}
 		if skip != nil && skip(b) {
@@ -3116,6 +3121,16 @@ func storeOpenDescendantIDs(store beads.Store, rootID string, skip func(beads.Be
 		return nil, err
 	}
 	return []string{id}, nil
+}
+
+// storeOpenDescendantMembersQuery is the fast-path read of
+// storeOpenDescendantIDs: the not-closed gc.root_bead_id members of rootID
+// across both tiers. It leaves IncludeClosed unset on purpose (gc-snsf.248).
+func storeOpenDescendantMembersQuery(rootID string) beads.ListQuery {
+	return beads.ListQuery{
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		TierMode: beads.TierBoth,
+	}
 }
 
 // storeFirstOpenDescendantByWalk is the authoritative O(tree) traversal used as

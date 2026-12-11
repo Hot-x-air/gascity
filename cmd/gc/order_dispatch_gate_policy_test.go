@@ -635,3 +635,68 @@ func TestOrderDispatchNoWorkGateSkipsTrackingGateDirectly(t *testing.T) {
 		t.Errorf("NoWorkGate order must issue ZERO gate queries; got %d", got)
 	}
 }
+
+// rootMembershipListSpy records every gc.root_bead_id membership read.
+type rootMembershipListSpy struct {
+	beads.Store
+	mu      sync.Mutex
+	queries []beads.ListQuery
+}
+
+func (s *rootMembershipListSpy) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if _, ok := query.Metadata["gc.root_bead_id"]; ok {
+		s.mu.Lock()
+		s.queries = append(s.queries, query)
+		s.mu.Unlock()
+	}
+	return s.Store.List(query)
+}
+
+// TestStoreOpenDescendantIDsReadsNotClosedMembers covers gc-snsf.248: the
+// single-flight fast path leaves IncludeClosed unset, so a bd-backed store
+// puts a status predicate in front of the gc.root_bead_id JSON scan, and the
+// gate's answer is unchanged. An open member with no edges is found only by
+// that read; a closed member never counts.
+func TestStoreOpenDescendantIDsReadsNotClosedMembers(t *testing.T) {
+	spy := &rootMembershipListSpy{Store: beads.NewMemStore()}
+	root, err := spy.Create(beads.Bead{Title: "root", Type: "molecule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := spy.Create(beads.Bead{Title: "done", Type: "task", ParentID: root.ID, Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spy.Close(done.ID); err != nil {
+		t.Fatal(err)
+	}
+	sidecar, err := spy.Create(beads.Bead{Title: "spec", Type: "task", Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	open, err := storeOpenDescendantIDs(spy, root.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 1 || open[0] != sidecar.ID {
+		t.Fatalf("storeOpenDescendantIDs() = %v, want [%s]", open, sidecar.ID)
+	}
+	if err := spy.Close(sidecar.ID); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := storeOpenDescendantIDs(spy, root.ID, nil); err != nil || len(open) != 0 {
+		t.Fatalf("storeOpenDescendantIDs() with every member closed = %v, %v; want none", open, err)
+	}
+
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	if len(spy.queries) == 0 {
+		t.Fatal("no gc.root_bead_id membership read recorded")
+	}
+	for _, q := range spy.queries {
+		if q.IncludeClosed || q.Status != "" || q.TierMode != beads.TierBoth || q.Metadata["gc.root_bead_id"] != root.ID {
+			t.Fatalf("membership read = %+v; want not-closed default, TierBoth, gc.root_bead_id=%s", q, root.ID)
+		}
+	}
+}
