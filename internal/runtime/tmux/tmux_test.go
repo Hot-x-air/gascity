@@ -2658,6 +2658,74 @@ func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testi
 	}
 }
 
+// providerRecordingExecutor answers show-environment GC_PROVIDER with provider
+// and every other command with "", recording each call.
+type providerRecordingExecutor struct {
+	provider string
+	calls    [][]string
+}
+
+func (e *providerRecordingExecutor) execute(args []string) (string, error) {
+	e.calls = append(e.calls, append([]string(nil), args...))
+	if tmuxSubcommand(args) == "show-environment" && args[len(args)-1] == "GC_PROVIDER" {
+		return "GC_PROVIDER=" + e.provider, nil
+	}
+	return "", nil
+}
+
+func (e *providerRecordingExecutor) executeCtx(_ context.Context, args []string) (string, error) {
+	return e.execute(args)
+}
+
+// TestSendLiteralTextPastesMultilineOnlyForCodexAndPi pins pastesMultilineText:
+// multi-line text to Codex or Pi goes as one bracketed paste, to other
+// providers it is typed, and single-line text is typed without reading the
+// pane's GC_PROVIDER first (gc-snsf.274: that extra show-environment ran ahead
+// of every send-keys and took the first scripted tmux reply).
+func TestSendLiteralTextPastesMultilineOnlyForCodexAndPi(t *testing.T) {
+	cases := []struct {
+		provider  string
+		text      string
+		wantPaste bool
+		wantEnv   bool
+	}{
+		{provider: "pi", text: "line one\nline two", wantPaste: true, wantEnv: true},
+		{provider: "codex", text: "line one\nline two", wantPaste: true, wantEnv: true},
+		{provider: "claude", text: "line one\nline two", wantPaste: false, wantEnv: true},
+		{provider: "pi", text: "one line", wantPaste: false, wantEnv: false},
+		{provider: "codex", text: "one line", wantPaste: false, wantEnv: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.provider+"/"+strings.ReplaceAll(tc.text, "\n", `\n`), func(t *testing.T) {
+			fe := &providerRecordingExecutor{provider: tc.provider}
+			tm := NewTmuxWithConfig(DefaultConfig())
+			tm.exec = fe
+
+			if err := tm.sendLiteralText(context.Background(), "%1", tc.text); err != nil {
+				t.Fatalf("sendLiteralText() = %v, want nil", err)
+			}
+
+			var sawEnv, sawPaste, sawType bool
+			for _, call := range fe.calls {
+				switch tmuxSubcommand(call) {
+				case "show-environment":
+					sawEnv = true
+				case "paste-buffer":
+					sawPaste = true
+				case "send-keys":
+					sawType = true
+				}
+			}
+			if sawEnv != tc.wantEnv {
+				t.Errorf("read GC_PROVIDER = %v, want %v: %q", sawEnv, tc.wantEnv, fe.calls)
+			}
+			if sawPaste != tc.wantPaste || sawType == tc.wantPaste {
+				t.Errorf("paste = %v, typed = %v, want paste %v: %q", sawPaste, sawType, tc.wantPaste, fe.calls)
+			}
+		})
+	}
+}
+
 func TestSendKeysLiteralWithRetryUsesPasteBufferForLargeText(t *testing.T) {
 	fe := &fakeExecutor{}
 	tm := NewTmuxWithConfig(DefaultConfig())

@@ -2856,9 +2856,16 @@ func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
 // follows as one more newline, so the message stays drafted in its composer:
 // every Mayor startup prompt did. A bracketed paste arrives as one paste, and
 // the Enter after it submits.
+//
+// Single-line text never needs the paste, so it returns before reading the
+// pane's GC_PROVIDER: that read is a tmux round trip, and making it for every
+// send put an extra show-environment ahead of each send-keys (gc-snsf.274).
 func (t *Tmux) pastesMultilineText(target, text string) bool {
+	if !strings.Contains(text, "\n") {
+		return false
+	}
 	family := sessionlog.ProviderFamily(t.providerEnv(target))
-	return strings.Contains(text, "\n") && (family == "codex" || family == "pi")
+	return family == "codex" || family == "pi"
 }
 
 func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error {
