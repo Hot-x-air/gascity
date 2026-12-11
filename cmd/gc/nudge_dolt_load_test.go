@@ -93,8 +93,15 @@ func TestNudgePollSessionCacheTickMakesNoSessionScan(t *testing.T) {
 	if store.lists == before {
 		t.Fatal("observe after the bead closed made no name lookup; want the cache to miss")
 	}
-	if cache.id == sess.ID {
-		t.Fatal("cache kept the closed bead's id")
+	// The closed bead is never served from the cache: every later tick asks
+	// the store by name again (the runtime's own GC_SESSION_ID may re-cache
+	// it, exactly as an uncached observe would resolve it).
+	before = store.lists
+	if _, err := cache.observe(target, store, fake); err != nil {
+		t.Logf("second observe after close: %v", err)
+	}
+	if store.lists == before {
+		t.Fatal("a tick after the bead closed was served from the cache")
 	}
 }
 

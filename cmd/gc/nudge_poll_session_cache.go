@@ -48,7 +48,7 @@ var nudgeObserveCachedSession = workerObserveNudgeTargetByCachedID
 // workerObserveNudgeTargetByCachedID observes target through the session bead
 // id, reading only that bead. It answers ok only for a running session whose
 // open bead still carries target's session name or alias and whose live
-// runtime reports that same bead id; anything else is a miss.
+// runtime carries that same bead id; anything else is a miss.
 func workerObserveNudgeTargetByCachedID(target nudgeTarget, id string, store beads.Store, sp runtime.Provider) (worker.LiveObservation, bool) {
 	if store == nil || target.sessionName == "" || id == "" {
 		return worker.LiveObservation{}, false
@@ -73,8 +73,13 @@ func workerObserveNudgeTargetByCachedID(target nudgeTarget, id string, store bea
 	if err != nil || !obs.Running {
 		return worker.LiveObservation{}, false
 	}
-	for _, liveID := range []string{obs.SessionID, obs.RuntimeSessionID} {
-		if liveID = strings.TrimSpace(liveID); liveID != "" && liveID != id {
+	if strings.TrimSpace(obs.SessionID) != id {
+		return worker.LiveObservation{}, false
+	}
+	// The runtime under the name must still be this bead's: a new session
+	// generation reusing the name stamps its own bead id here.
+	if sp != nil {
+		if liveID, err := sp.GetMeta(target.sessionName, "GC_SESSION_ID"); err == nil && strings.TrimSpace(liveID) != "" && strings.TrimSpace(liveID) != id {
 			return worker.LiveObservation{}, false
 		}
 	}
