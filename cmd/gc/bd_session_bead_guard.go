@@ -20,6 +20,11 @@ import (
 // alive forever, so the deacon was never recreated. A session row is ended
 // through gc session close or gc session kill, which stop the runtime first;
 // deleting it is never the operation a burn or delete caller means.
+//
+// shortcut: only the ids named on the command line are read. `delete
+// --from-file` ids and the dependents `delete --cascade` or a persistent
+// molecule's burn reach are not; the outage named its target directly, and
+// reading those sets means a second bd listing on every burn.
 
 // bdSessionDestroyTargets reports the ids a destructive verb names: `delete`
 // and `mol burn`. ok is false for every other argv, and for a --dry-run, which
