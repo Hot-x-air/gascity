@@ -74,10 +74,11 @@ func bdSessionBeadDestroyRefusal(args []string, read func(id string) (beads.Bead
 			if isSessionBead(bead) {
 				return fmt.Sprintf("gc bd %s: refused: %s is a session bead (%s), not a molecule or work bead. Deleting it leaves its runtime alive with no row, and an always-on named session is then never recreated. End a session with gc session close %s (or gc session kill %s); burn a patrol wisp by its own id (gc bd list --assignee=\"$GC_AGENT\" --type=molecule --include-infra). Nothing was deleted.", verb, id, strings.TrimSpace(bead.Title), id, id)
 			}
+		case errors.Is(err, beads.ErrIDCollision):
+			// Checked before ErrNotFound, which it wraps.
+			return fmt.Sprintf("gc bd %s: refused: %q resolves to a different bead (substring collision), which may be a session bead; name the full id. Nothing was deleted.", verb, id)
 		case errors.Is(err, beads.ErrNotFound):
 			// Absent: bd answers for it.
-		case errors.Is(err, beads.ErrIDCollision):
-			return fmt.Sprintf("gc bd %s: refused: %q resolves to a different bead (substring collision), which may be a session bead; name the full id. Nothing was deleted.", verb, id)
 		default:
 			if stderr != nil {
 				stderr(fmt.Sprintf("gc bd %s: could not read %s to check it is not a session bead (%v); forwarding to bd\n", verb, id, err))
