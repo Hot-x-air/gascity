@@ -92,8 +92,14 @@ describe('BeadAttentionPanel (gascity-dashboard-2j8e.3)', () => {
           nowMs: Date.parse('2026-06-07T12:00:00.000Z'),
           items: [
             bead({ id: 'B-ready', status: 'open', created_at: '2026-06-04T11:00:00.000Z' }),
-            // plain dependency-blocked — excluded from both badge and page.
             bead({ id: 'B-dep', status: 'blocked' }),
+            bead({ id: 'B-internal', status: 'open', labels: ['hold:mayor'] }),
+            bead({
+              id: 'B-approval',
+              status: 'in_progress',
+              labels: ['hold:mayor'],
+              metadata: { 'gc.checkpoint': 'awaiting-human', 'gc.waiting_on': 'human' },
+            }),
           ],
           escalations: [bead({ id: 'B-esc', status: 'blocked', labels: ['gc:escalation'] })],
           // mayor-decision items count toward the badge too — they must also
@@ -105,6 +111,7 @@ describe('BeadAttentionPanel (gascity-dashboard-2j8e.3)', () => {
     const summary = model.byDomain.beads;
     const navTotal = summary.attention + summary.watch;
     expect(navTotal).toBe(3);
+    expect(summary.items.some((item) => item.href === '/beads?bead=B-approval')).toBe(true);
 
     render(<BeadAttentionPanel items={summary.items} onOpen={noop} />);
 

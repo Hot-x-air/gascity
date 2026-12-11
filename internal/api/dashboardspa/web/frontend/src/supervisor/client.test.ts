@@ -1323,6 +1323,7 @@ describe('supervisor client wrapper', () => {
       listEvents: vi.fn(),
       listCities: vi.fn(),
       formulaFeed: vi.fn(),
+      getMail: vi.fn(),
       listMail: vi.fn(),
       markMailRead: vi.fn(),
       markMailUnread: vi.fn(),

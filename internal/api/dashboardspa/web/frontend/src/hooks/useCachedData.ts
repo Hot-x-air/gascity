@@ -35,6 +35,8 @@ export interface UseCachedDataOptions<T> {
    * primary `fetcher`) when undefined, so existing callers are unaffected.
    */
   sseRefreshFetcher?: CachedDataFetcher<T>;
+  /** Let slow reads finish; merge cheap refreshes during the read into one follow-up. */
+  queueCheapRefresh?: boolean;
   onError?: (error: unknown) => void;
 }
 
@@ -67,6 +69,8 @@ export function useCachedData<T>(
   currentKeyRef.current = key;
   const runIdRef = useRef(0);
   const activeControllerRef = useRef<AbortController | null>(null);
+  const queuedFetchRef = useRef<CachedDataFetcher<T> | null>(null);
+  const queueCheapRefresh = options?.queueCheapRefresh ?? false;
 
   const [data, setData] = useState<T | undefined>(() => getCached<T>(key));
   const [loading, setLoading] = useState<boolean>(() => getCached<T>(key) === undefined);
@@ -74,7 +78,12 @@ export function useCachedData<T>(
   const [fetchedAt, setFetchedAt] = useState<string | undefined>(() => getCachedFetchedAt(key));
 
   const runFetcher = useCallback(
-    async (fetch: CachedDataFetcher<T>) => {
+    async function run(fetch: CachedDataFetcher<T>, queue = false): Promise<void> {
+      if (queue && activeControllerRef.current !== null) {
+        queuedFetchRef.current = fetch;
+        return;
+      }
+      queuedFetchRef.current = null;
       const runId = runIdRef.current + 1;
       runIdRef.current = runId;
       activeControllerRef.current?.abort();
@@ -119,7 +128,11 @@ export function useCachedData<T>(
         if (activeControllerRef.current === controller) {
           activeControllerRef.current = null;
         }
-        if (runIdRef.current === runId) setLoading(false);
+        if (runIdRef.current === runId) {
+          setLoading(false);
+          const queuedFetch = queuedFetchRef.current;
+          if (queuedFetch !== null && currentKeyRef.current === cacheKey) void run(queuedFetch);
+        }
       }
     },
     [key],
@@ -135,8 +148,11 @@ export function useCachedData<T>(
   // then the cheap primary fetcher — so it is always a no-config superset.
   const cheapRefresh = useCallback(
     () =>
-      runFetcher(sseRefreshFetcherRef.current ?? refreshFetcherRef.current ?? fetcherRef.current),
-    [runFetcher],
+      runFetcher(
+        sseRefreshFetcherRef.current ?? refreshFetcherRef.current ?? fetcherRef.current,
+        queueCheapRefresh,
+      ),
+    [queueCheapRefresh, runFetcher],
   );
 
   useEffect(() => {
@@ -149,6 +165,7 @@ export function useCachedData<T>(
       runIdRef.current += 1;
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
+      queuedFetchRef.current = null;
     };
   }, [key, runFetcher]);
 

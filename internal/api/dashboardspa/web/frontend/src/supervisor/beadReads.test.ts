@@ -28,6 +28,7 @@ const baseApi: SupervisorApi = {
   closeBead: vi.fn(),
   sling: vi.fn(),
   formulaFeed: vi.fn(),
+  getMail: vi.fn(),
   listMail: vi.fn(),
   markMailRead: vi.fn(),
   markMailUnread: vi.fn(),
@@ -73,6 +74,39 @@ describe('supervisor bead reads', () => {
     expect(result.items.map((item) => item.id)).toEqual(['rc-decision', 'td-task']);
     expect(result.total).toBe(2);
     expect(result.upstream_total).toBe(4);
+  });
+
+  it('follows the open board cursor before dropping bookkeeping rows', async () => {
+    const listBeads = vi.fn(async (_city: string, query: { cursor?: string; status?: string }) =>
+      query.status === 'in_progress'
+        ? { items: [], total: 0 }
+        : query.cursor === 'next'
+          ? { items: [bead({ id: 'older-task' })], total: 2 }
+          : { items: [bead({ id: 'recent-mail', issue_type: 'message' })], total: 2, next_cursor: 'next' },
+    );
+    setSupervisorApiForTests({ ...baseApi, listBeads });
+
+    const result = await listSupervisorBeads({ limit: 1, paginateOpen: true });
+
+    expect(listBeads).toHaveBeenCalledWith('test-city', { limit: 1, cursor: 'next' });
+    expect(result.items.map((item) => item.id)).toEqual(['older-task']);
+    expect(result.upstream_fetched).toBe(2);
+  });
+
+  it('marks the walk incomplete when a later page is partial', async () => {
+    const listBeads = vi.fn(async (_city: string, query: { cursor?: string; status?: string }) =>
+      query.status === 'in_progress'
+        ? { items: [], total: 0 }
+        : query.cursor
+          ? { items: [bead({ id: 'older-task' })], total: 2, partial: true }
+          : { items: [bead({ id: 'recent-task' })], total: 2, next_cursor: 'next' },
+    );
+    setSupervisorApiForTests({ ...baseApi, listBeads });
+
+    const result = await listSupervisorBeads({ limit: 1, paginateOpen: true });
+
+    expect(result.items).toHaveLength(2);
+    expect(result.partial).toBe(true);
   });
 
   it('uses an explicit city instead of re-reading the active city', async () => {
