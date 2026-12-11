@@ -2387,7 +2387,7 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 			continue
 		}
 		checked++
-		retiredRoot[rootID] = hookRetireCheckedWorkflow(scan, candidate, check, opts, ops, dir, stderr)
+		retiredRoot[rootID] = hookRetireCheckedWorkflow(candidate, check, opts, ops, dir, stderr)
 	}
 	kept := candidates[:0:0]
 	for _, candidate := range candidates {
@@ -2462,11 +2462,12 @@ func hookClaimAnswerDeadlineRemaining(ops hookClaimOps) time.Duration {
 // input left unread), are logged and keep the candidate so a store hiccup can
 // never suppress real work.
 //
-// A retirement starts only while scan is live, so a scan that spent its budget
-// on reads does not then spend the caller's time on writes; one that starts
-// gets its own hookClaimMutationTimeout, so a verdict that lands at the end of
-// the scan budget is not left half-applied.
-func hookRetireCheckedWorkflow(scan context.Context, candidate beads.Bead, check hookInputCheck, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+// A retirement gets its own hookClaimMutationTimeout, so a verdict that lands
+// at the end of the scan budget is not left half-applied. None starts once the
+// invocation's answer deadline has passed (hookClaimAnswerDeadlineRemaining):
+// that write would run into the time kept for the claim, and the caller could
+// kill it half-way, so the workflow is left for a later claim.
+func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
 	verdict, err := check.Verdict, check.Err
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", candidate.ID, err) //nolint:errcheck
@@ -2475,8 +2476,8 @@ func hookRetireCheckedWorkflow(scan context.Context, candidate beads.Bead, check
 	if verdict.State != workflowInputComplete && verdict.State != workflowInputPurged {
 		return false
 	}
-	if scan.Err() != nil {
-		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the scan budget is spent\n", verdict.RootID) //nolint:errcheck
+	if !ops.InvokedAt.IsZero() && hookClaimAnswerDeadlineRemaining(ops) <= 0 {
+		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the answer deadline has passed\n", verdict.RootID) //nolint:errcheck
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
