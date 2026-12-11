@@ -166,7 +166,7 @@ func TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget(t *testing.T) {
 	t.Cleanup(func() { hookRetireScanBudget = prev })
 
 	ops := hookClaimOps{
-		InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
+		InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
 			<-ctx.Done() // the verdict arrives just as the scan budget ends
 			return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
 		},

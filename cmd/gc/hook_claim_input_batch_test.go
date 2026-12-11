@@ -79,7 +79,7 @@ func (s *inputBatchCountingStore) ChildrenOfAny(parentIDs []string, _ ...beads.Q
 	s.childBatches.Add(1)
 	var out []beads.Bead
 	for _, id := range parentIDs {
-		kids, err := s.MemStore.Children(id, beads.IncludeClosed)
+		kids, err := s.Children(id, beads.IncludeClosed)
 		if err != nil {
 			return nil, err
 		}
