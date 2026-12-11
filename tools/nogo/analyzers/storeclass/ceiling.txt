@@ -10,7 +10,7 @@ cmd/gc	raw-field	177
 cmd/gc	raw-param	1077
 cmd/gc	raw-result	268
 cmd/gc	raw-type	4
-cmd/gc	raw-var	39
+cmd/gc	raw-var	38
 cmd/gc	read-marker	15
 cmd/gc	unwrap	141
 internal/api	mint	6

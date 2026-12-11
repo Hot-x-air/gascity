@@ -34,6 +34,12 @@ const nudgeClosedTargetConfirmBudget = 25
 // again, so a session the snapshot misses is not read on every pass.
 const nudgeClosedTargetRecheckAfter = 10 * time.Minute
 
+// nudgeClosedTargetGrace is how long a closed session keeps its queued nudges
+// before they may expire. A seat that restarts closes its old session bead
+// before its successor's opens; inside the grace the successor can still
+// adopt what was queued for it (gc-snsf.247 review N1).
+const nudgeClosedTargetGrace = 15 * time.Minute
+
 // closedTargetNudgeChecks remembers, for one city runtime, when each candidate
 // the store did not confirm closed was last read. It only skips work: a
 // session is expired only on a read, in the same pass, that finds it closed.
@@ -60,9 +66,10 @@ type closedTargetNudgeExpirer interface {
 //
 // liveCensus lists the open sessions, read once per pass and only when an item
 // is fenced to a session. A candidate is any fenced session id the census does
-// not list; it counts as closed only when a store read in this pass says so,
-// so a session the census missed, or one the store cannot find, keeps its
-// nudges. Every queue key of a listed session that holds a nudge fence
+// not list; it counts as closed only when a store read in this pass says so
+// and it closed more than nudgeClosedTargetGrace before now, so a session the
+// census missed, one the store cannot find, or one that closed in the grace
+// keeps its nudges. Every queue key of a listed session that holds a nudge fence
 // (sessionHoldsNudgeFence) marks the items queued under it as adoptable, and
 // those stay for that successor. A census that fails expires nothing.
 func expireNudgesForClosedSessions(queue any, cityPath string, cfg *config.City, sessStore beads.SessionStore, liveCensus func() ([]session.Info, error), checks *closedTargetNudgeChecks, now time.Time) (int, error) {
@@ -101,7 +108,7 @@ func expireNudgesForClosedSessions(queue any, cityPath string, cfg *config.City,
 		}
 		budget--
 		b, err := sessStore.Get(id)
-		if err != nil || b.Status != "closed" {
+		if err != nil || b.Status != "closed" || now.Sub(sessionClosedAt(b)) <= nudgeClosedTargetGrace {
 			checks.record(id, now)
 			continue
 		}
@@ -153,6 +160,16 @@ func nudgeAdoptableQueueKeys(cityPath string, cfg *config.City, infos []session.
 		}
 	}
 	return keys
+}
+
+// sessionClosedAt returns when the closed session bead b closed: its closed_at
+// stamp (session.ClosePatch), else its last update, which the close made. A
+// bead with neither returns the zero time, which is past any grace.
+func sessionClosedAt(b beads.Bead) time.Time {
+	if at, err := time.Parse(time.RFC3339, strings.TrimSpace(b.Metadata["closed_at"])); err == nil {
+		return at
+	}
+	return b.UpdatedAt
 }
 
 // prune drops the entries for sessions no pending item is fenced to.

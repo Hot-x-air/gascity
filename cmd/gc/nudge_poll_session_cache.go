@@ -30,7 +30,7 @@ type nudgePollSessionCache struct {
 // the poller sees exactly what an uncached observe would.
 func (c *nudgePollSessionCache) observe(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
 	if c.id != "" {
-		if obs, ok := nudgeObserveCachedSession(target, c.id, store, sp); ok {
+		if obs, ok := workerObserveNudgeTargetByCachedID(target, c.id, store, sp); ok {
 			return obs, nil
 		}
 		c.id = ""
@@ -41,9 +41,6 @@ func (c *nudgePollSessionCache) observe(target nudgeTarget, store beads.Store, s
 	}
 	return obs, err
 }
-
-// nudgeObserveCachedSession is the cached-id observe, a seam for tests.
-var nudgeObserveCachedSession = workerObserveNudgeTargetByCachedID
 
 // workerObserveNudgeTargetByCachedID observes target through the session bead
 // id, reading only that bead. It answers ok only for a running session whose

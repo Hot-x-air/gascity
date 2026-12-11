@@ -252,7 +252,8 @@ func TestClosedTargetExpiryRunsInLegacyDispatcherMode(t *testing.T) {
 		t.Fatalf("Close session: %v", err)
 	}
 
-	cr.runNudgeMailSweepWatchdog(cr.cfg, time.Now())
+	// Past the grace, so only the successor rule keeps a nudge (review N1).
+	cr.runNudgeMailSweepWatchdog(cr.cfg, time.Now().Add(nudgeClosedTargetGrace+time.Minute))
 
 	pending, _, deadItems, err := listQueuedNudges(dir, "gone", time.Now())
 	if err != nil {
@@ -295,7 +296,8 @@ func TestClosedTargetExpiryKeepsNudgeForLiveSuccessor(t *testing.T) {
 	}
 	succ := createClosedTargetTestSession(t, store, "sess-worker-2", "worker")
 
-	cr.runNudgeMailSweepWatchdog(cr.cfg, time.Now())
+	// Past the grace, so only the successor rule keeps a nudge (review N1).
+	cr.runNudgeMailSweepWatchdog(cr.cfg, time.Now().Add(nudgeClosedTargetGrace+time.Minute))
 
 	pending, _, deadItems, err := listQueuedNudges(dir, "worker", time.Now())
 	if err != nil {
@@ -359,18 +361,59 @@ func TestClosedTargetExpiryRereadsAReopenedSession(t *testing.T) {
 	emptyCensus := func() ([]session.Info, error) { return nil, nil }
 	var checks closedTargetNudgeChecks
 	sessions := beads.SessionStore{Store: store}
-	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, time.Now()); err != nil || n != 1 {
+	later := time.Now().Add(nudgeClosedTargetGrace + time.Minute)
+	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 1 {
 		t.Fatalf("first pass = %d, %v; want 1 expired", n, err)
 	}
 	open := "open"
 	if err := store.Update(sess.ID, beads.UpdateOpts{Status: &open}); err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, time.Now()); err != nil || n != 0 {
+	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 0 {
 		t.Fatalf("pass after reopen = %d, %v; want 0 (the store says open)", n, err)
 	}
 	if queue.calls != 1 {
 		t.Fatalf("ExpireForClosedSessions calls = %d, want 1", queue.calls)
+	}
+}
+
+// gc-snsf.247 review N1: a closed session keeps its queued nudges for
+// nudgeClosedTargetGrace after it closed, so a seat that restarts keeps them
+// for its successor; once the grace has passed they expire.
+func TestClosedTargetExpiryWaitsOutTheGrace(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	store := openNudgeBeadStore(dir).Store
+	now := time.Now()
+	recent := createClosedTargetTestSession(t, store, "sess-restarting", "")
+	old := createClosedTargetTestSession(t, store, "sess-gone", "")
+	for id, closedAt := range map[string]time.Time{
+		recent.ID: now.Add(-nudgeClosedTargetGrace + time.Minute),
+		old.ID:    now.Add(-nudgeClosedTargetGrace - time.Minute),
+	} {
+		if err := store.Update(id, beads.UpdateOpts{Metadata: map[string]string{"closed_at": closedAt.UTC().Format(time.RFC3339)}}); err != nil {
+			t.Fatalf("stamp closed_at: %v", err)
+		}
+		if err := store.Close(id); err != nil {
+			t.Fatalf("Close %s: %v", id, err)
+		}
+	}
+	queue := &fakeClosedTargetExpirer{targets: []string{recent.ID, old.ID}}
+	emptyCensus := func() ([]session.Info, error) { return nil, nil }
+	var checks closedTargetNudgeChecks
+	sessions := beads.SessionStore{Store: store}
+	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, now); err != nil || n != 1 {
+		t.Fatalf("expire = %d, %v; want 1", n, err)
+	}
+	if !queue.closed[old.ID] || queue.closed[recent.ID] {
+		t.Fatalf("expired %v, want only %s (closed past the grace), not %s (closed inside it)", queue.closed, old.ID, recent.ID)
+	}
+	if _, ok := checks.checkedAt[recent.ID]; !ok {
+		t.Fatalf("checks = %v, want %s recorded for a later read", checks.checkedAt, recent.ID)
+	}
+	later := now.Add(nudgeClosedTargetRecheckAfter)
+	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 2 || !queue.closed[recent.ID] {
+		t.Fatalf("expire after the grace = %d, %v (%v); want %s expired too", n, err, queue.closed, recent.ID)
 	}
 }
 
