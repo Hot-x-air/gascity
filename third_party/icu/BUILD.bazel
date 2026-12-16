@@ -14,4 +14,8 @@ sh_test(
     srcs = ["copied_binary_starts_test.sh"],
     args = ["$(rootpath //cmd/gc)"],
     data = ["//cmd/gc"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
 )

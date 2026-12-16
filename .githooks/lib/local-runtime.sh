@@ -2,10 +2,10 @@
 # Whether this host can run what a local `bazel test` builds, shared by
 # .githooks/pre-commit (docs) and .githooks/lib/push-suite.sh (pre-push).
 #
-# Bazel-built test binaries load the ICU runtime that MODULE.bazel's pinned
-# sysroot ships (the libicu package named in cc_sysroot_noble_amd64). A host
-# whose dynamic loader cannot resolve it fails every locally executed test
-# at startup, so the hooks pick the go twin instead of launching Bazel.
+# On Linux x86_64 the Go ICU dependency links the pinned archives and lld
+# carries its own runtime. Other platforms use their native toolchains.
+# Keep the loader helpers for diagnostics. A missing host ICU 74 library
+# must no longer send either hook to the plain-Go suite.
 #
 # Sourced, never executed: defining functions is all it does (no set
 # changes, no commands run). bash 3.2 compatible; safe under `set -euo
@@ -94,24 +94,15 @@ local_runtime_probe_run() {
   fi
 }
 
-# local_runtime_probe: this host's verdict on the pinned ICU runtime, one line,
-# always returning 0: `ok`, `missing <sonames>`, `unknown <reason>` or
-# `n/a <os>/<arch>` (the pinned sysroot only serves Linux x86_64; other hosts
-# build against their own libraries).
+# No supported host needs the pinned ICU shared objects. Keep an unreadable
+# platform distinct from a supported platform with no loader requirement.
 local_runtime_probe() {
-  local os arch carrier=""
+  local os arch
   if ! os="$(uname -s 2>/dev/null)" || ! arch="$(uname -m 2>/dev/null)" || [ -z "$os" ] || [ -z "$arch" ]; then
     echo "unknown could not read this host's platform from uname"
     return 0
   fi
-  if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
-    echo "n/a $os/$arch"
-    return 0
-  fi
-  for carrier in /usr/bin/true /bin/true; do
-    [ -x "$carrier" ] && break
-  done
-  local_runtime_probe_run "$carrier" "$(local_runtime_sonames)" libgascity_loader_canary.so.0 10
+  echo "n/a $os/$arch"
 }
 
 # local_runtime_assess: runs local_runtime_probe once and sets
@@ -140,17 +131,15 @@ local_runtime_assess() {
 # The reason a hook runs the go twin, from the last local_runtime_assess.
 local_runtime_why() {
   if [ "$local_runtime_state" = missing ]; then
-    printf 'this host cannot load %s, the ICU runtime that MODULE.bazel'"'"'s sysroot pins (libicu%s) and every Bazel-built test binary needs, so a local bazel test fails at startup' \
+    printf 'this host cannot load %s from the legacy MODULE.bazel runtime check (libicu%s)' \
       "$local_runtime_detail" "$local_runtime_icu_major"
   else
-    printf 'could not verify that this host can load the libicu%s runtime that MODULE.bazel pins for Bazel-built test binaries: %s' \
-      "$local_runtime_icu_major" "$local_runtime_detail"
+    printf 'could not verify the local build platform: %s' "$local_runtime_detail"
   fi
 }
 
 # How to get a Bazel run back, common to both hooks; each hook adds its own
 # remote-executor and override spellings.
 local_runtime_resolve_hint() {
-  printf 'make libicu%s resolvable to the loader (a side-by-side libicu%s install, or a private runtime with bazel --batch)' \
-    "$local_runtime_icu_major" "$local_runtime_icu_major"
+  printf 'check uname and the selected toolchain with bazel --batch (Linux x86_64 links ICU statically)'
 }
