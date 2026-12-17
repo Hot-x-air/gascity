@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -319,7 +320,16 @@ func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(
 
 	state, before, err := loadStateBytes(cityPath)
 	if err != nil {
-		return err
+		var corrupt *corruptStateError
+		if !errors.As(err, &corrupt) {
+			return err
+		}
+		// An unreadable queue file would refuse every nudge until a human
+		// edited it (gc-k0e8rb). Keep the bytes aside, start empty and say so.
+		if err := quarantineCorruptState(cityPath, corrupt); err != nil {
+			return err
+		}
+		state, before = State{}, nil
 	}
 	if err := fn(&state); err != nil {
 		return err
@@ -331,7 +341,10 @@ func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(
 	if before != nil && bytes.Equal(data, before) {
 		return nil
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
+	// The queue is the authority for undelivered nudges, so the write must
+	// survive an unclean stop: a plain rename can leave a file of the right
+	// length whose tail reads as NUL bytes (gc-k0e8rb).
+	if err := fsys.WriteFileAtomicDurable(stateFS, StatePath(cityPath), data, 0o644); err != nil {
 		return fmt.Errorf("write nudge queue: %w", err)
 	}
 	return nil
@@ -440,8 +453,27 @@ func LoadState(cityPath string) (State, error) {
 	return state, err
 }
 
+// stateFS is the file system the queue's authority file is written through. It
+// is a variable only so a test can observe the sync order; production uses OSFS.
+var stateFS interface {
+	fsys.FS
+	fsys.Syncer
+} = fsys.OSFS{}
+
+// corruptStateError is a queue file that is present and readable but is not a
+// queue: what an unclean stop leaves when the file's length survives and its
+// data does not. Its text is the queue's historical parse error.
+type corruptStateError struct{ err error }
+
+// Error is the historical parse error text.
+func (e *corruptStateError) Error() string { return "parse nudge queue: " + e.err.Error() }
+
+// Unwrap returns the decoder's error.
+func (e *corruptStateError) Unwrap() error { return e.err }
+
 // loadStateBytes is LoadState that also returns the bytes it read: nil when
-// the file is absent.
+// the file is absent. A file that does not parse returns a *corruptStateError;
+// a read-only caller reports it, and withStateBounded quarantines it.
 func loadStateBytes(cityPath string) (State, []byte, error) {
 	data, err := os.ReadFile(StatePath(cityPath))
 	if errors.Is(err, os.ErrNotExist) {
@@ -455,10 +487,67 @@ func loadStateBytes(cityPath string) (State, []byte, error) {
 	}
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, nil, fmt.Errorf("parse nudge queue: %w", err)
+		// A complete queue followed by NUL padding lost nothing: the document
+		// is intact and only the tail blocks after it were zeroed. Accept it;
+		// the next write replaces the padded bytes.
+		if trimmed := bytes.TrimRight(data, "\x00"); len(trimmed) < len(data) {
+			var intact State
+			if json.Unmarshal(trimmed, &intact) == nil {
+				SortState(&intact)
+				return intact, data, nil
+			}
+		}
+		return State{}, nil, &corruptStateError{err: err}
 	}
 	SortState(&state)
 	return state, data, nil
+}
+
+// maxQuarantinedStates is how many state.json.corrupt-* files are kept; older
+// ones are removed so a flapping disk cannot fill the runtime directory.
+const maxQuarantinedStates = 5
+
+// quarantineCorruptState moves the unreadable queue file aside as
+// state.json.corrupt-<UTC time> so its bytes stay available for recovery by
+// hand, logs the loss, and leaves the path free for an empty queue. The queue
+// lock is held. The shadow beads do not carry the queue-only fields (message,
+// delivery times), so the queue cannot be rebuilt from them and the pending
+// items in the file are lost to automatic delivery.
+func quarantineCorruptState(cityPath string, corrupt *corruptStateError) error {
+	path := StatePath(cityPath)
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z") // nanoseconds: names sort by age
+	dest := path + ".corrupt-" + stamp
+	for n := 1; ; n++ {
+		if _, err := os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		dest = fmt.Sprintf("%s.corrupt-%s-%d", path, stamp, n)
+	}
+	size := int64(-1)
+	if info, err := os.Stat(path); err == nil {
+		size = info.Size()
+	}
+	if err := os.Rename(path, dest); err != nil {
+		return fmt.Errorf("quarantine nudge queue (%w): %w", corrupt, err)
+	}
+	if err := (fsys.OSFS{}).SyncDir(filepath.Dir(path)); err != nil {
+		log.Printf("nudgequeue: syncing directory after quarantining %s: %v", dest, err)
+	}
+	log.Printf("nudgequeue: ERROR queue file %s was unreadable (%v, %d bytes); moved to %s and started an empty queue. Pending nudges in that file are not delivered automatically",
+		path, corrupt.err, size, dest)
+	pruneQuarantinedStates(path)
+	return nil
+}
+
+func pruneQuarantinedStates(path string) {
+	matches, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(matches) <= maxQuarantinedStates {
+		return
+	}
+	sort.Strings(matches) // the UTC stamp sorts oldest first
+	for _, old := range matches[:len(matches)-maxQuarantinedStates] {
+		_ = os.Remove(old)
+	}
 }
 
 // StatePath returns the persisted queue state path for a city.

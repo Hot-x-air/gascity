@@ -891,16 +891,31 @@ state.json:
   ]
 }
 
-### enqueue n-e over an unreadable queue rolls back its shadow
-result: parse nudge queue: invalid character 'n' looking for beginning of object key string
-rewrote_state: false
-store_opens: 0 store_closes: 0 census_calls: 0 wake_pings: 0
+### enqueue n-e over an unreadable queue quarantines it and starts empty
+result: <nil>
+rewrote_state: true
+store_opens: 0 store_closes: 0 census_calls: 0 wake_pings: 1
 op List {label=nudge:n-e limit=21}
 op Create BEAD-8
-op SetMetadata BEAD-8
-op Close BEAD-8
 state.json:
-{not json
+{
+  "pending": [
+    {
+      "id": "n-e",
+      "bead_id": "BEAD-8",
+      "agent": "alpha",
+      "source": "session",
+      "message": "message n-e",
+      "created_at": "T-1",
+      "deliver_after": "T-1",
+      "expires_at": "T-2",
+      "last_attempt_at": "TZERO-1",
+      "claimed_at": "TZERO-1",
+      "lease_until": "TZERO-1",
+      "dead_at": "TZERO-1"
+    }
+  ]
+}
 
 ### enqueue n-f whose shadow write fails
 result: injected shadow write failure

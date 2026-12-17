@@ -25,6 +25,7 @@ go_test(
     srcs = [
         "startup_test.go",
         "state_debt_test.go",
+        "state_durable_test.go",
         "state_file_queue_test.go",
         "state_test.go",
         "store_test.go",

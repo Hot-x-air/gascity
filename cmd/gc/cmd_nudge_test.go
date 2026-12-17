@@ -38,14 +38,20 @@ func claimDueWorkerNudges(cityPath string) ([]queuedNudge, error) {
 	})
 }
 
+// writeCorruptNudgeQueueState makes the queue state unreadable in a way the
+// queue cannot repair by itself: state.json is a directory. (A file with bad
+// JSON is quarantined and replaced by an empty queue on the next write, so it
+// no longer fails a nudge; see internal/nudgequeue.)
 func writeCorruptNudgeQueueState(t *testing.T, cityPath string) {
 	t.Helper()
+	makeNudgeQueueStateUnreadable(t, cityPath)
+}
+
+func makeNudgeQueueStateUnreadable(t *testing.T, cityPath string) {
+	t.Helper()
 	statePath := nudgequeue.StatePath(cityPath)
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+	if err := os.MkdirAll(statePath, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(statePath, []byte("{not-valid-json"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
 	}
 }
 
@@ -1145,8 +1151,8 @@ func TestDeliverSessionNudgeWithWorkerManagedQueueFailureDoesNotWake(t *testing.
 	if stdout.Len() != 0 {
 		t.Fatalf("stdout = %q, want empty", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "parse nudge queue") {
-		t.Fatalf("stderr = %q, want queue parse error", stderr.String())
+	if !strings.Contains(stderr.String(), "read nudge queue") {
+		t.Fatalf("stderr = %q, want queue read error", stderr.String())
 	}
 	if pokes != 0 {
 		t.Fatalf("pokes = %d, want 0", pokes)
@@ -1994,8 +2000,8 @@ func TestSendMailNotifyWithWorkerManagedQueueFailureDoesNotWake(t *testing.T) {
 	if err == nil {
 		t.Fatal("sendMailNotifyWithWorker: expected queue error")
 	}
-	if !strings.Contains(err.Error(), "parse nudge queue") {
-		t.Fatalf("error = %q, want queue parse error", err)
+	if !strings.Contains(err.Error(), "read nudge queue") {
+		t.Fatalf("error = %q, want queue read error", err)
 	}
 	if pokes != 0 {
 		t.Fatalf("pokes = %d, want 0", pokes)
@@ -7709,13 +7715,7 @@ func TestEnqueueQueuedNudgeWithStore_RollbackStampsCloseReason(t *testing.T) {
 	// Force LoadState to fail by pre-populating state.json with corrupt
 	// JSON. WithState propagates the parse error up, which means
 	// enqueueQueuedNudgeWithStore enters its rollback branch.
-	statePath := nudgequeue.StatePath(dir)
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(statePath, []byte("{not-valid-json"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	makeNudgeQueueStateUnreadable(t, dir)
 
 	store := beads.NudgesStore{Store: beads.NewMemStore()}
 	item := newQueuedNudgeWithOptions("worker", "rollback test", "session", time.Now(), queuedNudgeOptions{
@@ -7750,13 +7750,7 @@ func TestEnqueueQueuedNudgeWithStore_RollbackStampsCloseReason(t *testing.T) {
 func TestEnqueueQueuedNudgeWithStore_RollbackReturnsCloseFailure(t *testing.T) {
 	dir := t.TempDir()
 
-	statePath := nudgequeue.StatePath(dir)
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(statePath, []byte("{not-valid-json"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	makeNudgeQueueStateUnreadable(t, dir)
 
 	closeErr := errors.New("rollback close failed")
 	store := beads.NudgesStore{Store: &rollbackCloseFailStore{
