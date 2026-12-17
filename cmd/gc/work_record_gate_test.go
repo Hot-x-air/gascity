@@ -62,6 +62,35 @@ func TestValidateWorkRecordOnClose(t *testing.T) {
 			wantViol:  beadmeta.WorkCommitMetadataKey,
 		},
 		{
+			name: "non-code shipped with evidence_path and no commit passes",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey:  beadmeta.WorkOutcomeShipped,
+				beadmeta.EvidencePathMetadataKey: "/seat/result-x.md",
+			},
+			reachable: neverReachable,
+			wantViol:  "",
+		},
+		{
+			name: "shipped with evidence_path and a commit not reachable is still rejected",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey:  beadmeta.WorkOutcomeShipped,
+				beadmeta.WorkCommitMetadataKey:   "abc123",
+				beadmeta.WorkBranchMetadataKey:   "bd-x",
+				beadmeta.EvidencePathMetadataKey: "/seat/result-x.md",
+			},
+			reachable: neverReachable,
+			wantViol:  "not reachable",
+		},
+		{
+			name: "shipped with blank evidence_path and no commit is rejected",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey:  beadmeta.WorkOutcomeShipped,
+				beadmeta.EvidencePathMetadataKey: "  ",
+			},
+			reachable: alwaysReachable,
+			wantViol:  beadmeta.WorkCommitMetadataKey,
+		},
+		{
 			name: "shipped without branch is rejected",
 			meta: map[string]string{
 				beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped,

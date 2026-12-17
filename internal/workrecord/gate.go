@@ -3,7 +3,8 @@
 // the work produced.
 //
 // The bead must carry a typed gc.work_outcome, and a "shipped" outcome must
-// point at a commit that is reachable on the stamped gc.work_branch. This turns
+// point at a commit that is reachable on the stamped gc.work_branch, or, for
+// non-code work, name its verified result file in evidence_path. This turns
 // the recurring "drain-without-commit" close (a close that leaves no artifact at
 // all) into a machine-checkable violation.
 //
@@ -107,6 +108,13 @@ func ValidateOnClose(bead beads.Bead, commitReachable func(commit, branch string
 	}
 	commit := strings.TrimSpace(bead.Metadata[beadmeta.WorkCommitMetadataKey])
 	branch := strings.TrimSpace(bead.Metadata[beadmeta.WorkBranchMetadataKey])
+	// Non-code shipped work (research, a verified live fact) has no commit by
+	// nature; it names its verified result file instead. Accept that shape only
+	// when no commit is recorded, so a recorded commit is still checked and a
+	// code bead with neither commit nor evidence is still flagged.
+	if commit == "" && strings.TrimSpace(bead.Metadata[beadmeta.EvidencePathMetadataKey]) != "" {
+		return nil
+	}
 	var violations []string
 	if commit == "" {
 		violations = append(violations, fmt.Sprintf("%s=shipped requires %s (the commit that satisfied the bead)", beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkCommitMetadataKey))

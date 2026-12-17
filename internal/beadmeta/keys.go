@@ -517,6 +517,12 @@ const (
 	// LegacyWorkDirMetadataKey is the deprecated key that overloaded both
 	// meanings; reads still fall back to it on session beads.
 	LegacyWorkDirMetadataKey = "work_dir"
+
+	// EvidencePathMetadataKey records the path of a verified result file backing
+	// a non-code "shipped" close (research, a verified live fact). The work-record
+	// close gate accepts a shipped outcome that names evidence and no commit; a
+	// commit, when present, is still validated against the work branch.
+	EvidencePathMetadataKey = "evidence_path"
 )
 
 // Session-attribute keys: the non-"gc."-prefixed family written onto SESSION
