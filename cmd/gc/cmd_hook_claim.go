@@ -627,7 +627,14 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	// Retire, before any tier looks at them, the candidates whose workflow has
 	// nothing left to do because its input convoy work is already terminal or
 	// no longer exists anywhere.
-	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
+	candidates, ownDrainRetired := retireDoneWorkflowCandidatesNoting(candidates, *opts, *ops, dir, stderr)
+	if ownDrainRetired {
+		// The session's own drain step was the row retired: its workflow is
+		// done and the seat is winding down. Claiming a fresh bead from the
+		// candidates that survived would hand a draining session new work
+		// (gc-snsf.204), so write the shared drain instead.
+		return hookClaimResult{terminal: true, code: writeHookClaimNoWork(*opts, *ops, false, dir, stdout, stderr)}
+	}
 	if len(candidates) == 0 {
 		return hookClaimResult{}
 	}
@@ -2328,10 +2335,19 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 // untouched, #2293) has a path to end it, so the claim path is where the
 // done-check belongs.
 func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) []beads.Bead {
+	kept, _ := retireDoneWorkflowCandidatesNoting(candidates, opts, ops, dir, stderr)
+	return kept
+}
+
+// retireDoneWorkflowCandidatesNoting is retireDoneWorkflowCandidates that also
+// reports whether a retired candidate was this session's own drain step, so the
+// caller can drain instead of claiming other work (gc-snsf.204).
+func retireDoneWorkflowCandidatesNoting(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) ([]beads.Bead, bool) {
 	if ops.InputVerdict == nil || ops.RetireWorkflow == nil {
-		return candidates
+		return candidates, false
 	}
 	kept := candidates[:0:0]
+	ownDrainRetired := false
 	for _, candidate := range candidates {
 		if hookClaimCandidateIsMessage(candidate) {
 			kept = append(kept, candidate)
@@ -2341,11 +2357,28 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 		served := hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) ||
 			hookCandidateClaimable(candidate, opts.RouteTargets, now)
 		if served && hookRetireIfInputSettled(candidate, opts, ops, dir, stderr) {
+			if hookClaimOwnDrainStep(candidate, opts) {
+				ownDrainRetired = true
+			}
 			continue
 		}
 		kept = append(kept, candidate)
 	}
-	return kept
+	return kept, ownDrainRetired
+}
+
+// hookClaimOwnDrainStep reports whether candidate is a drain step (gc.step_ref's
+// last dot-separated segment is "drain", as the store writes it formula-
+// qualified, e.g. "mol-do-work.drain") assigned to this session.
+func hookClaimOwnDrainStep(candidate beads.Bead, opts hookClaimOptions) bool {
+	if !hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) {
+		return false
+	}
+	stepRef := strings.TrimSpace(candidate.Metadata[beadmeta.StepRefMetadataKey])
+	if idx := strings.LastIndex(stepRef, "."); idx >= 0 {
+		stepRef = stepRef[idx+1:]
+	}
+	return stepRef == "drain"
 }
 
 // hookRetireIfInputSettled reports whether candidate belongs to a workflow
