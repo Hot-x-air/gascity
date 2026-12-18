@@ -832,3 +832,83 @@ func TestHookClaimOpsBatchInputCheckOnlyBesideTheDefaultCheck(t *testing.T) {
 		t.Fatal("ops with their own InputVerdict were given the default batch check")
 	}
 }
+
+// TestDoHookClaimRetirementBudgetBoundedByWriteCap is gc-snsf.268: the total
+// retirement scan budget is bounded by hookClaimWriteCap (5 s), so slow
+// retirements cannot starve the claim query. The scan gets at most the write
+// cap in total, not hookClaimMutationTimeout (10 s) per retirement. The claim
+// query runs after the scan and prints its JSON inside the answer budget.
+func TestDoHookClaimRetirementBudgetBoundedByWriteCap(t *testing.T) {
+	scaleHookClaimBudgets(t)
+	store := newInputBatchCountingStore()
+	var steps []beads.Bead
+	// Create more retirements than can fit in the 5 s scan budget.
+	// Each retirement will hang for ~hookClaimWriteCap.
+	for range 6 {
+		_, step := seedInputBatchWorkflow(t, store, "closed")
+		steps = append(steps, step)
+	}
+	var retired []string
+	ops := slowStoreClaimOps(t, store, steps, nil, &retired)
+	ops.InvokedAt = time.Now()
+	readDeadline := ops.InvokedAt.Add(hookClaimReadBudget)
+	answerDeadline := ops.InvokedAt.Add(hookClaimAnswerBudget())
+
+	var scanStarts atomic.Int32
+	var claimStarts atomic.Int32
+
+	// Each retirement hangs until its context ends, simulating a slow store.
+	ops.RetireWorkflow = func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+		scanStarts.Add(1)
+		if time.Now().After(readDeadline) {
+			t.Error("a retirement started past the read deadline")
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > hookClaimWriteCap || deadline.After(answerDeadline) {
+			t.Errorf("retirement deadline = %v (set %t), want within the %s write cap and by the answer deadline", deadline, ok, hookClaimWriteCap)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	// The claim should still run after the retirement scan budget is exhausted.
+	originalClaim := ops.Claim
+	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+		claimStarts.Add(1)
+		if time.Now().After(readDeadline) {
+			t.Error("claim started past the read deadline")
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > hookClaimWriteCap || deadline.After(answerDeadline) {
+			t.Errorf("claim deadline = %v (set %t), want within the %s write cap and by the answer deadline", deadline, ok, hookClaimWriteCap)
+		}
+		return originalClaim(ctx, dir, env, beadID, assignee)
+	}
+
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", slowStoreClaimOptions, ops, &stdout, &stderr)
+	answeredAfter := time.Since(ops.InvokedAt)
+
+	// The scan should have started at least one retirement but not all 6
+	// (it's bounded by hookClaimWriteCap = 5 s total).
+	if scanStarts.Load() == 0 {
+		t.Fatal("no retirement started")
+	}
+	if scanStarts.Load() == 6 {
+		t.Fatalf("all %d retirements ran; the scan budget should be capped at %s", scanStarts.Load(), hookClaimWriteCap)
+	}
+
+	// The claim query MUST run — it gets its share of the answer budget.
+	if claimStarts.Load() == 0 {
+		t.Fatal("claim did not run; retirements starved the claim")
+	}
+
+	result := hookClaimResultOf(t, &stdout, &stderr)
+	// The claim should succeed (work action), not answer deadline.
+	if result.Action != "work" {
+		t.Fatalf("result = %+v, want work action because claim got its budget (stderr=%q)", result, stderr.String())
+	}
+	if answeredAfter >= hookClaimAnswerBudget() {
+		t.Fatalf("JSON arrived %s after the invocation began, want under %s", answeredAfter, hookClaimAnswerBudget())
+	}
+}
