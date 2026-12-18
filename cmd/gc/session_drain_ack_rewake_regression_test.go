@@ -41,7 +41,7 @@ func drainAckRewakeTick(
 	t *testing.T,
 	cityPath string,
 	cfg *config.City,
-	sp *runtime.Fake,
+	sp runtime.Provider,
 	store beads.Store,
 	dops drainOps,
 	dt *drainTracker,
@@ -330,5 +330,143 @@ func TestDrainAckStopPendingNamedSeatRewakesOnDemand(t *testing.T) {
 				t.Fatalf("open session beads = %v, want exactly the original named seat %s", ids, seat.ID)
 			}
 		})
+	}
+}
+
+// namedOrphanFake is the ownerless runtime fake plus Start, so a recreated
+// named session shows up as running to the tick that starts it.
+type namedOrphanFake struct {
+	*ownerlessFake
+}
+
+func (f *namedOrphanFake) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	if err := f.ownerlessFake.Fake.Start(ctx, name, cfg); err != nil {
+		return err
+	}
+	f.ownerlessFake.visible[name] = true
+	f.ownerlessFake.live[name] = true
+	delete(f.ownerlessFake.dead, name)
+	return nil
+}
+
+// TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement reproduces the
+// gc-snsf.264 wedge: the named session's old row was deleted while its tmux
+// runtime stayed alive with GC_DRAIN_ACK=1; the replacement row has the same
+// session name, a new instance token, and sits in drain-ack-stop-pending. The
+// token fence skips every ordinary stop because the runtime belongs to the
+// missing row. The ownerless reap must stop that acknowledged orphan on a
+// confirmed sighting, and the named session must be recreated under the
+// replacement row.
+func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) {
+	now := time.Now().UTC()
+	cityPath := t.TempDir()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Session:   config.SessionConfig{Provider: "fake"},
+		Agents: []config.Agent{{
+			Name:              "deacon",
+			StartCommand:      "true",
+			MaxActiveSessions: intPtr(1),
+			WorkQuery:         "printf ''",
+		}},
+		NamedSessions: []config.NamedSession{{Template: "deacon", Mode: "always"}},
+	}
+	sessionName := config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, "deacon")
+	store := beads.NewMemStore()
+	seat, err := store.Create(beads.Bead{
+		Title:  sessionName,
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"session_name":          sessionName,
+			"alias":                 "deacon",
+			"template":              "deacon",
+			"state":                 "draining",
+			"state_reason":          "drain-ack-stop-pending",
+			"drain_at":              now.Add(-2 * time.Hour).Format(time.RFC3339),
+			"generation":            "2",
+			"instance_token":        "tok-new",
+			"continuation_epoch":    "1",
+			"test_drain_ack_source": "agent",
+			"test_drain_ack_requester_instance_token": "tok-new",
+			namedSessionMetadataKey:                   "true",
+			namedSessionIdentityMetadata:              "deacon",
+			namedSessionModeMetadata:                  "always",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create replacement named row: %v", err)
+	}
+
+	rec := events.NewFake()
+	ownerless := &ownerlessReap{
+		sightings: &ownerlessSightings{},
+		owners:    ownerLookup{stores: []beads.Store{store}},
+		rec:       rec,
+		gap:       ownerlessReapConfirmAfter,
+		grace:     time.Minute,
+		now:       now,
+		clock:     func() time.Time { return now },
+	}
+	oc := &ownerlessCase{
+		city:      cityPath,
+		sp:        &ownerlessFake{deadRuntimeArtifactProvider: newDeadRuntimeArtifactProvider(), alive: map[string]bool{}, attached: map[string]bool{}, attachErr: map[string]error{}, created: map[string]time.Time{sessionName: now.Add(-time.Hour)}, freshErrs: map[string]error{}},
+		store:     store,
+		sightings: ownerless.sightings,
+		gap:       ownerless.gap,
+		rec:       rec,
+	}
+	oc.sp.visible[sessionName] = true
+	oc.sp.live[sessionName] = true
+	oc.sp.alive[sessionName] = true
+	for k, v := range map[string]string{
+		"GC_SESSION_ID":     "gc-deleted-owner",
+		"GC_INSTANCE_TOKEN": "tok-old",
+		"GC_CITY_PATH":      cityPath,
+		"GC_DRAIN_ACK":      "1",
+	} {
+		if err := oc.sp.SetMeta(sessionName, k, v); err != nil {
+			t.Fatalf("set orphan runtime %s: %v", k, err)
+		}
+	}
+	sp := &namedOrphanFake{ownerlessFake: oc.sp}
+	tickReap := func(at time.Time) int {
+		before, err := loadSessionBeads(store)
+		if err != nil {
+			t.Fatalf("loadSessionBeads before reap: %v", err)
+		}
+		ownerless.now = at
+		ownerless.clock = func() time.Time { return at }
+		return reapRuntimesBoundToClosedBeadsWith(store, newSessionBeadSnapshot(before), nil, sp, nil, cityPath, ownerless, &oc.stderr)
+	}
+
+	if n := tickReap(now); n != 0 || oc.sp.stopCalls[sessionName] != 0 {
+		t.Fatalf("first sighting: reaped %d, stops %d; want the acked orphan left running until confirmed; stderr=%q", n, oc.sp.stopCalls[sessionName], oc.stderr.String())
+	}
+	if n := tickReap(now.Add(ownerlessReapConfirmAfter)); n != 1 || oc.sp.stopCalls[sessionName] != 1 {
+		t.Fatalf("confirmed sighting: reaped %d, stops %d; want the acked ownerless runtime stopped; stderr=%q", n, oc.sp.stopCalls[sessionName], oc.stderr.String())
+	}
+	if sp.IsRunning(sessionName) {
+		t.Fatal("ownerless runtime is still running after its confirmed reap")
+	}
+
+	dops := newDrainOps(sp)
+	dt := newDrainTracker()
+	tracker := &asyncStartTracker{}
+	clk := &clock.Fake{Time: now.Add(2 * ownerlessReapConfirmAfter)}
+	var out strings.Builder
+	recreated := false
+	for tick := 0; tick < 6 && !recreated; tick++ {
+		drainAckRewakeTick(t, cityPath, cfg, sp, store, dops, dt, tracker, clk, &out)
+		got, err := store.Get(seat.ID)
+		if err != nil {
+			t.Fatalf("reload replacement row: %v", err)
+		}
+		recreated = sp.IsRunning(sessionName) && got.Status != "closed" &&
+			got.Metadata["state_reason"] != "drain-ack-stop-pending"
+		clk.Advance(30 * time.Second)
+	}
+	if !recreated {
+		t.Fatalf("named session %s was not recreated after its ownerless runtime was reaped\n%s", sessionName, out.String())
 	}
 }
