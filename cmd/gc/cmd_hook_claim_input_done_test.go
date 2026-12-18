@@ -1440,3 +1440,50 @@ func TestWorkflowInputSweepSkipsSplitStoreMemberChangeAfterGuard(t *testing.T) {
 		t.Fatalf("member = %+v, %v; want the concurrent claim kept", gotWork, err)
 	}
 }
+
+// changeMemberOnGraphBatchStore injects a member claim during the graph close
+// batch, after the split-store second verify has already returned.
+type changeMemberOnGraphBatchStore struct {
+	*beads.MemStore
+	workStore *beads.MemStore
+	memberID  string
+	once      sync.Once
+}
+
+func (s *changeMemberOnGraphBatchStore) ApplyGuarded(ctx context.Context, b beads.GuardedBatch) (beads.GuardedResult, error) {
+	if strings.Contains(b.Reason, "retire ") {
+		s.once.Do(func() {
+			_ = s.workStore.Update(s.memberID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
+		})
+	}
+	return s.MemStore.ApplyGuarded(ctx, b)
+}
+
+// Cross-store close is not atomic. A member claim landing inside the graph
+// batch after the second live verify is not guarded by graph rows; this test
+// pins that known residual window documented in workflow_input_sweep.go.
+func TestWorkflowInputSweepSplitStoreMemberChangeInsideGraphBatch(t *testing.T) {
+	graphBase := beads.NewMemStore()
+	workBase := beads.NewMemStore()
+	graphStore := &changeMemberOnGraphBatchStore{MemStore: graphBase, workStore: workBase}
+	graph := beads.GraphStore{Store: graphStore}
+	work := beads.WorkStore{Store: workBase}
+	root, step, workBead := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	graphStore.memberID = workBead.ID
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: work}, &report)
+	if report.Retired != 1 {
+		t.Fatalf("report = %+v, want the graph batch retired in the known cross-store window", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := graphBase.Get(id)
+		if err != nil || got.Status != "closed" {
+			t.Fatalf("%s = %+v, %v; want closed in the known cross-store window", id, got, err)
+		}
+	}
+	gotWork, err := workBase.Get(workBead.ID)
+	if err != nil || gotWork.Status != "in_progress" || gotWork.Assignee != "worker-1" {
+		t.Fatalf("member = %+v, %v; want the concurrent claim kept", gotWork, err)
+	}
+}

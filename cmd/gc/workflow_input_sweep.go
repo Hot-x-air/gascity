@@ -30,8 +30,11 @@ import (
 // rechecks the root and members immediately before the close, and closes the
 // whole subtree with guarded writes at the live revisions it checked, guarding
 // every non-terminal input member row too, so a claim landing before the close
-// refuses the write instead of producing a half-closed workflow. A store
-// without guarded batches is left open. It
+// refuses the write instead of producing a half-closed workflow. When graph
+// and work are separate stores the member guard and graph close cannot be one
+// transaction: members are checked again immediately before the graph batch,
+// but a work-store claim landing inside that final cross-store window can
+// still win. A store without guarded batches is left open. It
 // never purges input (prove is nil) and leaves genuinely waiting or live-owned
 // work alone.
 const (
@@ -394,12 +397,15 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, wor
 		if member.ID == "" || convoy.IsTerminalStatus(member.Status) {
 			continue
 		}
-		status := member.Status
+		priority := member.Priority
 		revision := member.Revision
+		// A same-priority touch bumps the member's revision without writing
+		// status, so it does not clear bd's richer SourceStatus or
+		// IndefinitelyDeferred state carried on normalized rows.
 		memberItems = append(memberItems, beads.GuardedItem{Update: &beads.GuardedUpdate{
 			ID:               member.ID,
 			ExpectedRevision: &revision,
-			Opts:             beads.UpdateOpts{Status: &status},
+			Opts:             beads.UpdateOpts{Priority: &priority},
 		}})
 	}
 	if beads.SameStore(graph, work) {
@@ -428,9 +434,10 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, wor
 	}
 	// Separate stores cannot share one transaction. Re-check the live members
 	// immediately before the graph close, after the member batch, so a member
-	// change that lands between the two batches refuses the close. The member
-	// batch already bumped same-status revisions; this second live check keeps
-	// a post-batch claim or rework from closing the subtree.
+	// change that lands between the two batches refuses the close. This check
+	// is not atomic with the graph batch: a work-store claim or rework landing
+	// after verify returns and before the graph batch commits can still win
+	// that cross-store window, because the graph batch guards only graph rows.
 	if verify != nil {
 		settled, _, err := verify(ctx)
 		if err != nil {
