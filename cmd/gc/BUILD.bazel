@@ -844,6 +844,7 @@ go_library(
         "work_release.go",
         "work_routing_metadata.go",
         "worker_handle.go",
+        "workflow_input_sweep.go",
         "workflow_trace_rotation.go",
         "write_auth_boot_warning.go",
     ],

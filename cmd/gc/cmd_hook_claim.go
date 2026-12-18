@@ -2508,8 +2508,9 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 
 // retireDoneWorkflowCandidates drops every candidate this session would serve
 // (an adoptable/ready assignment of its own, or a claimable routed row) whose
-// workflow's input convoy work is already terminal, closing that workflow so
-// the pool stops re-dispatching it. A workflow poured for a bead that is
+// workflow's input convoy work is already settled (terminal, built, blocked,
+// held, or handed off), closing that workflow so the pool stops re-dispatching
+// it. A workflow poured for a bead that is
 // already closed — merged and closed by a refinery after the pour, or slung
 // twice — otherwise loops forever: the worker finds nothing to do, drain-acks
 // while still holding its step, the reconciler wakes the same seat (holding
@@ -2655,7 +2656,7 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already terminal: %v\n", verdict.RootID, err) //nolint:errcheck
 			return false
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already terminal or handed off to another lane; root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, built, blocked, held, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
 		return true
 	default:
 		missing := strings.Join(verdict.MissingIDs, ", ")
@@ -2671,10 +2672,12 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 // workflowInputDone resolves candidate to its workflow root (through
 // gc.root_bead_id, or itself when it is a root that carries
 // gc.input_convoy_id) and reports the state of the root's input convoy. The
-// input is complete when every member the convoy tracks is terminal, or
-// non-terminal but handed off to an assignee outside identityCandidates (no
-// longer ours to wait on); a member that is still unassigned, or still
-// assigned to one of identityCandidates, keeps it pending. A root with no
+// input is complete when every member the convoy tracks is terminal, has left
+// the builder lane (unassigned stage=built, blocked, or on a dispatch hold),
+// or is non-terminal but handed off to an assignee outside
+// identityCandidates (no longer ours to wait on); a member that is still
+// waiting unassigned, or still assigned to one of identityCandidates, keeps
+// it pending. A root with no
 // input convoy, or a convoy with no resolvable members, is never complete. For
 // a live graph.v2 root, input that prove proves absent — the convoy itself, or
 // every member it tracks — is purged.
@@ -2783,14 +2786,19 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 }
 
 // workflowInputMembersSettled reports whether every one of members is
-// terminal, or non-terminal but handed off to an assignee outside
-// identityCandidates that is not one of the workflow's own seats. seats lists
-// those seats, and is read at most once, only for a member that needs it.
+// terminal, or has otherwise left the builder lane: an unassigned member at
+// stage=built, blocked, or on a canonical dispatch hold, or a non-terminal
+// member handed off to an assignee outside identityCandidates that is not one
+// of the workflow's own seats. seats lists those seats, and is read at most
+// once, only for a member that needs it.
 func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error)) (bool, error) {
 	var workflowSeats []string
 	seatsRead := false
 	for _, m := range members {
 		if convoy.IsTerminalStatus(m.Status) {
+			continue
+		}
+		if workflowInputMemberLeftBuilderLane(m) {
 			continue
 		}
 		if strings.TrimSpace(m.Assignee) == "" || hookClaimHasIdentity(m.Assignee, identityCandidates) {
@@ -2811,6 +2819,33 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 		}
 	}
 	return true, nil
+}
+
+const (
+	workflowStageMetadataKey = "stage"
+	workflowStageBuilt       = "built"
+)
+
+// workflowInputMemberLeftBuilderLane reports whether an unassigned tracked
+// member has already left the builder lane, so no builder step should wait for
+// it: a finished build waiting for its closer (stage=built), a blocked bead,
+// or a bead on a canonical dispatch hold. Assigned members are judged by the
+// handoff rule in workflowInputMembersSettled instead, so live ownership is
+// never retired out from under a seat. The check reads the bead's current
+// state: a built bead sent back for rework (stage cleared) is waiting again and
+// keeps its step.
+func workflowInputMemberLeftBuilderLane(m beads.Bead) bool {
+	if strings.TrimSpace(m.Assignee) != "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(m.Metadata[workflowStageMetadataKey]), workflowStageBuilt) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(m.Status), "blocked") ||
+		strings.EqualFold(strings.TrimSpace(m.SourceStatus), "blocked") {
+		return true
+	}
+	return beadmeta.HasDispatchHold(m.Labels)
 }
 
 // workflowStepAssignees lists every seat recorded on any step (open or closed)
@@ -2851,10 +2886,16 @@ func workflowStepSeatQuery(rootID string) beads.ListQuery {
 // skipDoneWorkflow closes rootID and every open/in_progress step under it
 // with gc.outcome=skipped so pool demand and continuation claims drop.
 func skipDoneWorkflow(store beads.Store, rootID string) error {
-	return retireWorkflowSubtree(context.Background(), store, rootID, map[string]string{
+	return retireWorkflowSubtree(context.Background(), store, rootID, skipDoneWorkflowMetadata())
+}
+
+// skipDoneWorkflowMetadata is the close metadata a settled input's workflow
+// carries: skipped, with the hook's close reason.
+func skipDoneWorkflowMetadata() map[string]string {
+	return map[string]string{
 		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
 		"close_reason":              hookSkipDoneWorkflowCloseReason,
-	})
+	}
 }
 
 const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"

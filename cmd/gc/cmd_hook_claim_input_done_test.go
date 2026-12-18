@@ -60,6 +60,47 @@ func seedDoneWorkflow(t *testing.T, memberStatus string) (*beads.MemStore, beads
 	return store, root, step
 }
 
+// seedWorkflowInStore adds one input convoy tracking one work bead and one
+// open workflow root and step to store. member is the work bead as created;
+// its metadata and labels carry through, and a non-open status is applied
+// after creation because MemStore.Create always opens the row.
+func seedWorkflowInStore(t *testing.T, store *beads.MemStore, member beads.Bead) (beads.Bead, beads.Bead) {
+	t.Helper()
+	work, err := store.Create(beads.Bead{Title: "the work", Metadata: member.Metadata, Labels: member.Labels})
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	if member.Status != "" && member.Status != "open" {
+		if err := store.Update(work.ID, beads.UpdateOpts{Status: strPtr(member.Status)}); err != nil {
+			t.Fatalf("update work status: %v", err)
+		}
+	}
+	conv, err := store.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, conv.ID, work.ID); err != nil {
+		t.Fatalf("track: %v", err)
+	}
+	root, err := store.Create(beads.Bead{Title: "mol", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:          beadmeta.KindWorkflow,
+		beadmeta.InputConvoyIDMetadataKey: conv.ID,
+		beadmeta.RoutedToMetadataKey:      "rig/worker",
+	}})
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	step, err := store.Create(beads.Bead{Title: "Load context", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:        root.ID,
+		beadmeta.ContinuationGroupMetadataKey: "pool-workflow",
+		beadmeta.RoutedToMetadataKey:          "rig/worker",
+	}})
+	if err != nil {
+		t.Fatalf("create step: %v", err)
+	}
+	return root, step
+}
+
 // workflowInputCompleteIn is workflowInputDone over store with no absence
 // prover, as the root id it resolved and whether the input is complete.
 func workflowInputCompleteIn(store beads.Store, candidate beads.Bead, identityCandidates []string) (string, bool, error) {
@@ -298,6 +339,137 @@ func TestWorkflowInputDoneFalseWhenMemberUnassignedOpen(t *testing.T) {
 	}
 	if done {
 		t.Fatal("done = true for an unassigned open member, want false")
+	}
+}
+
+// A member that has left the builder lane is settled for its builder step:
+// an unassigned build waiting for its closer (stage=built), an unassigned
+// blocked bead, or an unassigned bead on a canonical dispatch hold.
+func TestWorkflowInputDoneTreatsLeftBuilderStatesAsSettled(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		apply beads.UpdateOpts
+	}{
+		{"stage built waiting for closer", beads.UpdateOpts{Metadata: map[string]string{"stage": "built"}}},
+		{"blocked status", beads.UpdateOpts{Status: strPtr("blocked")}},
+		{"dispatch hold", beads.UpdateOpts{Labels: []string{beadmeta.HoldMayorLabel}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, root, _ := seedDoneWorkflow(t, "open")
+			members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, root.Metadata[beadmeta.InputConvoyIDMetadataKey], true)
+			if err != nil || len(members) != 1 {
+				t.Fatalf("convoy.Members = %d, %v; want 1 member", len(members), err)
+			}
+			if err := store.Update(members[0].ID, tc.apply); err != nil {
+				t.Fatalf("update work: %v", err)
+			}
+			_, done, err := workflowInputCompleteIn(store, root, []string{"gastown__polecat-gc-xxxx"})
+			if err != nil {
+				t.Fatalf("workflowInputDone: %v", err)
+			}
+			if !done {
+				t.Fatalf("done = false for %s, want true", tc.name)
+			}
+		})
+	}
+}
+
+// A built bead sent back for rework (stage cleared, still unassigned) is a
+// genuinely waiting member again: its step must be kept, not retired.
+func TestWorkflowInputDoneKeepsStepWhenBuiltBeadReturnsForRework(t *testing.T) {
+	store, root, _ := seedDoneWorkflow(t, "open")
+	members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, root.Metadata[beadmeta.InputConvoyIDMetadataKey], true)
+	if err != nil || len(members) != 1 {
+		t.Fatalf("convoy.Members = %d, %v; want 1 member", len(members), err)
+	}
+	if err := store.Update(members[0].ID, beads.UpdateOpts{Metadata: map[string]string{"stage": "built"}}); err != nil {
+		t.Fatalf("mark built: %v", err)
+	}
+	if _, done, err := workflowInputCompleteIn(store, root, nil); err != nil || !done {
+		t.Fatalf("built member done = %v, %v; want true", done, err)
+	}
+	if err := store.Update(members[0].ID, beads.UpdateOpts{UnsetMetadata: []string{"stage"}}); err != nil {
+		t.Fatalf("clear stage for rework: %v", err)
+	}
+	_, done, err := workflowInputCompleteIn(store, root, nil)
+	if err != nil {
+		t.Fatalf("workflowInputDone: %v", err)
+	}
+	if done {
+		t.Fatal("done = true after stage=built was cleared for rework, want false")
+	}
+}
+
+// The member-state rules apply to an unassigned member only: a built,
+// blocked or held bead still owned by this seat (or a workflow seat) keeps its
+// step, and an assignee in another lane is still a handoff.
+func TestWorkflowInputMembersSettledBuilderStates(t *testing.T) {
+	built := map[string]string{"stage": "built"}
+	for _, tc := range []struct {
+		name   string
+		member beads.Bead
+		want   bool
+	}{
+		{"built unassigned", beads.Bead{Status: "open", Metadata: built}, true},
+		{"blocked status unassigned", beads.Bead{Status: "blocked"}, true},
+		{"blocked source status unassigned", beads.Bead{Status: "open", SourceStatus: "blocked"}, true},
+		{"hold:mayor unassigned", beads.Bead{Status: "open", Labels: []string{beadmeta.HoldMayorLabel}}, true},
+		{"hold:external unassigned", beads.Bead{Status: "open", Labels: []string{beadmeta.HoldExternalLabel}}, true},
+		{"built assigned to us", beads.Bead{Status: "open", Assignee: "worker-1", Metadata: built}, false},
+		{"built assigned to another lane", beads.Bead{Status: "open", Assignee: "worker-2", Metadata: built}, true},
+		{"blocked assigned to us", beads.Bead{Status: "blocked", Assignee: "worker-1"}, false},
+		{"held assigned to us", beads.Bead{Status: "open", Assignee: "worker-1", Labels: []string{beadmeta.HoldMayorLabel}}, false},
+		{"rework open unassigned", beads.Bead{Status: "open"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := workflowInputMembersSettled([]beads.Bead{tc.member}, []string{"worker-1"}, func() ([]string, error) { return nil, nil })
+			if err != nil {
+				t.Fatalf("workflowInputMembersSettled: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("workflowInputMembersSettled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Claim-time retirement drops a built member's step (closing its workflow) and
+// keeps the step of a genuinely waiting open member.
+func TestRetireDoneWorkflowCandidatesRetiresBuiltAndKeepsWaiting(t *testing.T) {
+	store := beads.NewMemStore()
+	builtRoot, builtStep := seedWorkflowInStore(t, store, beads.Bead{Metadata: map[string]string{"stage": "built"}})
+	waitRoot, waitStep := seedWorkflowInStore(t, store, beads.Bead{})
+
+	ops := hookClaimOps{
+		InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+			return workflowInputDone(ctx, beadstest.Work(store), candidate, ids, prove)
+		},
+		RetireWorkflow: func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+			return skipDoneWorkflow(store, verdict.RootID)
+		},
+	}
+	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"rig/worker"}}
+	kept := retireDoneWorkflowCandidates([]beads.Bead{builtStep, waitStep}, opts, ops, "/work", io.Discard)
+	if len(kept) != 1 || kept[0].ID != waitStep.ID {
+		t.Fatalf("kept = %v, want only waiting step %s", kept, waitStep.ID)
+	}
+	for _, id := range []string{builtRoot.ID, builtStep.ID} {
+		got, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+			t.Fatalf("%s status=%q outcome=%q, want closed/skipped", id, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
+		}
+	}
+	for _, id := range []string{waitRoot.ID, waitStep.ID} {
+		got, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Status == "closed" {
+			t.Fatalf("waiting workflow bead %s was closed, want open", id)
+		}
 	}
 }
 
@@ -552,5 +724,81 @@ func TestSkipDoneWorkflowPreservesRecordedOutcomesAndExistingMetadata(t *testing
 	}
 	if got, _ := store.Get(root.ID); got.Metadata[beadmeta.InputConvoyIDMetadataKey] == "" {
 		t.Errorf("the root's input convoy id was clobbered by the skip close")
+	}
+}
+
+// seedSplitWorkflow adds a workflow whose root and step live in graph and whose
+// input convoy and tracked work bead live in work, the split-store shape of a
+// graph.v2 formula.
+func seedSplitWorkflow(t *testing.T, graph beads.GraphStore, work beads.WorkStore, member beads.Bead) (root, step, workBead beads.Bead) {
+	t.Helper()
+	workBead, err := work.Create(member)
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	conv, err := work.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: work}, conv.ID, workBead.ID); err != nil {
+		t.Fatalf("track: %v", err)
+	}
+	root, err = graph.Create(beads.Bead{Title: "mol", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:          beadmeta.KindWorkflow,
+		beadmeta.InputConvoyIDMetadataKey: conv.ID,
+		beadmeta.RoutedToMetadataKey:      "rig/worker",
+	}})
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	step, err = graph.Create(beads.Bead{Title: "Load context", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:        root.ID,
+		beadmeta.ContinuationGroupMetadataKey: "pool-workflow",
+		beadmeta.RoutedToMetadataKey:          "rig/worker",
+	}})
+	if err != nil {
+		t.Fatalf("create step: %v", err)
+	}
+	return root, step, workBead
+}
+
+// The controller sweep retires a settled workflow without a claim, across the
+// split graph and work stores: a built member's root and step close, while a
+// genuinely waiting member's root and step stay open.
+func TestWorkflowInputSweepRetiresBuiltInputAcrossSplitStores(t *testing.T) {
+	c := newGateLaneCity(t)
+	stores := c.cr.cityStores()
+	graph, work := stores.Graph(), stores.Work()
+	builtRoot, builtStep, builtWork := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "the work", Metadata: map[string]string{"stage": "built"}})
+	waitRoot, waitStep, _ := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "waiting work"})
+
+	report := c.cr.retireSettledInputWorkflows(context.Background())
+	if report.Retired != 1 || report.Failed != 0 {
+		t.Fatalf("report = %+v, want 1 retired and no failures", report)
+	}
+	for _, id := range []string{builtRoot.ID, builtStep.ID} {
+		got, err := graph.Get(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+			t.Fatalf("%s status=%q outcome=%q, want closed/skipped", id, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
+		}
+	}
+	for _, id := range []string{waitRoot.ID, waitStep.ID} {
+		got, err := graph.Get(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Status == "closed" {
+			t.Fatalf("waiting workflow bead %s was closed, want open", id)
+		}
+	}
+	gotWork, err := work.Get(builtWork.ID)
+	if err != nil {
+		t.Fatalf("get work %s: %v", builtWork.ID, err)
+	}
+	if gotWork.Status == "closed" || gotWork.Metadata["stage"] != "built" {
+		t.Fatalf("built work bead = status %q stage %q, want open at stage=built", gotWork.Status, gotWork.Metadata["stage"])
 	}
 }
