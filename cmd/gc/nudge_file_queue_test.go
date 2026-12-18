@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -349,9 +350,13 @@ func TestEnqueueWithUnavailableShadowStoreLeavesCorruptQueue(t *testing.T) {
 	if err := os.WriteFile(path, torn, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h.storeOff = true
-	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", 0, queuedNudgeOptions{})); err == nil {
+	h.storeErr = errors.New("shadow store dial failed")
+	err = enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", 0, queuedNudgeOptions{}))
+	if err == nil {
 		t.Fatal("enqueue with unavailable shadow store succeeded, want recovery error")
+	}
+	if !errors.Is(err, h.storeErr) || !strings.Contains(err.Error(), "parse nudge queue") {
+		t.Errorf("recovery error = %v, want the store cause and the corrupt parse cause", err)
 	}
 	if kept, err := os.ReadFile(path); err != nil || !bytes.Equal(kept, torn) {
 		t.Fatalf("corrupt state.json changed while recovery store was unavailable (err %v)", err)
@@ -359,7 +364,7 @@ func TestEnqueueWithUnavailableShadowStoreLeavesCorruptQueue(t *testing.T) {
 	if _, err := nudgequeue.LoadState(h.city); err == nil || !strings.Contains(err.Error(), "parse nudge queue") {
 		t.Fatalf("LoadState after failed recovery = %v, want the parse error", err)
 	}
-	h.storeOff = false
+	h.storeErr = nil
 	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", 0, queuedNudgeOptions{})); err != nil {
 		t.Fatalf("retry enqueue: %v", err)
 	}
@@ -370,5 +375,25 @@ func TestEnqueueWithUnavailableShadowStoreLeavesCorruptQueue(t *testing.T) {
 	}
 	if !got["n-1"] || !got["n-2"] || len(state.Pending) != 2 {
 		t.Fatalf("pending after retry = %v, want n-1 and n-2", nqCharItems(state.Pending))
+	}
+}
+
+// A city with no bead store at all recovers a corrupt queue as an explicit
+// empty queue, so enqueue keeps working instead of blocking forever.
+func TestEnqueueCorruptQueueInNoStoreCityStartsEmpty(t *testing.T) {
+	h := newNQCharHarness(t)
+	h.setState("{not json\n")
+	h.storeOff = true
+	if err := enqueueQueuedNudgeWithStore(h.city, beads.NudgesStore{}, h.item("n-1", "alpha", 0, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("enqueue in a no-store city: %v", err)
+	}
+	h.storeOff = false
+	state := loadNudgeStateForTest(t, h.city)
+	if len(state.Pending) != 1 || state.Pending[0].ID != "n-1" {
+		t.Fatalf("pending in no-store city = %v, want n-1", nqCharItems(state.Pending))
+	}
+	matches, err := filepath.Glob(nudgequeue.StatePath(h.city) + ".corrupt-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("quarantined copies = %v, %v; want one", matches, err)
 	}
 }

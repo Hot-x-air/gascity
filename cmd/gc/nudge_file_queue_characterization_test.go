@@ -197,8 +197,10 @@ type nqCharHarness struct {
 	base time.Time
 	rec  *beadstest.OpRecordingStore
 
-	// storeOff makes every frame that opens its own store get none.
+	// storeOff makes every frame that opens its own store get none (a city
+	// with no store); storeErr makes the opener fail (unavailable store).
 	storeOff   bool
+	storeErr   error
 	failWrites bool
 	live       map[string]struct{}
 
@@ -228,13 +230,27 @@ func newNQCharHarness(t *testing.T) *nqCharHarness {
 	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
 		h.probe("store open")
 		h.opens++
-		if h.storeOff {
+		if h.storeErr != nil || h.storeOff {
 			return beads.NudgesStore{}, nil
 		}
 		s := h.store()
 		return beads.NudgesStore{Store: s}, s
 	}
 	t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
+	prevOpenErr := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		h.probe("store open")
+		h.opens++
+		if h.storeErr != nil {
+			return beads.NudgesStore{}, nil, h.storeErr
+		}
+		if h.storeOff {
+			return beads.NudgesStore{}, nil, nil
+		}
+		s := h.store()
+		return beads.NudgesStore{Store: s}, s, nil
+	}
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpenErr })
 	prevWork := openNudgeWorkStore
 	openNudgeWorkStore = func(string, string) (beads.Store, error) {
 		h.probe("work store open")

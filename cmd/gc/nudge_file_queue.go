@@ -1063,12 +1063,18 @@ func init() {
 // entries and entries whose committed ack or dead-letter shadow write had not
 // settled return to pending.
 func recoverNudgeQueueFromShadows(cityPath string) (*nudgequeue.State, error) {
-	store, handle := openOwnedNudgeBeadStore(cityPath)
+	store, handle, err := openOwnedNudgeBeadStoreErr(cityPath)
 	if handle != nil {
 		defer closeBeadStoreHandle(handle) //nolint:errcheck // best-effort
 	}
+	if err != nil {
+		return nil, fmt.Errorf("opening nudge shadow store: %w", err)
+	}
 	if store.Store == nil {
-		return nil, fmt.Errorf("nudge shadow bead store is unavailable")
+		// This city has no store at all, not a store that failed to open.
+		// No shadow can exist, so an explicit empty queue is the valid rebuild
+		// and enqueue keeps working with the zero store.
+		return &nudgequeue.State{}, nil
 	}
 	shadows, err := nudgeFrontDoor(store).OpenShadows()
 	if err != nil {

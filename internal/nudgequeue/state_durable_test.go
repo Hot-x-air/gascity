@@ -341,8 +341,8 @@ func TestCorruptRecoveryHookFailureLeavesCorruptFile(t *testing.T) {
 	if err := WithState(cityPath, func(s *State) error {
 		s.Pending = append(s.Pending, Item{ID: "new", Agent: "mayor"})
 		return nil
-	}); !errors.Is(err, boom) {
-		t.Fatalf("WithState error = %v, want %v", err, boom)
+	}); !errors.Is(err, boom) || !strings.Contains(err.Error(), "parse nudge queue") {
+		t.Fatalf("WithState error = %v, want %v and the corrupt parse cause", err, boom)
 	}
 	if got := quarantined(t, cityPath); len(got) != 0 {
 		t.Fatalf("quarantined while recovery hook failed: %v", got)

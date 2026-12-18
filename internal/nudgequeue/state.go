@@ -335,7 +335,13 @@ const nudgeQueueLockPollInterval = 10 * time.Millisecond
 // the in-memory State and returns, with no bead-store call, store open,
 // config load, census, socket or subprocess (ga-fsp5w9). A hold whose fn
 // leaves the state's bytes unchanged writes nothing.
-var errCorruptQueueNeedsRecovery = errors.New("nudge queue is corrupt; recovery outside the lock is needed")
+type corruptQueueNeedsRecovery struct{ parse error }
+
+func (e *corruptQueueNeedsRecovery) Error() string {
+	return "nudge queue is corrupt; recovery outside the lock is needed: " + e.parse.Error()
+}
+
+func (e *corruptQueueNeedsRecovery) Unwrap() error { return e.parse }
 
 // corruptRecovery rebuilds a State from the shadow bead store for a corrupt
 // queue file. It is installed by cmd/gc and runs outside the queue lock (so it
@@ -352,14 +358,14 @@ func SetCorruptRecovery(fn func(string) (*State, error)) {
 	corruptRecovery.Store(&fn)
 }
 
-func recoverCorruptState(cityPath string) (*State, error) {
+func recoverCorruptState(cityPath string, parse error) (*State, error) {
 	hook := corruptRecovery.Load()
 	if hook == nil {
 		return nil, nil
 	}
 	state, err := (*hook)(cityPath)
 	if err != nil {
-		return nil, fmt.Errorf("rebuild nudge queue %s from shadow beads: %w", StatePath(cityPath), err)
+		return nil, fmt.Errorf("rebuild nudge queue %s after %v from shadow beads: %w", StatePath(cityPath), parse, err)
 	}
 	return state, nil
 }
@@ -369,10 +375,11 @@ func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(
 	allowRecovery := true
 	for {
 		err := withStateBoundedOnce(cityPath, verb, waitTimeout, allowRecovery, recovered, fn)
-		if !errors.Is(err, errCorruptQueueNeedsRecovery) {
+		var need *corruptQueueNeedsRecovery
+		if !errors.As(err, &need) {
 			return err
 		}
-		recovered, err = recoverCorruptState(cityPath)
+		recovered, err = recoverCorruptState(cityPath, need.parse)
 		if err != nil {
 			// Leave the corrupt queue in place and return the failure: a
 			// missing or failing shadow store must not be mistaken for a city
@@ -419,7 +426,7 @@ func withStateBoundedOnce(cityPath, verb string, waitTimeout time.Duration, allo
 		// that write commits, the corrupt path remains, so a failure or stop
 		// here cannot turn the queue into an unnoticed empty one.
 		if allowRecovery && corruptRecovery.Load() != nil {
-			return errCorruptQueueNeedsRecovery
+			return &corruptQueueNeedsRecovery{parse: corrupt}
 		}
 		if err := quarantineCorruptState(cityPath, corrupt); err != nil {
 			return err

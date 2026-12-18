@@ -61,8 +61,16 @@ var openNudgeBeadStore = func(cityPath string) beads.NudgesStore {
 // It is a seam for the same reason openNudgeBeadStore is, and is the one the
 // counting fake replaces: openNudgeBeadStore delegates here, so a test that
 // substitutes this var moves both forms at once and the two can never disagree.
+//
+// openOwnedNudgeBeadStoreErr is the owning form that keeps the open error. Queue
+// recovery uses it to tell a city with no store (zero store, nil error) from a
+// store that failed to open (error).
+var openOwnedNudgeBeadStoreErr = func(cityPath string) (beads.NudgesStore, beads.Store, error) {
+	return openNudgeBeadStoreOwned(cityPath)
+}
+
 var openOwnedNudgeBeadStore = func(cityPath string) (beads.NudgesStore, beads.Store) {
-	store, opened, _ := openNudgeBeadStoreOwned(cityPath)
+	store, opened, _ := openOwnedNudgeBeadStoreErr(cityPath)
 	return store, opened
 }
 
