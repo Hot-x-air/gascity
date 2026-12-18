@@ -4932,6 +4932,7 @@ type ReadyBead struct {
 	Parent       *string             `json:"parent,omitempty"`
 	Priority     *int64              `json:"priority,omitempty"`
 	Ref          *string             `json:"ref,omitempty"`
+	SourceStatus *string             `json:"source_status,omitempty"`
 	Status       string              `json:"status"`
 	Title        string              `json:"title"`
 	UpdatedAt    *time.Time          `json:"updated_at,omitempty"`
