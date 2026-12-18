@@ -2598,7 +2598,9 @@ func hookRetireScanServes(candidate beads.Bead, opts hookClaimOptions, ops hookC
 
 // hookRetireScanBudget bounds the reads of the whole done-workflow retirement
 // scan (retireDoneWorkflowCandidates), not each candidate in it.
-var hookRetireScanBudget = hookClaimMutationTimeout
+// It is capped to hookClaimWriteCap so slow retirements cannot starve the
+// claim query: the claim gets its full hookClaimAnswerBudget (15 s) window.
+var hookRetireScanBudget = hookClaimWriteCap
 
 // hookRetireScanReserve is how long before the invocation's read deadline the
 // done-workflow scan stops reading. It leaves the retirements the scan settled
