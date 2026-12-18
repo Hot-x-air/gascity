@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,13 +151,16 @@ func TestEnqueueDirectorySyncFailureKeepsShadowAndWarns(t *testing.T) {
 		_ = f.Close()
 		t.Skip("directory permissions are not enforced here (root)")
 	}
-	h.warnings.Reset()
+	var logs bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
 	pings := h.pings
 	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", -time.Second, queuedNudgeOptions{})); err != nil {
 		t.Fatalf("enqueue with unconfirmed directory sync: %v", err)
 	}
-	if !strings.Contains(h.warnings.String(), "directory sync failed") {
-		t.Errorf("warnings = %q, want the directory sync warning", h.warnings.String())
+	if !strings.Contains(logs.String(), "directory sync failed") {
+		t.Errorf("logs = %q, want the directory sync warning", logs.String())
 	}
 	if h.pings != pings+1 {
 		t.Errorf("wake pings = %d, want %d", h.pings, pings+1)
@@ -222,5 +226,108 @@ func TestEnqueueRecoversCorruptQueueFromOpenShadows(t *testing.T) {
 	}
 	for _, id := range []string{"n-1", "n-2"} {
 		requireShadowStateForTest(t, h, id, "queued")
+	}
+}
+
+// Other queue verbs also treat a committed write whose directory sync failed as
+// success: an ack still retires its item and settles its shadow.
+func TestAckDirectorySyncFailureStillRetires(t *testing.T) {
+	h := newNQCharHarness(t)
+	enqueueAndClaimForTest(t, h, "n-1")
+	dir := filepath.Dir(nudgequeue.StatePath(h.city))
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if f, err := os.Open(dir); err == nil {
+		_ = f.Close()
+		t.Skip("directory permissions are not enforced here (root)")
+	}
+	var logs bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	if err := ackQueuedNudgesWithOutcome(h.city, []string{"n-1"}, "injected", "", "provider-nudge-return"); err != nil {
+		t.Fatalf("ack with unconfirmed directory sync: %v", err)
+	}
+	if !strings.Contains(logs.String(), "directory sync failed") {
+		t.Errorf("logs = %q, want the directory sync warning", logs.String())
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state := loadNudgeStateForTest(t, h.city)
+	if len(state.Pending) != 0 || len(state.InFlight) != 0 {
+		t.Fatalf("ack left serving items: pending=%v in_flight=%v", nqCharItems(state.Pending), nqCharItems(state.InFlight))
+	}
+	requireShadowStateForTest(t, h, "n-1", "injected")
+}
+
+// When recovery already rebuilt the item this enqueue saved its shadow for,
+// the enqueue still applies its own fields and supersedes older same-reference
+// pending items.
+func TestRecoveryEnqueueStillSupersedesOlderReference(t *testing.T) {
+	h := newNQCharHarness(t)
+	ref := &nudgeReference{Kind: "mail", ID: "m1"}
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-old", "alpha", -time.Minute, queuedNudgeOptions{Reference: ref})); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	path := nudgequeue.StatePath(h.city)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := len(data) * 6 / 10
+	torn := append(append([]byte{}, data[:cut]...), make([]byte, len(data)-cut)...)
+	if err := os.WriteFile(path, torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fresh := h.item("n-new", "alpha", 0, queuedNudgeOptions{Reference: ref})
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), fresh); err != nil {
+		t.Fatalf("enqueue on corrupt queue: %v", err)
+	}
+	state := loadNudgeStateForTest(t, h.city)
+	if len(state.Pending) != 1 || state.Pending[0].ID != "n-new" {
+		t.Fatalf("pending = %v, want only n-new", nqCharItems(state.Pending))
+	}
+	if !state.Pending[0].CreatedAt.Equal(fresh.CreatedAt) || !state.Pending[0].DeliverAfter.Equal(fresh.DeliverAfter) {
+		t.Errorf("recovered enqueue used shadow timestamps: got %+v, want created %s deliver %s", state.Pending[0], fresh.CreatedAt, fresh.DeliverAfter)
+	}
+	if len(state.Dead) != 1 || state.Dead[0].ID != "n-old" || state.Dead[0].LastError != "superseded" {
+		t.Fatalf("dead = %+v, want n-old superseded", state.Dead)
+	}
+}
+
+// Recovery is at-least-once for any open shadow whose terminal shadow write had
+// not settled, including an acked item whose debt was unpaid.
+func TestRecoveryRequeuesUnpaidCommittedAck(t *testing.T) {
+	h := newNQCharHarness(t)
+	enqueueAndClaimForTest(t, h, "n-1")
+	h.failWrites = true
+	if err := ackQueuedNudgesWithOutcome(h.city, []string{"n-1"}, "injected", "", "provider-nudge-return"); err != nil {
+		t.Fatalf("ack with failing shadow store: %v", err)
+	}
+	h.failWrites = false
+	requireShadowStateForTest(t, h, "n-1", "queued")
+	path := nudgequeue.StatePath(h.city)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := len(data) * 6 / 10
+	torn := append(append([]byte{}, data[:cut]...), make([]byte, len(data)-cut)...)
+	if err := os.WriteFile(path, torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", 0, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("enqueue on corrupt queue: %v", err)
+	}
+	state := loadNudgeStateForTest(t, h.city)
+	got := map[string]bool{}
+	for _, item := range state.Pending {
+		got[item.ID] = true
+	}
+	if !got["n-1"] || !got["n-2"] {
+		t.Fatalf("pending after recovery = %v, want n-1 (unpaid ack shadow) and n-2", nqCharItems(state.Pending))
 	}
 }

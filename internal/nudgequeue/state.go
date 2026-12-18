@@ -174,8 +174,10 @@ func SortState(state *State) {
 // session/epoch fence, source, message, reference and delivery times, so
 // pending nudges survive; it does not carry Attempts, DeliveryBatch,
 // LastAttemptAt, LastError, ClaimedAt, LeaseUntil, DeadAt, the dead/retired
-// history or DispatchSkips, which reset. An open shadow whose item was in
-// flight returns to pending, so recovery is at-least-once.
+// history or DispatchSkips, which reset. Recovery is at-least-once: an open
+// shadow whose item was in flight returns to pending, and so does an open
+// shadow left behind by a committed ack or dead letter whose terminal shadow
+// write (debt) had not settled before the stop.
 func ItemsFromOpenShadows(shadows []NudgeShadow) []Item {
 	byID := make(map[string]Item, len(shadows))
 	for _, shadow := range shadows {
@@ -398,6 +400,8 @@ func withStateBoundedOnce(cityPath, verb string, waitTimeout time.Duration, allo
 	}()
 
 	state, before, err := loadStateBytes(cityPath)
+	var recoveredCount int
+	var recoveredCorrupt, emptyCorrupt bool
 	if err != nil {
 		var corrupt *corruptStateError
 		if !errors.As(err, &corrupt) {
@@ -405,8 +409,10 @@ func withStateBoundedOnce(cityPath, verb string, waitTimeout time.Duration, allo
 		}
 		// An unreadable queue file would refuse every nudge until a human
 		// edited it (gc-k0e8rb). Rebuild from open shadows outside the lock
-		// first, then quarantine the bytes and start from the recovered items
-		// (or empty when the store is unavailable).
+		// first, copy the corrupt bytes aside without removing the path, and
+		// replace it only when the recovered queue is durably written. Until
+		// that write commits, the corrupt path remains, so a failure or stop
+		// here cannot turn the queue into an unnoticed empty one.
 		if allowRecovery && corruptRecovery.Load() != nil {
 			return errCorruptQueueNeedsRecovery
 		}
@@ -414,11 +420,12 @@ func withStateBoundedOnce(cityPath, verb string, waitTimeout time.Duration, allo
 			return err
 		}
 		if recovered != nil {
-			log.Printf("nudgequeue: recovered %d pending nudge(s) from open gc:nudge shadow beads after quarantining %s", len(recovered.Pending), StatePath(cityPath))
 			state = *recovered
+			recoveredCount = len(recovered.Pending)
+			recoveredCorrupt = true
 		} else {
-			log.Printf("nudgequeue: starting an empty queue after quarantining %s; pending nudges in that file are not delivered automatically", StatePath(cityPath))
 			state = State{}
+			emptyCorrupt = true
 		}
 		before = nil
 	}
@@ -434,9 +441,22 @@ func withStateBoundedOnce(cityPath, verb string, waitTimeout time.Duration, allo
 	}
 	// The queue is the authority for undelivered nudges, so the write must
 	// survive an unclean stop: a plain rename can leave a file of the right
-	// length whose tail reads as NUL bytes (gc-k0e8rb).
+	// length whose tail reads as NUL bytes (gc-k0e8rb). A directory sync
+	// failure after the rename reports a CommittedWriteError: the transition
+	// is visible and already committed, so warn and succeed rather than making
+	// every verb treat it as unwritten and roll back or skip its wake.
 	if err := fsys.WriteFileAtomicDurable(stateFS, StatePath(cityPath), data, 0o644); err != nil {
-		return fmt.Errorf("write nudge queue: %w", err)
+		var committed *fsys.CommittedWriteError
+		if errors.As(err, &committed) {
+			log.Printf("nudgequeue: warning: nudge queue write committed but directory sync failed during %s: %v", verb, err)
+		} else {
+			return fmt.Errorf("write nudge queue: %w", err)
+		}
+	}
+	if recoveredCorrupt {
+		log.Printf("nudgequeue: recovered %d pending nudge(s) from open gc:nudge shadow beads after quarantining %s", recoveredCount, StatePath(cityPath))
+	} else if emptyCorrupt {
+		log.Printf("nudgequeue: starting an empty queue after quarantining %s; pending nudges in that file are not delivered automatically", StatePath(cityPath))
 	}
 	return nil
 }
@@ -598,13 +618,13 @@ func loadStateBytes(cityPath string) (State, []byte, error) {
 // ones are removed so a flapping disk cannot fill the runtime directory.
 const maxQuarantinedStates = 5
 
-// quarantineCorruptState moves the unreadable queue file aside as
-// state.json.corrupt-<UTC time> so its bytes stay available for inspection and
-// leaves the path free. The queue lock is held. With the cmd/gc recovery hook
-// the caller rebuilds pending items from open gc:nudge shadow beads outside
-// the lock (ItemsFromOpenShadows) and writes them back; without the hook the
-// queue starts empty and logs that pending nudges are not delivered
-// automatically.
+// quarantineCorruptState copies the unreadable queue file to
+// state.json.corrupt-<UTC time> so its bytes stay available for inspection,
+// leaving the corrupt path in place until the recovered queue is written over
+// it durably. The queue lock is held. With the cmd/gc recovery hook the caller
+// rebuilds pending items from open gc:nudge shadow beads outside the lock
+// (ItemsFromOpenShadows); without the hook the queue starts empty and logs
+// that pending nudges are not delivered automatically.
 func quarantineCorruptState(cityPath string, corrupt *corruptStateError) error {
 	path := StatePath(cityPath)
 	stamp := time.Now().UTC().Format("20060102T150405.000000000Z") // nanoseconds: names sort by age
@@ -615,18 +635,19 @@ func quarantineCorruptState(cityPath string, corrupt *corruptStateError) error {
 		}
 		dest = fmt.Sprintf("%s.corrupt-%s-%d", path, stamp, n)
 	}
-	size := int64(-1)
-	if info, err := os.Stat(path); err == nil {
-		size = info.Size()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("quarantine nudge queue (%w): read corrupt file: %w", corrupt, err)
 	}
-	if err := os.Rename(path, dest); err != nil {
-		return fmt.Errorf("quarantine nudge queue (%w): %w", corrupt, err)
+	if err := fsys.WriteFileAtomicDurable(fsys.OSFS{}, dest, data, 0o644); err != nil {
+		var committed *fsys.CommittedWriteError
+		if !errors.As(err, &committed) {
+			return fmt.Errorf("quarantine nudge queue (%w): copy to %s: %w", corrupt, dest, err)
+		}
+		log.Printf("nudgequeue: warning: corrupt queue copy %s committed but directory sync failed: %v", dest, err)
 	}
-	if err := (fsys.OSFS{}).SyncDir(filepath.Dir(path)); err != nil {
-		log.Printf("nudgequeue: syncing directory after quarantining %s: %v", dest, err)
-	}
-	log.Printf("nudgequeue: ERROR queue file %s was unreadable (%v, %d bytes); moved to %s",
-		path, corrupt.err, size, dest)
+	log.Printf("nudgequeue: ERROR queue file %s was unreadable (%v, %d bytes); saved a copy at %s",
+		path, corrupt.err, len(data), dest)
 	pruneQuarantinedStates(path)
 	return nil
 }

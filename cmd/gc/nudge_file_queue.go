@@ -11,7 +11,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
-	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/storebinding"
@@ -629,7 +628,28 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 		deadline := clk.Now().Add(nudgeEnqueueMaintenanceBudget)
 		maintainNudgeQueue(state, ledger, now, deadline, clk)
 		if queuedNudgeExists(state, item.ID) {
-			return nil
+			// A duplicate already in flight or dead stays idempotently present.
+			// If the ID is only in Pending it may be the shadow this enqueue just
+			// saved and the recovery hook just rebuilt: drop that copy so the
+			// enqueue's own fields are stored and it still supersedes older
+			// same-reference entries below.
+			inPending := false
+			for _, existing := range state.Pending {
+				if existing.ID == item.ID {
+					inPending = true
+					break
+				}
+			}
+			if !inPending {
+				return nil
+			}
+			filtered := state.Pending[:0]
+			for _, existing := range state.Pending {
+				if existing.ID != item.ID {
+					filtered = append(filtered, existing)
+				}
+			}
+			state.Pending = filtered
 		}
 		if err := dropRetiredDebtsOnShadow(state, item, clk.Now()); err != nil {
 			return err
@@ -683,30 +703,17 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 		return nil
 	})
 	if err != nil {
-		var committed *fsys.CommittedWriteError
-		if errors.As(err, &committed) {
-			// The rename committed the new queue; only the directory sync was
-			// not confirmed. Keep the shadow bead and wake the dispatcher, and
-			// surface the durability warning instead of pretending nothing was
-			// queued and rolling back.
-			if nudgeWarningWriter != nil {
-				fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: nudge %q is queued but its directory sync failed (%v); it may not survive an unclean stop\n", item.ID, err) //nolint:errcheck // best-effort warning
+		if created && store.Store != nil && beadID != "" {
+			// Roll back the leaked shadow bead through the nudge front door, which
+			// stamps the canonical close_reason before Close so BdStore.Close can
+			// forward it as `bd close --reason` and satisfy validation.on-close=error.
+			// Preserve the original enqueue error, but return rollback failures too
+			// so leaked open nudge beads are diagnosable.
+			if rbErr := nudgeFrontDoor(store).RollbackEnqueue(beadID); rbErr != nil {
+				err = errors.Join(err, fmt.Errorf("rollback nudge bead %q: %w", beadID, rbErr))
 			}
-			err = nil
 		}
-		if err != nil {
-			if created && store.Store != nil && beadID != "" {
-				// Roll back the leaked shadow bead through the nudge front door, which
-				// stamps the canonical close_reason before Close so BdStore.Close can
-				// forward it as `bd close --reason` and satisfy validation.on-close=error.
-				// Preserve the original enqueue error, but return rollback failures too
-				// so leaked open nudge beads are diagnosable.
-				if rbErr := nudgeFrontDoor(store).RollbackEnqueue(beadID); rbErr != nil {
-					err = errors.Join(err, fmt.Errorf("rollback nudge bead %q: %w", beadID, rbErr))
-				}
-			}
-			return err
-		}
+		return err
 	}
 	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
 	return nil
@@ -1052,8 +1059,9 @@ func init() {
 // recoverNudgeQueueFromShadows rebuilds pending entries from open gc:nudge
 // shadow beads after state.json was unreadable. It runs outside the queue
 // lock. The shadow stores message and delivery fields but not attempts, batch
-// or lease state or dead/retired history, so recovered in-flight entries
-// return to pending (at-least-once).
+// or lease state or dead/retired history, so recovery is at-least-once: in-flight
+// entries and entries whose committed ack or dead-letter shadow write had not
+// settled return to pending.
 func recoverNudgeQueueFromShadows(cityPath string) (*nudgequeue.State, error) {
 	store, handle := openOwnedNudgeBeadStore(cityPath)
 	if handle != nil {

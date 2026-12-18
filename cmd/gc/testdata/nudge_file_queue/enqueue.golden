@@ -891,7 +891,7 @@ state.json:
   ]
 }
 
-### enqueue n-e over an unreadable queue quarantines it and starts empty
+### enqueue n-e over an unreadable queue recovers open shadows and keeps n-e
 result: <nil>
 rewrote_state: true
 store_opens: 1 store_closes: 1 census_calls: 0 wake_pings: 1
@@ -901,6 +901,20 @@ op List {label=gc:nudge tier=2}
 state.json:
 {
   "pending": [
+    {
+      "id": "n-e",
+      "bead_id": "BEAD-8",
+      "agent": "alpha",
+      "source": "session",
+      "message": "message n-e",
+      "created_at": "T-1",
+      "deliver_after": "T-1",
+      "expires_at": "T-2",
+      "last_attempt_at": "TZERO-1",
+      "claimed_at": "TZERO-1",
+      "lease_until": "TZERO-1",
+      "dead_at": "TZERO-1"
+    },
     {
       "id": "n-c",
       "bead_id": "BEAD-3",
@@ -940,20 +954,6 @@ state.json:
       "source": "session",
       "message": "message n-z",
       "created_at": "T-13",
-      "deliver_after": "T-1",
-      "expires_at": "T-2",
-      "last_attempt_at": "TZERO-1",
-      "claimed_at": "TZERO-1",
-      "lease_until": "TZERO-1",
-      "dead_at": "TZERO-1"
-    },
-    {
-      "id": "n-e",
-      "bead_id": "BEAD-8",
-      "agent": "alpha",
-      "source": "session",
-      "message": "message n-e",
-      "created_at": "T-14",
       "deliver_after": "T-1",
       "expires_at": "T-2",
       "last_attempt_at": "TZERO-1",

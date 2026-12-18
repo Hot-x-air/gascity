@@ -452,7 +452,7 @@ func TestNudgeFileQueueCharacterizationEnqueue(t *testing.T) {
 	})
 	good := h.readState()
 	h.setState("{not json\n")
-	h.step("enqueue n-e over an unreadable queue quarantines it and starts empty", func() string {
+	h.step("enqueue n-e over an unreadable queue recovers open shadows and keeps n-e", func() string {
 		return nqCharErr(v.enqueue(h.city, h.shadow(), h.item("n-e", "alpha", 0, queuedNudgeOptions{})))
 	})
 	h.setState(good)
