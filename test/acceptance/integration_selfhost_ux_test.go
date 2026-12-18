@@ -85,10 +85,11 @@ func TestSelfhostUX_OpInitFastPath(t *testing.T) {
 	budget := durationFromEnv(t, "GC_TEST_GC_INIT_FAST_BUDGET", 5*time.Second)
 	c := helpers.NewCity(t, testEnv)
 
-	start := time.Now()
-	c.Init("claude")
-	if elapsed := time.Since(start); elapsed > budget {
-		t.Fatalf("gc init took %s, want <= %s", elapsed, budget)
+	// Judge init by its own CPU work, not wall-clock time: a shared hosted
+	// runner can deschedule this process for seconds under load (gc-snsf.278).
+	usage := c.InitWithCPUUsage("claude")
+	if usage > budget {
+		t.Fatalf("gc init used %s of CPU, want <= %s", usage, budget)
 	}
 }
 
