@@ -352,17 +352,16 @@ func SetCorruptRecovery(fn func(string) (*State, error)) {
 	corruptRecovery.Store(&fn)
 }
 
-func recoverCorruptState(cityPath string) *State {
+func recoverCorruptState(cityPath string) (*State, error) {
 	hook := corruptRecovery.Load()
 	if hook == nil {
-		return nil
+		return nil, nil
 	}
 	state, err := (*hook)(cityPath)
 	if err != nil {
-		log.Printf("nudgequeue: warning: could not rebuild %s from open shadow beads: %v", StatePath(cityPath), err)
-		return nil
+		return nil, fmt.Errorf("rebuild nudge queue %s from shadow beads: %w", StatePath(cityPath), err)
 	}
-	return state
+	return state, nil
 }
 
 func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(*State) error) error {
@@ -373,7 +372,13 @@ func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(
 		if !errors.Is(err, errCorruptQueueNeedsRecovery) {
 			return err
 		}
-		recovered = recoverCorruptState(cityPath)
+		recovered, err = recoverCorruptState(cityPath)
+		if err != nil {
+			// Leave the corrupt queue in place and return the failure: a
+			// missing or failing shadow store must not be mistaken for a city
+			// with no pending nudges. The next caller retries recovery.
+			return err
+		}
 		allowRecovery = false
 	}
 }

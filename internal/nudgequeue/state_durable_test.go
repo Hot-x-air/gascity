@@ -323,6 +323,56 @@ func TestCorruptRecoveryKeepsCorruptFileUntilWriteSucceeds(t *testing.T) {
 	}
 }
 
+// A recovery hook failure leaves the corrupt queue in place for the next
+// attempt instead of committing an empty queue over it.
+func TestCorruptRecoveryHookFailureLeavesCorruptFile(t *testing.T) {
+	cityPath := t.TempDir()
+	data := seedQueue(t, cityPath, "old")
+	cut := len(data) * 6 / 10
+	torn := append(append([]byte{}, data[:cut]...), make([]byte, len(data)-cut)...)
+	if err := os.WriteFile(StatePath(cityPath), torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevRecovery := corruptRecovery.Load()
+	t.Cleanup(func() { corruptRecovery.Store(prevRecovery) })
+	boom := errors.New("shadow store unavailable")
+	SetCorruptRecovery(func(string) (*State, error) { return nil, boom })
+	captureLog(t)
+	if err := WithState(cityPath, func(s *State) error {
+		s.Pending = append(s.Pending, Item{ID: "new", Agent: "mayor"})
+		return nil
+	}); !errors.Is(err, boom) {
+		t.Fatalf("WithState error = %v, want %v", err, boom)
+	}
+	if got := quarantined(t, cityPath); len(got) != 0 {
+		t.Fatalf("quarantined while recovery hook failed: %v", got)
+	}
+	kept, err := os.ReadFile(StatePath(cityPath))
+	if err != nil || !bytes.Equal(kept, torn) {
+		t.Fatalf("corrupt state.json changed after hook failure (err %v)", err)
+	}
+	SetCorruptRecovery(func(string) (*State, error) {
+		return &State{Pending: []Item{{ID: "recovered", Agent: "mayor"}}}, nil
+	})
+	if err := WithState(cityPath, func(s *State) error {
+		s.Pending = append(s.Pending, Item{ID: "new", Agent: "mayor"})
+		return nil
+	}); err != nil {
+		t.Fatalf("retry WithState: %v", err)
+	}
+	state, err := LoadState(cityPath)
+	if err != nil {
+		t.Fatalf("LoadState after retry: %v", err)
+	}
+	got := map[string]bool{}
+	for _, item := range state.Pending {
+		got[item.ID] = true
+	}
+	if !got["recovered"] || !got["new"] || len(state.Pending) != 2 {
+		t.Fatalf("pending after retry = %+v, want recovered and new", state.Pending)
+	}
+}
+
 // A queue file that cannot be moved aside is still an error: nothing is lost.
 func TestWithState_QuarantineFailureReturnsAnError(t *testing.T) {
 	cityPath := t.TempDir()

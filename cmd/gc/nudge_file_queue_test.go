@@ -331,3 +331,44 @@ func TestRecoveryRequeuesUnpaidCommittedAck(t *testing.T) {
 		t.Fatalf("pending after recovery = %v, want n-1 (unpaid ack shadow) and n-2", nqCharItems(state.Pending))
 	}
 }
+
+// A shadow-store failure during recovery returns an error and leaves the
+// corrupt queue for a later attempt, rather than committing an empty queue.
+func TestEnqueueWithUnavailableShadowStoreLeavesCorruptQueue(t *testing.T) {
+	h := newNQCharHarness(t)
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-1", "alpha", -time.Minute, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	path := nudgequeue.StatePath(h.city)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := len(data) * 6 / 10
+	torn := append(append([]byte{}, data[:cut]...), make([]byte, len(data)-cut)...)
+	if err := os.WriteFile(path, torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.storeOff = true
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", 0, queuedNudgeOptions{})); err == nil {
+		t.Fatal("enqueue with unavailable shadow store succeeded, want recovery error")
+	}
+	if kept, err := os.ReadFile(path); err != nil || !bytes.Equal(kept, torn) {
+		t.Fatalf("corrupt state.json changed while recovery store was unavailable (err %v)", err)
+	}
+	if _, err := nudgequeue.LoadState(h.city); err == nil || !strings.Contains(err.Error(), "parse nudge queue") {
+		t.Fatalf("LoadState after failed recovery = %v, want the parse error", err)
+	}
+	h.storeOff = false
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", 0, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("retry enqueue: %v", err)
+	}
+	state := loadNudgeStateForTest(t, h.city)
+	got := map[string]bool{}
+	for _, item := range state.Pending {
+		got[item.ID] = true
+	}
+	if !got["n-1"] || !got["n-2"] || len(state.Pending) != 2 {
+		t.Fatalf("pending after retry = %v, want n-1 and n-2", nqCharItems(state.Pending))
+	}
+}
