@@ -426,6 +426,20 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, wor
 			return false, err
 		}
 	}
+	// Separate stores cannot share one transaction. Re-check the live members
+	// immediately before the graph close, after the member batch, so a member
+	// change that lands between the two batches refuses the close. The member
+	// batch already bumped same-status revisions; this second live check keeps
+	// a post-batch claim or rework from closing the subtree.
+	if verify != nil {
+		settled, _, err := verify(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !settled {
+			return false, nil
+		}
+	}
 	applied, err := applySweepGuardedBatch(ctx, graphBatcher, "workflow input sweep: retire "+rootID, closeItems, rootID)
 	if err != nil {
 		return false, err

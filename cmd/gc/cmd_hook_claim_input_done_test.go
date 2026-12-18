@@ -1395,3 +1395,48 @@ func TestWorkflowInputSweepScopeNamesDoNotCollideWithCityRig(t *testing.T) {
 		t.Fatalf("scope names = %q, %q; want city and rig:city", scopes[0].name, scopes[1].name)
 	}
 }
+
+// A member change injected between the member guard batch and the graph close
+// batch on split stores must refuse the close: the second live verify runs
+// immediately before the graph batch.
+type changeMemberAfterGuardStore struct {
+	*beads.MemStore
+	memberID string
+	once     sync.Once
+}
+
+func (s *changeMemberAfterGuardStore) ApplyGuarded(ctx context.Context, b beads.GuardedBatch) (beads.GuardedResult, error) {
+	res, err := s.MemStore.ApplyGuarded(ctx, b)
+	if err == nil && strings.Contains(b.Reason, "guard members") {
+		s.once.Do(func() {
+			_ = s.Update(s.memberID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
+		})
+	}
+	return res, err
+}
+
+func TestWorkflowInputSweepSkipsSplitStoreMemberChangeAfterGuard(t *testing.T) {
+	graphBase := beads.NewMemStore()
+	workBase := beads.NewMemStore()
+	workStore := &changeMemberAfterGuardStore{MemStore: workBase}
+	graph := beads.GraphStore{Store: graphBase}
+	work := beads.WorkStore{Store: workStore}
+	root, step, workBead := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	workStore.memberID = workBead.ID
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: work}, &report)
+	if report.Retired != 0 {
+		t.Fatalf("report = %+v, want no retirement after a member change between split-store batches", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := graphBase.Get(id)
+		if err != nil || got.Status == "closed" {
+			t.Fatalf("%s = %+v, %v; want open", id, got, err)
+		}
+	}
+	gotWork, err := workBase.Get(workBead.ID)
+	if err != nil || gotWork.Status != "in_progress" || gotWork.Assignee != "worker-1" {
+		t.Fatalf("member = %+v, %v; want the concurrent claim kept", gotWork, err)
+	}
+}
