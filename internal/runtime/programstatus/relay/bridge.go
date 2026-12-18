@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"time"
 
@@ -47,8 +48,9 @@ type Bridge struct {
 	q *inputQueue
 
 	// forwarded, when set, observes how long each output chunk took from
-	// its read returning to its forward completing (tests only).
-	forwarded func(time.Duration)
+	// its read returning to its forward completing, in wall and thread CPU
+	// time (tests only).
+	forwarded func(wall, cpu time.Duration)
 }
 
 // NewBridge starts a bridge writing the program's input to programIn.
@@ -62,6 +64,25 @@ func NewBridge(programIn io.Writer) *Bridge {
 // dropped. It is safe to call more than once.
 func (b *Bridge) Close() { b.q.close() }
 
+// forward moves one chunk to the pane, answering probes first and reporting
+// wall and thread CPU time to forwarded. The goroutine stays on one OS thread
+// so the CPU clock is meaningful; CPU time excludes scheduler delay, so load
+// on a shared CI runner cannot fail the relay's budget on its own.
+func (b *Bridge) forward(chunk []byte, m *programstatus.ProbeMatcher, termOut io.Writer) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	wallStart := time.Now()
+	cpuStart := threadCPUTime()
+	if probes := m.Feed(chunk); probes > 0 {
+		b.q.pushReplies(probes)
+	}
+	if _, werr := termOut.Write(chunk); werr != nil {
+		return fmt.Errorf("%w: %w", ErrTerminalGone, werr)
+	}
+	b.forwarded(time.Since(wallStart), threadCPUTime()-cpuStart)
+	return nil
+}
+
 // Output copies the program's output to termOut verbatim until programOut
 // ends, queueing [ProbeReply] into the program's input ahead of forwarding
 // each chunk that completes a probe. It returns nil at programOut's EOF, an
@@ -73,15 +94,17 @@ func (b *Bridge) Output(programOut io.Reader, termOut io.Writer) error {
 	for {
 		n, err := programOut.Read(buf)
 		if n > 0 {
-			start := time.Now()
-			if probes := m.Feed(buf[:n]); probes > 0 {
-				b.q.pushReplies(probes)
-			}
-			if _, werr := termOut.Write(buf[:n]); werr != nil {
-				return fmt.Errorf("%w: %w", ErrTerminalGone, werr)
-			}
 			if b.forwarded != nil {
-				b.forwarded(time.Since(start))
+				if ferr := b.forward(buf[:n], &m, termOut); ferr != nil {
+					return ferr
+				}
+			} else {
+				if probes := m.Feed(buf[:n]); probes > 0 {
+					b.q.pushReplies(probes)
+				}
+				if _, werr := termOut.Write(buf[:n]); werr != nil {
+					return fmt.Errorf("%w: %w", ErrTerminalGone, werr)
+				}
 			}
 		}
 		if err != nil {
