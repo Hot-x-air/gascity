@@ -11,8 +11,11 @@ name: fork-verify
 # the Go + Dolt + native-dependency setup is not re-solved here.
 
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: ["feat/**", "fix/**"]
+    branches: ["feat/**", "fix/**", main]
   workflow_dispatch:
 
 permissions:
