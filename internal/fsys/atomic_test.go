@@ -442,6 +442,13 @@ func TestWriteFileAtomicDurable_DirectorySyncFailureIsReported(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want %v", err, boom)
 	}
+	var committed *fsys.CommittedWriteError
+	if !errors.As(err, &committed) {
+		t.Fatalf("err = %T %v, want *fsys.CommittedWriteError", err, err)
+	}
+	if committed.Path != "/d" {
+		t.Errorf("CommittedWriteError.Path = %q, want /d", committed.Path)
+	}
 	if string(f.Files["/d/x"]) != "new" {
 		t.Errorf("content = %q: the rename already happened", f.Files["/d/x"])
 	}

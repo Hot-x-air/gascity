@@ -36,6 +36,7 @@ go_test(
     deps = [
         "//internal/beads",
         "//internal/beads/beadstest",
+        "//internal/fsys",
         "//internal/platform/filelock",
         "//internal/testenv",
     ],

@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/storebinding"
 	"github.com/gastownhall/gascity/internal/storebinding/storebindingtest"
 )
@@ -126,5 +131,96 @@ func TestFileNudgeQueueZeroStoreRollbackPaysAndWithdrawOpensNoStore(t *testing.T
 	}
 	if len(pending) != 0 || len(inFlight) != 0 || len(dead) != 1 || dead[0].ID != roll.ID {
 		t.Errorf("queue after retire: pending=%d in-flight=%d dead=%v, want only n-roll dead", len(pending), len(inFlight), dead)
+	}
+}
+
+// A directory sync failure after the rename commits the queue: the shadow bead
+// stays, the warning is reported, and the wake still happens.
+func TestEnqueueDirectorySyncFailureKeepsShadowAndWarns(t *testing.T) {
+	h := newNQCharHarness(t)
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-1", "alpha", -time.Minute, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("first enqueue: %v", err)
+	}
+	dir := filepath.Dir(nudgequeue.StatePath(h.city))
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if f, err := os.Open(dir); err == nil {
+		_ = f.Close()
+		t.Skip("directory permissions are not enforced here (root)")
+	}
+	h.warnings.Reset()
+	pings := h.pings
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", -time.Second, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("enqueue with unconfirmed directory sync: %v", err)
+	}
+	if !strings.Contains(h.warnings.String(), "directory sync failed") {
+		t.Errorf("warnings = %q, want the directory sync warning", h.warnings.String())
+	}
+	if h.pings != pings+1 {
+		t.Errorf("wake pings = %d, want %d", h.pings, pings+1)
+	}
+	if _, ok, err := nudgeFrontDoor(h.shadow()).Find("n-2"); err != nil || !ok {
+		t.Errorf("shadow n-2: ok=%v err=%v, want the shadow kept open", ok, err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state := loadNudgeStateForTest(t, h.city)
+	got := map[string]bool{}
+	for _, item := range state.Pending {
+		got[item.ID] = true
+	}
+	if !got["n-1"] || !got["n-2"] || len(state.Pending) != 2 {
+		t.Fatalf("pending = %v, want n-1 and n-2", nqCharItems(state.Pending))
+	}
+}
+
+// A corrupt queue is quarantined and its pending items are rebuilt from the
+// open shadow beads, with no bead-store call under the queue lock.
+func TestEnqueueRecoversCorruptQueueFromOpenShadows(t *testing.T) {
+	h := newNQCharHarness(t)
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-1", "alpha", -time.Minute, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	path := nudgequeue.StatePath(h.city)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := len(data) * 6 / 10
+	torn := append(append([]byte{}, data[:cut]...), make([]byte, len(data)-cut)...)
+	if err := os.WriteFile(path, torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.underLock = nil
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), h.item("n-2", "alpha", -time.Second, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("enqueue on corrupt queue: %v", err)
+	}
+	if len(h.underLock) != 0 {
+		t.Fatalf("bead-store work while the queue lock was held: %v", h.underLock)
+	}
+	matches, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("quarantined = %v, %v; want one file", matches, err)
+	}
+	kept, err := os.ReadFile(matches[0])
+	if err != nil || !bytes.Equal(kept, torn) {
+		t.Errorf("quarantined bytes differ from the corrupt file (err %v)", err)
+	}
+	state := loadNudgeStateForTest(t, h.city)
+	got := map[string]bool{}
+	for _, item := range state.Pending {
+		got[item.ID] = true
+		if item.BeadID == "" || item.Message == "" {
+			t.Errorf("recovered item %s lost its shadow fields: %+v", item.ID, item)
+		}
+	}
+	if !got["n-1"] || !got["n-2"] || len(state.Pending) != 2 {
+		t.Fatalf("pending after recovery = %v, want n-1 and n-2", nqCharItems(state.Pending))
+	}
+	for _, id := range []string{"n-1", "n-2"} {
+		requireShadowStateForTest(t, h, id, "queued")
 	}
 }

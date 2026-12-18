@@ -243,6 +243,37 @@ func TestQuarantine_KeepsDistinctFilesAndPrunesTheOldest(t *testing.T) {
 	}
 }
 
+// Recovery rebuilds pending items from open shadows, keeping the delivery
+// fields the shadow carries and skipping closed, terminal and unnamed beads.
+func TestItemsFromOpenShadowsRebuildsPending(t *testing.T) {
+	created := time.Unix(1_800_000_000, 0).UTC()
+	deliver := created.Add(time.Minute)
+	expires := created.Add(time.Hour)
+	ref := &Reference{Kind: "bead", ID: "b-1"}
+	got := ItemsFromOpenShadows([]NudgeShadow{
+		{
+			ID: "n-1", BeadID: "gc-1", Open: true, State: "queued",
+			Agent: "mayor", SessionID: "s-1", ContinuationEpoch: "e-1",
+			Source: SourceSubmit, Message: "hello", Reference: ref,
+			CreatedAt: created, DeliverAfter: deliver, ExpiresAt: expires,
+		},
+		{ID: "closed", BeadID: "gc-2", Open: false, State: "queued"},
+		{ID: "terminal", BeadID: "gc-3", Open: true, State: "injected"},
+		{ID: "", BeadID: "gc-4", Open: true, State: "queued"},
+	})
+	if len(got) != 1 {
+		t.Fatalf("recovered %d items, want 1: %+v", len(got), got)
+	}
+	item := got[0]
+	if item.ID != "n-1" || item.BeadID != "gc-1" || item.Agent != "mayor" ||
+		item.SessionID != "s-1" || item.ContinuationEpoch != "e-1" ||
+		item.Source != SourceSubmit || item.Message != "hello" || item.Reference == nil ||
+		item.Reference.Kind != "bead" || item.Reference.ID != "b-1" ||
+		!item.DeliverAfter.Equal(deliver) || !item.ExpiresAt.Equal(expires) {
+		t.Fatalf("recovered item = %+v", item)
+	}
+}
+
 // A queue file that cannot be moved aside is still an error: nothing is lost.
 func TestWithState_QuarantineFailureReturnsAnError(t *testing.T) {
 	cityPath := t.TempDir()

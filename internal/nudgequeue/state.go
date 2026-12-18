@@ -169,6 +169,42 @@ func SortState(state *State) {
 	})
 }
 
+// ItemsFromOpenShadows rebuilds pending queue items from open nudge shadow
+// beads after the queue file was damaged. The shadow carries identity, agent,
+// session/epoch fence, source, message, reference and delivery times, so
+// pending nudges survive; it does not carry Attempts, DeliveryBatch,
+// LastAttemptAt, LastError, ClaimedAt, LeaseUntil, DeadAt, the dead/retired
+// history or DispatchSkips, which reset. An open shadow whose item was in
+// flight returns to pending, so recovery is at-least-once.
+func ItemsFromOpenShadows(shadows []NudgeShadow) []Item {
+	byID := make(map[string]Item, len(shadows))
+	for _, shadow := range shadows {
+		if !shadow.Open || shadow.ID == "" || IsTerminalState(shadow.State) {
+			continue
+		}
+		byID[shadow.ID] = Item{
+			ID:                shadow.ID,
+			BeadID:            shadow.BeadID,
+			Agent:             shadow.Agent,
+			SessionID:         shadow.SessionID,
+			ContinuationEpoch: shadow.ContinuationEpoch,
+			Source:            shadow.Source,
+			Message:           shadow.Message,
+			Reference:         shadow.Reference,
+			CreatedAt:         shadow.CreatedAt,
+			DeliverAfter:      shadow.DeliverAfter,
+			ExpiresAt:         shadow.ExpiresAt,
+		}
+	}
+	items := make([]Item, 0, len(byID))
+	for _, item := range byID {
+		items = append(items, item)
+	}
+	state := State{Pending: items}
+	SortState(&state)
+	return state.Pending
+}
+
 func debtTime(item Item) time.Time {
 	if item.Shadow == nil {
 		return time.Time{}
@@ -297,7 +333,50 @@ const nudgeQueueLockPollInterval = 10 * time.Millisecond
 // the in-memory State and returns, with no bead-store call, store open,
 // config load, census, socket or subprocess (ga-fsp5w9). A hold whose fn
 // leaves the state's bytes unchanged writes nothing.
-func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(*State) error) (err error) {
+var errCorruptQueueNeedsRecovery = errors.New("nudge queue is corrupt; recovery outside the lock is needed")
+
+// corruptRecovery rebuilds a State from the shadow bead store for a corrupt
+// queue file. It is installed by cmd/gc and runs outside the queue lock (so it
+// may read the bead store) before quarantine and the write retry.
+var corruptRecovery atomic.Pointer[func(string) (*State, error)]
+
+// SetCorruptRecovery installs fn as the rebuild hook for a corrupt queue file,
+// or removes it when fn is nil. Nothing calls fn while the queue lock is held.
+func SetCorruptRecovery(fn func(string) (*State, error)) {
+	if fn == nil {
+		corruptRecovery.Store(nil)
+		return
+	}
+	corruptRecovery.Store(&fn)
+}
+
+func recoverCorruptState(cityPath string) *State {
+	hook := corruptRecovery.Load()
+	if hook == nil {
+		return nil
+	}
+	state, err := (*hook)(cityPath)
+	if err != nil {
+		log.Printf("nudgequeue: warning: could not rebuild %s from open shadow beads: %v", StatePath(cityPath), err)
+		return nil
+	}
+	return state
+}
+
+func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(*State) error) error {
+	var recovered *State
+	allowRecovery := true
+	for {
+		err := withStateBoundedOnce(cityPath, verb, waitTimeout, allowRecovery, recovered, fn)
+		if !errors.Is(err, errCorruptQueueNeedsRecovery) {
+			return err
+		}
+		recovered = recoverCorruptState(cityPath)
+		allowRecovery = false
+	}
+}
+
+func withStateBoundedOnce(cityPath, verb string, waitTimeout time.Duration, allowRecovery bool, recovered *State, fn func(*State) error) (err error) {
 	start := time.Now()
 	unlock, err := lockState(cityPath, waitTimeout)
 	if err != nil {
@@ -325,11 +404,23 @@ func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(
 			return err
 		}
 		// An unreadable queue file would refuse every nudge until a human
-		// edited it (gc-k0e8rb). Keep the bytes aside, start empty and say so.
+		// edited it (gc-k0e8rb). Rebuild from open shadows outside the lock
+		// first, then quarantine the bytes and start from the recovered items
+		// (or empty when the store is unavailable).
+		if allowRecovery && corruptRecovery.Load() != nil {
+			return errCorruptQueueNeedsRecovery
+		}
 		if err := quarantineCorruptState(cityPath, corrupt); err != nil {
 			return err
 		}
-		state, before = State{}, nil
+		if recovered != nil {
+			log.Printf("nudgequeue: recovered %d pending nudge(s) from open gc:nudge shadow beads after quarantining %s", len(recovered.Pending), StatePath(cityPath))
+			state = *recovered
+		} else {
+			log.Printf("nudgequeue: starting an empty queue after quarantining %s; pending nudges in that file are not delivered automatically", StatePath(cityPath))
+			state = State{}
+		}
+		before = nil
 	}
 	if err := fn(&state); err != nil {
 		return err
@@ -508,11 +599,12 @@ func loadStateBytes(cityPath string) (State, []byte, error) {
 const maxQuarantinedStates = 5
 
 // quarantineCorruptState moves the unreadable queue file aside as
-// state.json.corrupt-<UTC time> so its bytes stay available for recovery by
-// hand, logs the loss, and leaves the path free for an empty queue. The queue
-// lock is held. The shadow beads do not carry the queue-only fields (message,
-// delivery times), so the queue cannot be rebuilt from them and the pending
-// items in the file are lost to automatic delivery.
+// state.json.corrupt-<UTC time> so its bytes stay available for inspection and
+// leaves the path free. The queue lock is held. With the cmd/gc recovery hook
+// the caller rebuilds pending items from open gc:nudge shadow beads outside
+// the lock (ItemsFromOpenShadows) and writes them back; without the hook the
+// queue starts empty and logs that pending nudges are not delivered
+// automatically.
 func quarantineCorruptState(cityPath string, corrupt *corruptStateError) error {
 	path := StatePath(cityPath)
 	stamp := time.Now().UTC().Format("20060102T150405.000000000Z") // nanoseconds: names sort by age
@@ -533,7 +625,7 @@ func quarantineCorruptState(cityPath string, corrupt *corruptStateError) error {
 	if err := (fsys.OSFS{}).SyncDir(filepath.Dir(path)); err != nil {
 		log.Printf("nudgequeue: syncing directory after quarantining %s: %v", dest, err)
 	}
-	log.Printf("nudgequeue: ERROR queue file %s was unreadable (%v, %d bytes); moved to %s and started an empty queue. Pending nudges in that file are not delivered automatically",
+	log.Printf("nudgequeue: ERROR queue file %s was unreadable (%v, %d bytes); moved to %s",
 		path, corrupt.err, size, dest)
 	pruneQuarantinedStates(path)
 	return nil

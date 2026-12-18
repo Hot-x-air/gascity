@@ -35,11 +35,29 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 // that cannot force data to stable storage (it does not implement [Syncer]).
 var ErrSyncUnsupported = errors.New("filesystem cannot sync to stable storage")
 
+// CommittedWriteError reports that WriteFileAtomicDurable renamed the new
+// content into place, then failed to sync its parent directory. Readers see
+// the new content, but the rename may not survive an unclean stop, so callers
+// must not treat this as "nothing was written" and roll back side effects.
+type CommittedWriteError struct {
+	Path string
+	Err  error
+}
+
+// Error reports the directory sync failure and the directory involved.
+func (e *CommittedWriteError) Error() string {
+	return fmt.Sprintf("syncing directory of %s: %v", e.Path, e.Err)
+}
+
+// Unwrap returns the directory sync error.
+func (e *CommittedWriteError) Unwrap() error { return e.Err }
+
 // WriteFileAtomicDurable is [WriteFileAtomic] that survives an unclean stop:
 // it syncs the temp file before the rename, so the new name never points at
 // unwritten blocks, and syncs the parent directory after it, so the rename
 // itself is on stable storage. A failure after the rename (the directory
-// sync) is returned, but the new content is already in place.
+// sync) is returned as a [*CommittedWriteError], and the new content is
+// already in place.
 //
 // It returns [ErrSyncUnsupported], without writing, when fs is not a [Syncer].
 func WriteFileAtomicDurable(fs FS, path string, data []byte, perm os.FileMode) error {
@@ -76,8 +94,9 @@ func writeFileAtomic(fs FS, path string, data []byte, perm os.FileMode, durable 
 		return fmt.Errorf("renaming temp file: %w", err)
 	}
 	if durable {
-		if err := syncer.SyncDir(filepath.Dir(path)); err != nil {
-			return fmt.Errorf("syncing directory of %s: %w", path, err)
+		dir := filepath.Dir(path)
+		if err := syncer.SyncDir(dir); err != nil {
+			return &CommittedWriteError{Path: dir, Err: err}
 		}
 	}
 	sweepDeadAtomicOrphans(fs, path)
