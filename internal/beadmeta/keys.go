@@ -244,10 +244,15 @@ const (
 	Graphv2RootKeyMetadataKey            = "gc.graphv2_root_key"
 	IdempotencyKeyMetadataKey            = "gc.idempotency_key"
 	InputConvoyIDMetadataKey             = "gc.input_convoy_id"
-	InstantiatingMetadataKey             = "gc.instantiating"
-	IterationMetadataKey                 = "gc.iteration"
-	ItemRootKeyMetadataKey               = "gc.item_root_key"
-	KindMetadataKey                      = "gc.kind"
+	// InputSettleKeyMetadataKey and InputSettleValueMetadataKey declare a
+	// workflow root's input-member settlement rule: an unassigned tracked
+	// member whose metadata[key] equals value has left the workflow's lane.
+	InputSettleKeyMetadataKey   = "gc.input_settle_key"
+	InputSettleValueMetadataKey = "gc.input_settle_value"
+	InstantiatingMetadataKey    = "gc.instantiating"
+	IterationMetadataKey        = "gc.iteration"
+	ItemRootKeyMetadataKey      = "gc.item_root_key"
+	KindMetadataKey             = "gc.kind"
 	// CompletionFactsConvergedMetadataKey stamps a graph.v2 workflow root whose
 	// completion facts the completions backstop has fully reconciled: the root
 	// is closed, every listed step is closed, and every emittable fact is in
@@ -710,6 +715,8 @@ var KnownMetadataKeys = []string{
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
+	InputSettleKeyMetadataKey,
+	InputSettleValueMetadataKey,
 	InstantiatingMetadataKey,
 	IterationMetadataKey,
 	ItemRootKeyMetadataKey,

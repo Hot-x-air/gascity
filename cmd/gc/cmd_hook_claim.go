@@ -2835,8 +2835,8 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 // gc.input_settle_key and gc.input_settle_value in its metadata and compile
 // copies them onto the root. Drain item roots never inherit the rule.
 const (
-	workflowInputSettleKeyMetadataKey   = "gc.input_settle_key"
-	workflowInputSettleValueMetadataKey = "gc.input_settle_value"
+	workflowInputSettleKeyMetadataKey   = beadmeta.InputSettleKeyMetadataKey
+	workflowInputSettleValueMetadataKey = beadmeta.InputSettleValueMetadataKey
 )
 
 // workflowInputSettleRule returns the settlement rule root declares, or two
