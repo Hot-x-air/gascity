@@ -1277,3 +1277,68 @@ func TestWorkflowInputSweepSkipsOversizedSubtreeOnce(t *testing.T) {
 		t.Fatalf("oversized notice count = %d, want 1; log=%q", got, logs.String())
 	}
 }
+
+// A member claim after the sweep's candidate check is caught by the live
+// recheck inside the guarded close path, leaving root and step open.
+type claimMemberOnStepListStore struct {
+	*beads.MemStore
+	memberID string
+	once     sync.Once
+}
+
+func (s *claimMemberOnStepListStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Metadata[beadmeta.RootBeadIDMetadataKey] != "" && q.IncludeClosed {
+		s.once.Do(func() {
+			_ = s.Update(s.memberID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
+		})
+	}
+	return s.MemStore.List(q)
+}
+
+func TestWorkflowInputSweepSkipsMemberClaimBeforeClose(t *testing.T) {
+	base := beads.NewMemStore()
+	store := &claimMemberOnStepListStore{MemStore: base}
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	root, step, workBead := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	store.memberID = workBead.ID
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+	if report.Retired != 0 {
+		t.Fatalf("report = %+v, want no retirement after the member was claimed", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := base.Get(id)
+		if err != nil || got.Status == "closed" {
+			t.Fatalf("%s = %+v, %v; want open", id, got, err)
+		}
+	}
+	gotWork, err := base.Get(workBead.ID)
+	if err != nil || gotWork.Status != "in_progress" || gotWork.Assignee != "worker-1" {
+		t.Fatalf("member = %+v, %v; want the concurrent claim kept", gotWork, err)
+	}
+}
+
+// A live root assignee keeps the workflow open even when its steps are idle.
+func TestWorkflowInputSweepSkipsAssignedRoot(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	root, step, _ := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	if err := store.Update(root.ID, beads.UpdateOpts{Assignee: strPtr("root-owner")}); err != nil {
+		t.Fatalf("assign root: %v", err)
+	}
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+	if report.Retired != 0 {
+		t.Fatalf("report = %+v, want no retirement while the root is assigned", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := store.Get(id)
+		if err != nil || got.Status == "closed" {
+			t.Fatalf("%s = %+v, %v; want open", id, got, err)
+		}
+	}
+}

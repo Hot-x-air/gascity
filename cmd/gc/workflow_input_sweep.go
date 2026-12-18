@@ -24,14 +24,15 @@ import (
 // keeps its root open and counts as an in-flight workflow for dispatch-ready.
 //
 // The sweep is housekeeping: it runs off the controller tick on its own
-// goroutine, checks the same predicate the claim path uses
-// (workflowInputMembersSettled, through workflowInputDoneOver), and retires
-// settled roots with the same skipped disposition. It reads live and closes
-// the whole subtree with one guarded batch at the live revisions it checked,
-// so a claim landing between the check and the close refuses the whole batch
-// instead of producing a half-closed workflow. A store without guarded batches
-// is left open. It never purges input (prove is nil) and leaves genuinely
-// waiting or live-owned work alone.
+// goroutine, checks the input settlement predicate with handoff disabled
+// because it has no claiming seat identity (so assigned members wait), and
+// retires settled roots with the same skipped disposition. It reads live,
+// rechecks the root and members immediately before the close, and closes the
+// whole subtree with one guarded batch at the live revisions it checked, so a
+// claim landing before the close refuses the whole batch instead of producing
+// a half-closed workflow. A store without guarded batches is left open. It
+// never purges input (prove is nil) and leaves genuinely waiting or live-owned
+// work alone.
 const (
 	workflowInputSweepInterval = time.Minute
 	workflowInputSweepBudget   = 60 * time.Second
@@ -168,6 +169,17 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 	members := func(convoyID string) ([]beads.Bead, error) {
 		return convoy.MembersVia(workLive, convoyID, true)
 	}
+	presentRoots := make(map[string]bool, len(roots))
+	for _, root := range roots {
+		presentRoots[root.ID] = true
+	}
+	defer func() {
+		for id, scopeName := range cr.workflowInputSweepNoticed {
+			if scopeName == scope.name && !presentRoots[id] {
+				delete(cr.workflowInputSweepNoticed, id)
+			}
+		}
+	}()
 	for _, root := range roots {
 		if root.ID <= afterRoot {
 			continue
@@ -212,7 +224,20 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 		if verdict.State != workflowInputComplete {
 			continue
 		}
-		retired, err := retireSweepWorkflowSubtree(ctx, scope.graph, root.ID)
+		retired, err := retireSweepWorkflowSubtree(ctx, scope.graph, root.ID, func(ctx context.Context) (bool, error) {
+			recheck, err := graphLive.Get(root.ID)
+			if err != nil {
+				return false, fmt.Errorf("rechecking workflow root %s: %w", root.ID, err)
+			}
+			if convoy.IsTerminalStatus(recheck.Status) || !sourceworkflow.IsWorkflowRoot(recheck) || workflowRootIDForInputCheck(recheck) != recheck.ID {
+				return false, nil
+			}
+			verdict, err := workflowInputDoneOver(ctx, graphLive, workLive, nil, members, recheck, nil, nil, false)
+			if err != nil {
+				return false, err
+			}
+			return verdict.State == workflowInputComplete, nil
+		})
 		if err != nil {
 			if errors.Is(err, errWorkflowInputSweepTooLarge) {
 				cr.noteWorkflowInputSweepOversized(scope.name, root.ID, err)
@@ -224,8 +249,8 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 			}
 			continue
 		}
-		delete(cr.workflowInputSweepNoticed, root.ID)
 		if retired {
+			delete(cr.workflowInputSweepNoticed, root.ID)
 			report.Retired++
 		}
 	}
@@ -267,24 +292,26 @@ func listWorkflowInputSweepRoots(graphLive beads.LiveReader) ([]beads.Bead, erro
 // pass neither fails on it every minute nor hides the limit.
 func (cr *CityRuntime) noteWorkflowInputSweepOversized(scopeName, rootID string, err error) {
 	if cr.workflowInputSweepNoticed == nil {
-		cr.workflowInputSweepNoticed = make(map[string]bool)
+		cr.workflowInputSweepNoticed = make(map[string]string)
 	}
-	if cr.workflowInputSweepNoticed[rootID] {
+	if _, noticed := cr.workflowInputSweepNoticed[rootID]; noticed {
 		return
 	}
-	cr.workflowInputSweepNoticed[rootID] = true
+	cr.workflowInputSweepNoticed[rootID] = scopeName
 	if cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): skipping %s until a claim retires it: %v\n", cr.logPrefix, scopeName, rootID, err) //nolint:errcheck // best-effort stderr
 	}
 }
 
 // retireSweepWorkflowSubtree retires rootID and its non-terminal steps only
-// when every one is still unowned and not in_progress, applying one guarded
-// batch with each row's live revision. A claim or ownership change landing
-// before the batch refuses the whole batch, so no step is closed on its own
-// while the root stays open. A store that cannot apply guarded batches leaves
-// the subtree open.
-func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, rootID string) (bool, error) {
+// when every step is unowned and not in_progress and the root has no assignee
+// (an unassigned in_progress root is the idle graph.v2 launch state). It runs
+// verify, which rechecks the root and input members live, immediately before
+// applying one guarded batch at each row's live revision. A claim or ownership
+// change landing before the batch refuses the whole batch, so no step is
+// closed on its own while the root stays open. A store that cannot apply
+// guarded batches leaves the subtree open.
+func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, rootID string, verify func(context.Context) (bool, error)) (bool, error) {
 	live := beads.HandlesFor(graph).Live
 	batcher, ok := beads.GuardedBatcherFor(graph)
 	if !ok {
@@ -322,6 +349,15 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 		return false, nil
 	}
 	toClose = append(toClose, root)
+	if verify != nil {
+		settled, err := verify(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !settled {
+			return false, nil
+		}
+	}
 	if len(toClose) > beads.MaxGuardedItems {
 		return false, fmt.Errorf("%w: %s has %d open beads, limit %d", errWorkflowInputSweepTooLarge, rootID, len(toClose), beads.MaxGuardedItems)
 	}
