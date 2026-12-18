@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -406,9 +407,10 @@ func TestWorkflowInputDoneKeepsStepWhenBuiltBeadReturnsForRework(t *testing.T) {
 	}
 }
 
-// The member-state rules apply to an unassigned member of the builder workflow
-// only: blocked and held members wait, assigned members follow the handoff rule,
-// and a non-builder workflow keeps a built member waiting.
+// The member-state rules apply to an unassigned member when the root declares
+// the settlement rule: blocked and held members wait even when their metadata
+// matches the rule, assigned members follow the handoff rule, and a workflow
+// without the rule keeps a built member waiting.
 func settleKey(enabled bool) string {
 	if enabled {
 		return "stage"
@@ -431,12 +433,13 @@ func TestWorkflowInputMembersSettledBuilderStates(t *testing.T) {
 		builder bool
 		want    bool
 	}{
-		{"built unassigned builder", beads.Bead{Status: "open", Metadata: built}, true, true},
-		{"built unassigned non-builder", beads.Bead{Status: "open", Metadata: built}, false, false},
-		{"blocked status waits", beads.Bead{Status: "blocked"}, true, false},
-		{"blocked source status waits", beads.Bead{Status: "open", SourceStatus: "blocked"}, true, false},
-		{"hold:mayor waits", beads.Bead{Status: "open", Labels: []string{beadmeta.HoldMayorLabel}}, true, false},
-		{"hold:external waits", beads.Bead{Status: "open", Labels: []string{beadmeta.HoldExternalLabel}}, true, false},
+		{"built unassigned with rule", beads.Bead{Status: "open", Metadata: built}, true, true},
+		{"built unassigned without rule", beads.Bead{Status: "open", Metadata: built}, false, false},
+		{"blocked status waits even when settled metadata is present", beads.Bead{Status: "blocked", Metadata: built}, true, false},
+		{"blocked source status waits even when settled metadata is present", beads.Bead{Status: "open", SourceStatus: "blocked", Metadata: built}, true, false},
+		{"hold:mayor waits even when settled metadata is present", beads.Bead{Status: "open", Labels: []string{beadmeta.HoldMayorLabel}, Metadata: built}, true, false},
+		{"hold:external waits even when settled metadata is present", beads.Bead{Status: "open", Labels: []string{beadmeta.HoldExternalLabel}, Metadata: built}, true, false},
+		{"blocked assigned to another lane waits", beads.Bead{Status: "blocked", Assignee: "worker-2", Metadata: built}, true, false},
 		{"built assigned to us", beads.Bead{Status: "open", Assignee: "worker-1", Metadata: built}, true, false},
 		{"built assigned to another lane", beads.Bead{Status: "open", Assignee: "worker-2", Metadata: built}, true, true},
 		{"blocked assigned to us", beads.Bead{Status: "blocked", Assignee: "worker-1"}, true, false},
@@ -470,15 +473,15 @@ func TestWorkflowInputMembersSettledNilIdentityUsesWorkflowSeats(t *testing.T) {
 	}
 }
 
-// A built member of a non-builder formula or of a drain item root keeps its
-// workflow open: only the mol-do-work builder workflow owns stage=built.
+// A workflow without a declared settlement rule and a drain item root carrying
+// inherited settlement metadata both keep a built member waiting.
 func TestWorkflowInputDoneLeavesNonBuilderAndDrainBuiltMembersPending(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		update beads.UpdateOpts
 	}{
-		{"non-builder formula", beads.UpdateOpts{Metadata: map[string]string{beadmeta.FormulaNameMetadataKey: "some-other-formula", workflowInputSettleKeyMetadataKey: "", workflowInputSettleValueMetadataKey: ""}}},
-		{"drain item root", beads.UpdateOpts{Metadata: map[string]string{beadmeta.DrainControlIDMetadataKey: "drain-control-1", workflowInputSettleKeyMetadataKey: "", workflowInputSettleValueMetadataKey: ""}}},
+		{"no settlement rule", beads.UpdateOpts{Metadata: map[string]string{beadmeta.FormulaNameMetadataKey: "some-other-formula", workflowInputSettleKeyMetadataKey: "", workflowInputSettleValueMetadataKey: ""}}},
+		{"drain item root inherits rule", beads.UpdateOpts{Metadata: map[string]string{beadmeta.DrainControlIDMetadataKey: "drain-control-1"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, root, _ := seedDoneWorkflow(t, "open")
@@ -1033,5 +1036,164 @@ func TestWorkflowInputSweepQuiescentAndCanceled(t *testing.T) {
 		if err != nil || got.Status == "closed" {
 			t.Fatalf("%s = %+v, %v; want open", id, got, err)
 		}
+	}
+}
+
+// A later claim winning the guarded close batch refuses the whole batch, so
+// earlier steps already read as idle stay open and the workflow is not left
+// half closed.
+type claimOnGuardedBatchStore struct {
+	*beads.MemStore
+	claimID string
+	once    sync.Once
+}
+
+func (s *claimOnGuardedBatchStore) ApplyGuarded(ctx context.Context, b beads.GuardedBatch) (beads.GuardedResult, error) {
+	s.once.Do(func() {
+		_ = s.Update(s.claimID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
+	})
+	return s.MemStore.ApplyGuarded(ctx, b)
+}
+
+func TestWorkflowInputSweepDoesNotPartiallyCloseSubtree(t *testing.T) {
+	base := beads.NewMemStore()
+	store := &claimOnGuardedBatchStore{MemStore: base}
+	graph := beads.GraphStore{Store: store}
+	work := beads.WorkStore{Store: store}
+	root, firstStep, _ := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "the work", Metadata: map[string]string{"stage": "built"}})
+	secondStep, err := graph.Create(beads.Bead{Title: "Later step", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:        root.ID,
+		beadmeta.ContinuationGroupMetadataKey: "pool-workflow",
+		beadmeta.RoutedToMetadataKey:          "rig/worker",
+	}})
+	if err != nil {
+		t.Fatalf("create second step: %v", err)
+	}
+	store.claimID = secondStep.ID
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: work}, &report)
+	if report.Retired != 0 {
+		t.Fatalf("report = %+v, want no retirement when the batch loses a revision race", report)
+	}
+	for _, id := range []string{root.ID, firstStep.ID} {
+		got, err := base.Get(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Status == "closed" {
+			t.Fatalf("%s was closed while another step was claimed; subtree closed partially", id)
+		}
+	}
+	gotSecond, err := base.Get(secondStep.ID)
+	if err != nil || gotSecond.Status != "in_progress" || gotSecond.Assignee != "worker-1" {
+		t.Fatalf("second step = %+v, %v; want the concurrent claim kept", gotSecond, err)
+	}
+}
+
+// A shared graph paired with a rig work store is its own sweep scope, so
+// settled roots whose input convoy lives in that rig store are retired.
+func TestWorkflowInputSweepScopesKeepRigWorkPairingOnSharedGraph(t *testing.T) {
+	c := newGateLaneCity(t, "myrig")
+	stores := c.cr.cityStores()
+	graph := stores.Graph()
+	rigWork, ok := stores.Rig("myrig")
+	if !ok {
+		t.Fatal("myrig work store not found")
+	}
+	scopes := c.cr.workflowInputSweepScopes()
+	if len(scopes) != 2 {
+		t.Fatalf("scopes = %d (%+v), want city and myrig", len(scopes), scopes)
+	}
+	if !beads.SameStore(scopes[0].graph, scopes[1].graph) || beads.SameStore(scopes[0].work, scopes[1].work) {
+		t.Fatalf("scope pair = %+v, want shared graph with distinct work stores", scopes)
+	}
+	root, rootStep, _ := seedSplitWorkflow(t, graph, rigWork, beads.Bead{Title: "rig work", Metadata: map[string]string{"stage": "built"}})
+	report := c.cr.retireSettledInputWorkflows(context.Background())
+	if report.Retired != 1 || report.Failed != 0 {
+		t.Fatalf("report = %+v, want the rig workflow retired", report)
+	}
+	for _, id := range []string{root.ID, rootStep.ID} {
+		got, err := graph.Get(id)
+		if err != nil || got.Status != "closed" {
+			t.Fatalf("rig workflow %s = %+v, %v; want closed", id, got, err)
+		}
+	}
+}
+
+// A root marked only by gc.formula_contract=graph.v2 (no gc.kind=workflow) is
+// still listed and retired by the sweep.
+func TestWorkflowInputSweepRetiresGraphV2OnlyRoot(t *testing.T) {
+	store := beads.NewMemStore()
+	work, err := store.Create(beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, conv.ID, work.ID); err != nil {
+		t.Fatal(err)
+	}
+	root, err := store.Create(beads.Bead{Title: "graph v2 root", Metadata: map[string]string{
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+		workflowInputSettleKeyMetadataKey:   "stage",
+		workflowInputSettleValueMetadataKey: "built",
+		beadmeta.InputConvoyIDMetadataKey:   conv.ID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err := store.Create(beads.Bead{Title: "step", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+	if report.Retired != 1 || report.Failed != 0 {
+		t.Fatalf("report = %+v, want the graph.v2-only root retired", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := store.Get(id)
+		if err != nil || got.Status != "closed" || got.Metadata["close_reason"] != workflowInputSweepReason {
+			t.Fatalf("%s = status %q reason %q, want closed with sweep reason", id, got.Status, got.Metadata["close_reason"])
+		}
+	}
+}
+
+// A resumed pass starting after a root ID skips earlier roots and reaches the
+// later ones, so budget expiry cannot starve the tail of a scope forever.
+func TestWorkflowInputSweepResumesAfterCursor(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	roots := make([]beads.Bead, 0, 2)
+	for i := 0; i < 2; i++ {
+		root, _, _ := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+		roots = append(roots, root)
+	}
+	sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	if completed := cr.retireSettledInputWorkflowsInScopeAfter(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report, roots[0].ID); !completed {
+		t.Fatal("scope scan did not complete")
+	}
+	if report.Scanned != 1 || report.Retired != 1 {
+		t.Fatalf("report = %+v, want only the later root scanned and retired", report)
+	}
+	first, err := store.Get(roots[0].ID)
+	if err != nil || first.Status == "closed" {
+		t.Fatalf("earlier root = %+v, %v; want skipped by cursor and open", first, err)
+	}
+	second, err := store.Get(roots[1].ID)
+	if err != nil || second.Status != "closed" {
+		t.Fatalf("later root = %+v, %v; want closed", second, err)
+	}
+	if cr.workflowInputSweepPos.Scope != "city" || cr.workflowInputSweepPos.RootID != roots[1].ID {
+		t.Fatalf("cursor = %+v, want city/%s", cr.workflowInputSweepPos, roots[1].ID)
 	}
 }

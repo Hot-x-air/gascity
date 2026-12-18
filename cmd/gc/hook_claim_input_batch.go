@@ -345,6 +345,9 @@ func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityC
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
+		if workflowInputMemberHeld(m) {
+			return false
+		}
 		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
 			continue
 		}

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -24,14 +27,23 @@ import (
 // goroutine, checks the same predicate the claim path uses
 // (workflowInputMembersSettled, through workflowInputDoneOver), and retires
 // settled roots with the same skipped disposition. It reads live and closes
-// conditionally so a claim landing between the check and the close is not
-// closed out from under a live seat. It never purges input (prove is nil) and
-// leaves genuinely waiting or live-owned work alone.
+// the whole subtree with one guarded batch at the live revisions it checked,
+// so a claim landing between the check and the close refuses the whole batch
+// instead of producing a half-closed workflow. A store without guarded batches
+// is left open. It never purges input (prove is nil) and leaves genuinely
+// waiting or live-owned work alone.
 const (
 	workflowInputSweepInterval = time.Minute
 	workflowInputSweepBudget   = 60 * time.Second
-	workflowInputSweepReason   = "workflow input sweep: input convoy work already settled; nothing to do"
+	workflowInputSweepReason   = sourceworkflow.WorkflowInputSweepCloseReason
 )
+
+// workflowInputSweepPos is the resume point for a pass that ran out of budget:
+// the last root checked in the named scope. Empty means start a full pass.
+type workflowInputSweepPos struct {
+	Scope  string
+	RootID string
+}
 
 // workflowInputSweepReport is one sweep pass's totals.
 type workflowInputSweepReport struct {
@@ -59,8 +71,9 @@ func (cr *CityRuntime) runWorkflowInputSweepLoop(ctx context.Context) {
 }
 
 // workflowInputSweepScope is one graph/work store pair a sweep pass checks: the
-// city scope, or a non-suspended rig scope whose graph store is not already
-// queued.
+// city scope, or a non-suspended rig scope. Scopes are de-duplicated by their
+// graph and work pair, because a shared graph can hold roots whose input convoys
+// live in different rig work stores.
 type workflowInputSweepScope struct {
 	name  string
 	graph beads.GraphStore
@@ -68,8 +81,9 @@ type workflowInputSweepScope struct {
 }
 
 // retireSettledInputWorkflows runs one pick-up pass. It reads nothing while
-// the city is quiescent, bounds the pass by workflowInputSweepBudget, and skips
-// a suspended rig's store.
+// the city is quiescent, bounds the pass by workflowInputSweepBudget, resumes
+// after the last scope/root checked by an earlier truncated pass, and skips a
+// suspended rig's store.
 func (cr *CityRuntime) retireSettledInputWorkflows(parent context.Context) workflowInputSweepReport {
 	var report workflowInputSweepReport
 	if cr.beadsQuiescent.Load() || (cr.cs != nil && cr.cs.storesQuiescent()) {
@@ -81,11 +95,38 @@ func (cr *CityRuntime) retireSettledInputWorkflows(parent context.Context) workf
 	ctx, cancel := context.WithTimeout(parent, workflowInputSweepBudget)
 	defer cancel()
 
-	for _, scope := range cr.workflowInputSweepScopes() {
+	scopes := cr.workflowInputSweepScopes()
+	if len(scopes) == 0 {
+		cr.workflowInputSweepPos = workflowInputSweepPos{}
+		return report
+	}
+	start := 0
+	if cr.workflowInputSweepPos.Scope != "" {
+		for i, scope := range scopes {
+			if scope.name == cr.workflowInputSweepPos.Scope {
+				start = i
+				break
+			}
+		}
+	}
+	for step := 0; step < len(scopes); step++ {
 		if ctx.Err() != nil {
 			break
 		}
-		cr.retireSettledInputWorkflowsInScope(ctx, scope, &report)
+		scope := scopes[(start+step)%len(scopes)]
+		afterRoot := ""
+		if scope.name == cr.workflowInputSweepPos.Scope {
+			afterRoot = cr.workflowInputSweepPos.RootID
+		}
+		if !cr.retireSettledInputWorkflowsInScopeAfter(ctx, scope, &report, afterRoot) {
+			break
+		}
+		if step == len(scopes)-1 {
+			cr.workflowInputSweepPos = workflowInputSweepPos{}
+		} else {
+			next := scopes[(start+step+1)%len(scopes)]
+			cr.workflowInputSweepPos = workflowInputSweepPos{Scope: next.name}
+		}
 	}
 	if report.Retired > 0 && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: workflow input sweep: retired %d settled workflow(s)\n", cr.logPrefix, report.Retired) //nolint:errcheck // best-effort stderr
@@ -94,39 +135,41 @@ func (cr *CityRuntime) retireSettledInputWorkflows(parent context.Context) workf
 }
 
 // retireSettledInputWorkflowsInScope checks every open workflow root in scope's
-// graph store whose own input convoy settles, and retires it. All reads go
-// through the live handles so another process's claim is visible, and the
-// retirement closes each bead conditionally at the revision it checked.
+// graph store whose own input convoy settles, and retires it. It is the
+// no-cursor entry point used by tests and when a pass starts at a scope's head.
 func (cr *CityRuntime) retireSettledInputWorkflowsInScope(ctx context.Context, scope workflowInputSweepScope, report *workflowInputSweepReport) {
+	_ = cr.retireSettledInputWorkflowsInScopeAfter(ctx, scope, report, "")
+}
+
+// retireSettledInputWorkflowsInScopeAfter checks roots after afterRoot (by ID)
+// and reports whether the scope was scanned completely before the budget ran
+// out. All reads go through the live handles so another process's claim is
+// visible, and retirement uses one guarded batch over the whole subtree.
+func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Context, scope workflowInputSweepScope, report *workflowInputSweepReport, afterRoot string) bool {
 	if beads.IsNilStore(scope.graph) || beads.IsNilStore(scope.work) {
-		return
+		return true
 	}
 	graphLive := beads.HandlesFor(scope.graph).Live
 	workLive := beads.HandlesFor(scope.work).Live
-	roots, err := graphLive.List(beads.ListQuery{
-		Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
-		TierMode: beads.TierBoth,
-	})
+	roots, err := listWorkflowInputSweepRoots(graphLive)
 	if err != nil {
 		report.Failed++
 		if cr.stderr != nil {
 			fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): listing workflows: %v\n", cr.logPrefix, scope.name, err) //nolint:errcheck // best-effort stderr
 		}
-		return
+		return true
 	}
 	members := func(convoyID string) ([]beads.Bead, error) {
 		return convoy.MembersVia(workLive, convoyID, true)
 	}
 	for _, root := range roots {
+		if root.ID <= afterRoot {
+			continue
+		}
 		if ctx.Err() != nil {
-			return
+			return false
 		}
-		if convoy.IsTerminalStatus(root.Status) {
-			continue
-		}
-		if workflowRootIDForInputCheck(root) != root.ID {
-			continue
-		}
+		cr.workflowInputSweepPos = workflowInputSweepPos{Scope: scope.name, RootID: root.ID}
 		report.Scanned++
 		verdict, err := workflowInputDoneOver(ctx, graphLive, workLive, nil, members, root, nil, nil)
 		if err != nil {
@@ -149,7 +192,7 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScope(ctx context.Context, s
 			}
 			continue
 		}
-		if convoy.IsTerminalStatus(freshRoot.Status) || workflowRootIDForInputCheck(freshRoot) != freshRoot.ID {
+		if convoy.IsTerminalStatus(freshRoot.Status) || !sourceworkflow.IsWorkflowRoot(freshRoot) || workflowRootIDForInputCheck(freshRoot) != freshRoot.ID {
 			continue
 		}
 		verdict, err = workflowInputDoneOver(ctx, graphLive, workLive, nil, members, freshRoot, nil, nil)
@@ -175,14 +218,52 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScope(ctx context.Context, s
 			report.Retired++
 		}
 	}
+	return true
+}
+
+// listWorkflowInputSweepRoots returns live workflow roots in graphLive that
+// own an input-convoy check, sorting them by ID for the budget cursor. It
+// lists both legacy gc.kind=workflow roots and graph.v2-only roots marked by
+// gc.formula_contract=graph.v2.
+func listWorkflowInputSweepRoots(graphLive beads.LiveReader) ([]beads.Bead, error) {
+	queries := []map[string]string{
+		{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
+		{beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2},
+	}
+	seen := make(map[string]bool)
+	var roots []beads.Bead
+	for _, metadata := range queries {
+		rows, err := graphLive.List(beads.ListQuery{Metadata: metadata, TierMode: beads.TierBoth})
+		if err != nil {
+			return nil, err
+		}
+		for _, root := range rows {
+			if seen[root.ID] || convoy.IsTerminalStatus(root.Status) || !sourceworkflow.IsWorkflowRoot(root) {
+				continue
+			}
+			if workflowRootIDForInputCheck(root) != root.ID {
+				continue
+			}
+			seen[root.ID] = true
+			roots = append(roots, root)
+		}
+	}
+	sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
+	return roots, nil
 }
 
 // retireSweepWorkflowSubtree retires rootID and its non-terminal steps only
-// when every one is still unowned and not in_progress, closing each with a
-// conditional write at the revision checked. It returns false when a step or
-// the root moved before the close.
+// when every one is still unowned and not in_progress, applying one guarded
+// batch with each row's live revision. A claim or ownership change landing
+// before the batch refuses the whole batch, so no step is closed on its own
+// while the root stays open. A store that cannot apply guarded batches leaves
+// the subtree open.
 func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, rootID string) (bool, error) {
 	live := beads.HandlesFor(graph).Live
+	batcher, ok := beads.GuardedBatcherFor(graph)
+	if !ok {
+		return false, nil
+	}
 	steps, err := live.List(beads.ListQuery{
 		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
 		IncludeClosed: true,
@@ -191,7 +272,7 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 	if err != nil {
 		return false, fmt.Errorf("listing steps of %s: %w", rootID, err)
 	}
-	ids := []string{}
+	toClose := make([]beads.Bead, 0, len(steps)+1)
 	for _, step := range steps {
 		if step.ID == "" || step.ID == rootID || convoy.IsTerminalStatus(step.Status) {
 			continue
@@ -199,7 +280,7 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 		if strings.TrimSpace(step.Assignee) != "" || strings.TrimSpace(step.Status) == "in_progress" {
 			return false, nil
 		}
-		ids = append(ids, step.ID)
+		toClose = append(toClose, step)
 	}
 	root, err := live.Get(rootID)
 	if err != nil {
@@ -211,90 +292,42 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 	if strings.TrimSpace(root.Assignee) != "" || strings.TrimSpace(root.Status) == "in_progress" {
 		return false, nil
 	}
-	ids = append(ids, rootID)
+	toClose = append(toClose, root)
+	if len(toClose) > beads.MaxGuardedItems {
+		return false, fmt.Errorf("workflow %s has %d open beads, above the %d-item guarded batch limit", rootID, len(toClose), beads.MaxGuardedItems)
+	}
 	metadata := skipDoneWorkflowMetadata()
 	metadata["close_reason"] = workflowInputSweepReason
-	for _, id := range ids {
-		if err := ctx.Err(); err != nil {
-			return false, fmt.Errorf("retiring workflow %s: %w", rootID, err)
-		}
-		ok, err := closeSweepBeadIfIdle(graph, live, id, metadata)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
+	closedStatus := "closed"
+	items := make([]beads.GuardedItem, 0, len(toClose))
+	for _, bead := range toClose {
+		revision := bead.Revision
+		items = append(items, beads.GuardedItem{Update: &beads.GuardedUpdate{
+			ID:               bead.ID,
+			ExpectedRevision: &revision,
+			Opts: beads.UpdateOpts{
+				Status:   &closedStatus,
+				Metadata: maps.Clone(metadata),
+			},
+		}})
 	}
-	return true, nil
-}
-
-// closeSweepBeadIfIdle live-reads id and closes it only while it is still
-// non-terminal, unassigned and not in_progress, using the store's conditional
-// writer at that revision. A moved row or an un-fenceable store leaves it open.
-func closeSweepBeadIfIdle(graph beads.GraphStore, live beads.LiveReader, id string, metadata map[string]string) (bool, error) {
-	fresh, err := live.Get(id)
+	_, err = batcher.ApplyGuarded(ctx, beads.GuardedBatch{
+		Reason: "workflow input sweep: retire " + rootID,
+		Items:  items,
+	})
 	if err != nil {
-		if errors.Is(err, beads.ErrNotFound) {
+		if beads.IsPreconditionFailed(err) || errors.Is(err, beads.ErrNotFound) || errors.Is(err, beads.ErrGuardedBatchUnsupported) {
 			return false, nil
 		}
-		return false, fmt.Errorf("live reading %s: %w", id, err)
-	}
-	if convoy.IsTerminalStatus(fresh.Status) {
-		return false, nil
-	}
-	if strings.TrimSpace(fresh.Assignee) != "" || strings.TrimSpace(fresh.Status) == "in_progress" {
-		return false, nil
-	}
-	writer, _, err := beads.ResolveConditionalWriter(graph)
-	if err != nil {
-		return false, fmt.Errorf("resolving conditional writer for %s: %w", id, err)
-	}
-	if writer == nil {
-		// No fenced close is available on this store configuration: re-read
-		// live once more, then close this one bead only while it is still idle.
-		fresh, err = live.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				return false, nil
-			}
-			return false, fmt.Errorf("live reading %s: %w", id, err)
-		}
-		if convoy.IsTerminalStatus(fresh.Status) ||
-			strings.TrimSpace(fresh.Assignee) != "" || strings.TrimSpace(fresh.Status) == "in_progress" {
-			return false, nil
-		}
-		if _, err := graph.CloseAll([]string{id}, metadata); err != nil {
-			return false, fmt.Errorf("closing %s: %w", id, err)
-		}
-		return true, nil
-	}
-	if closer, ok := beads.AtomicConditionalCloserFor(graph); ok {
-		if _, err := closer.CloseWithMetadataIfMatch(id, fresh.Revision, metadata); err != nil {
-			if beads.IsPreconditionFailed(err) {
-				return false, nil
-			}
-			return false, fmt.Errorf("closing %s: %w", id, err)
-		}
-		return true, nil
-	}
-	if err := writer.CloseIfMatch(id, fresh.Revision); err != nil {
-		if beads.IsPreconditionFailed(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("closing %s: %w", id, err)
-	}
-	for key, value := range metadata {
-		if err := graph.SetMetadata(id, key, value); err != nil {
-			return false, fmt.Errorf("stamping %s on %s: %w", key, id, err)
-		}
+		return false, fmt.Errorf("conditional close of workflow %s: %w", rootID, err)
 	}
 	return true, nil
 }
 
 // workflowInputSweepScopes lists the city scope first, then each non-suspended
-// rig whose graph store is not already queued. The graph store decides the
-// roots listed, so a rig sharing the city graph does not re-list every root.
+// rig scope whose graph/work store pair is not already queued. A shared graph
+// paired with a different rig work store is kept: its roots' input convoys can
+// live in that rig's work store.
 func (cr *CityRuntime) workflowInputSweepScopes() []workflowInputSweepScope {
 	stores := cr.cityStores()
 	scopes := []workflowInputSweepScope{{
@@ -312,7 +345,7 @@ func (cr *CityRuntime) workflowInputSweepScopes() []workflowInputSweepScope {
 		}
 		duplicate := false
 		for _, queued := range scopes {
-			if beads.SameStore(graph, queued.graph) {
+			if beads.SameStore(graph, queued.graph) && beads.SameStore(rig.Work, queued.work) {
 				duplicate = true
 				break
 			}

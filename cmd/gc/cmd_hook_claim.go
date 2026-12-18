@@ -2802,6 +2802,9 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
+		if workflowInputMemberHeld(m) {
+			return false, nil
+		}
 		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
 			continue
 		}
@@ -2828,22 +2831,37 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 // A workflow root can declare an input-member settlement rule in its own
 // metadata: an unassigned tracked member whose metadata[settleKey] equals
 // settleValue has left the workflow's lane, so its step need not wait for it.
-// The rule lives in configuration, not in Go: the builder overlay sets
-// gc.input_settle_key=stage and gc.input_settle_value=built on its root.
+// The rule lives in configuration, not in Go: a formula declares
+// gc.input_settle_key and gc.input_settle_value in its metadata and compile
+// copies them onto the root. Drain item roots never inherit the rule.
 const (
 	workflowInputSettleKeyMetadataKey   = "gc.input_settle_key"
 	workflowInputSettleValueMetadataKey = "gc.input_settle_value"
 )
 
 // workflowInputSettleRule returns the settlement rule root declares, or two
-// empty strings when it declares none.
+// empty strings when it declares none. Drain item roots are excluded even when
+// they carry the keys: their input convoy is the drain unit, not a builder
+// lane.
 func workflowInputSettleRule(root beads.Bead) (key, value string) {
+	if strings.TrimSpace(root.Metadata[beadmeta.DrainControlIDMetadataKey]) != "" ||
+		strings.EqualFold(strings.TrimSpace(root.Metadata[beadmeta.KindMetadataKey]), beadmeta.KindDrain) {
+		return "", ""
+	}
 	key = strings.TrimSpace(root.Metadata[workflowInputSettleKeyMetadataKey])
 	value = strings.TrimSpace(root.Metadata[workflowInputSettleValueMetadataKey])
 	if key == "" || value == "" {
 		return "", ""
 	}
 	return key, value
+}
+
+// workflowInputMemberHeld reports whether a member is blocked or on a
+// dispatch hold, so its workflow must keep waiting however its metadata reads.
+func workflowInputMemberHeld(m beads.Bead) bool {
+	return strings.TrimSpace(m.Status) == "blocked" ||
+		strings.TrimSpace(m.SourceStatus) == "blocked" ||
+		beadmeta.HasDispatchHold(m.Labels)
 }
 
 // workflowInputMemberLeftLane reports whether an unassigned tracked member
@@ -2856,6 +2874,9 @@ func workflowInputSettleRule(root beads.Bead) (key, value string) {
 // again and keeps its step.
 func workflowInputMemberLeftLane(m beads.Bead, settleKey, settleValue string) bool {
 	if settleKey == "" || settleValue == "" || strings.TrimSpace(m.Assignee) != "" {
+		return false
+	}
+	if workflowInputMemberHeld(m) {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(m.Metadata[settleKey]), settleValue)

@@ -80,6 +80,10 @@ const RunCanceledCloseReason = "run canceled via POST /runs/{id}/cancel"
 // its own copy; a cmd/gc test pins that the two agree).
 const HookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already settled; nothing to do"
 
+// WorkflowInputSweepCloseReason is the close_reason the controller's workflow
+// input sweep stamps on every open bead of a settled workflow root.
+const WorkflowInputSweepCloseReason = "workflow input sweep: input convoy work already settled; nothing to do"
+
 // HookInputPurgedWorkflowCloseReason is the close_reason `gc hook --claim`
 // stamps on every open bead under a graph.v2 workflow root (by
 // gc.root_bead_id) whose input convoy work is proven to exist in no store of
