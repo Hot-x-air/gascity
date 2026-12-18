@@ -28,9 +28,10 @@ import (
 // because it has no claiming seat identity (so assigned members wait), and
 // retires settled roots with the same skipped disposition. It reads live,
 // rechecks the root and members immediately before the close, and closes the
-// whole subtree with one guarded batch at the live revisions it checked, so a
-// claim landing before the close refuses the whole batch instead of producing
-// a half-closed workflow. A store without guarded batches is left open. It
+// whole subtree with guarded writes at the live revisions it checked, guarding
+// every non-terminal input member row too, so a claim landing before the close
+// refuses the write instead of producing a half-closed workflow. A store
+// without guarded batches is left open. It
 // never purges input (prove is nil) and leaves genuinely waiting or live-owned
 // work alone.
 const (
@@ -151,7 +152,8 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScope(ctx context.Context, s
 // retireSettledInputWorkflowsInScopeAfter checks roots after afterRoot (by ID)
 // and reports whether the scope was scanned completely before the budget ran
 // out. All reads go through the live handles so another process's claim is
-// visible, and retirement uses one guarded batch over the whole subtree.
+// visible, and retirement guards the whole subtree and its live input member
+// rows.
 func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Context, scope workflowInputSweepScope, report *workflowInputSweepReport, afterRoot string) bool {
 	if beads.IsNilStore(scope.graph) || beads.IsNilStore(scope.work) {
 		return true
@@ -224,19 +226,27 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 		if verdict.State != workflowInputComplete {
 			continue
 		}
-		retired, err := retireSweepWorkflowSubtree(ctx, scope.graph, root.ID, func(ctx context.Context) (bool, error) {
+		retired, err := retireSweepWorkflowSubtree(ctx, scope.graph, scope.work, root.ID, func(ctx context.Context) (bool, []beads.Bead, error) {
 			recheck, err := graphLive.Get(root.ID)
 			if err != nil {
-				return false, fmt.Errorf("rechecking workflow root %s: %w", root.ID, err)
+				return false, nil, fmt.Errorf("rechecking workflow root %s: %w", root.ID, err)
 			}
 			if convoy.IsTerminalStatus(recheck.Status) || !sourceworkflow.IsWorkflowRoot(recheck) || workflowRootIDForInputCheck(recheck) != recheck.ID {
-				return false, nil
+				return false, nil, nil
+			}
+			convoyID := strings.TrimSpace(recheck.Metadata[beadmeta.InputConvoyIDMetadataKey])
+			if convoyID == "" {
+				return false, nil, nil
+			}
+			tracked, err := members(convoyID)
+			if err != nil {
+				return false, nil, fmt.Errorf("listing input convoy %s members: %w", convoyID, err)
 			}
 			verdict, err := workflowInputDoneOver(ctx, graphLive, workLive, nil, members, recheck, nil, nil, false)
 			if err != nil {
-				return false, err
+				return false, nil, err
 			}
-			return verdict.State == workflowInputComplete, nil
+			return verdict.State == workflowInputComplete, tracked, nil
 		})
 		if err != nil {
 			if errors.Is(err, errWorkflowInputSweepTooLarge) {
@@ -307,13 +317,17 @@ func (cr *CityRuntime) noteWorkflowInputSweepOversized(scopeName, rootID string,
 // when every step is unowned and not in_progress and the root has no assignee
 // (an unassigned in_progress root is the idle graph.v2 launch state). It runs
 // verify, which rechecks the root and input members live, immediately before
-// applying one guarded batch at each row's live revision. A claim or ownership
-// change landing before the batch refuses the whole batch, so no step is
-// closed on its own while the root stays open. A store that cannot apply
-// guarded batches leaves the subtree open.
-func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, rootID string, verify func(context.Context) (bool, error)) (bool, error) {
+// the guarded writes. The closed root and steps carry their live
+// ExpectedRevision, and every non-terminal input member is guarded by a
+// same-status update at its live ExpectedRevision: in the same batch when
+// graph and work share a store, otherwise in a member batch on the work store
+// immediately before the graph batch. A claim or ownership change landing
+// before the guarded write refuses it, so no step is closed on its own while
+// the root stays open. A store that cannot apply guarded batches leaves the
+// subtree open.
+func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, work beads.WorkStore, rootID string, verify func(context.Context) (bool, []beads.Bead, error)) (bool, error) {
 	live := beads.HandlesFor(graph).Live
-	batcher, ok := beads.GuardedBatcherFor(graph)
+	graphBatcher, ok := beads.GuardedBatcherFor(graph)
 	if !ok {
 		return false, nil
 	}
@@ -349,25 +363,24 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 		return false, nil
 	}
 	toClose = append(toClose, root)
+	var members []beads.Bead
 	if verify != nil {
-		settled, err := verify(ctx)
+		settled, verifiedMembers, err := verify(ctx)
 		if err != nil {
 			return false, err
 		}
 		if !settled {
 			return false, nil
 		}
-	}
-	if len(toClose) > beads.MaxGuardedItems {
-		return false, fmt.Errorf("%w: %s has %d open beads, limit %d", errWorkflowInputSweepTooLarge, rootID, len(toClose), beads.MaxGuardedItems)
+		members = verifiedMembers
 	}
 	metadata := skipDoneWorkflowMetadata()
 	metadata["close_reason"] = workflowInputSweepReason
 	closedStatus := "closed"
-	items := make([]beads.GuardedItem, 0, len(toClose))
+	closeItems := make([]beads.GuardedItem, 0, len(toClose))
 	for _, bead := range toClose {
 		revision := bead.Revision
-		items = append(items, beads.GuardedItem{Update: &beads.GuardedUpdate{
+		closeItems = append(closeItems, beads.GuardedItem{Update: &beads.GuardedUpdate{
 			ID:               bead.ID,
 			ExpectedRevision: &revision,
 			Opts: beads.UpdateOpts{
@@ -376,23 +389,70 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 			},
 		}})
 	}
-	_, err = batcher.ApplyGuarded(ctx, beads.GuardedBatch{
-		Reason: "workflow input sweep: retire " + rootID,
-		Items:  items,
-	})
+	memberItems := make([]beads.GuardedItem, 0, len(members))
+	for _, member := range members {
+		if member.ID == "" || convoy.IsTerminalStatus(member.Status) {
+			continue
+		}
+		status := member.Status
+		revision := member.Revision
+		memberItems = append(memberItems, beads.GuardedItem{Update: &beads.GuardedUpdate{
+			ID:               member.ID,
+			ExpectedRevision: &revision,
+			Opts:             beads.UpdateOpts{Status: &status},
+		}})
+	}
+	if beads.SameStore(graph, work) {
+		if total := len(memberItems) + len(closeItems); total > beads.MaxGuardedItems {
+			return false, fmt.Errorf("%w: %s needs %d guarded rows, limit %d", errWorkflowInputSweepTooLarge, rootID, total, beads.MaxGuardedItems)
+		}
+		items := append(append(make([]beads.GuardedItem, 0, len(memberItems)+len(closeItems)), memberItems...), closeItems...)
+		applied, err := applySweepGuardedBatch(ctx, graphBatcher, "workflow input sweep: retire "+rootID, items, rootID)
+		if err != nil {
+			return false, err
+		}
+		return applied, nil
+	}
+	if len(closeItems) > beads.MaxGuardedItems || len(memberItems) > beads.MaxGuardedItems {
+		return false, fmt.Errorf("%w: %s has %d steps and %d members, limit %d per batch", errWorkflowInputSweepTooLarge, rootID, len(closeItems), len(memberItems), beads.MaxGuardedItems)
+	}
+	if len(memberItems) > 0 {
+		workBatcher, ok := beads.GuardedBatcherFor(work)
+		if !ok {
+			return false, nil
+		}
+		applied, err := applySweepGuardedBatch(ctx, workBatcher, "workflow input sweep: guard members for "+rootID, memberItems, rootID)
+		if err != nil || !applied {
+			return false, err
+		}
+	}
+	applied, err := applySweepGuardedBatch(ctx, graphBatcher, "workflow input sweep: retire "+rootID, closeItems, rootID)
 	if err != nil {
+		return false, err
+	}
+	return applied, nil
+}
+
+// applySweepGuardedBatch applies one guarded batch and reports whether it
+// committed. A precondition miss, a missing row or an unsupported store is a
+// lost race: the caller leaves the workflow open rather than reporting a
+// failure.
+func applySweepGuardedBatch(ctx context.Context, batcher beads.GuardedBatcher, reason string, items []beads.GuardedItem, rootID string) (bool, error) {
+	if _, err := batcher.ApplyGuarded(ctx, beads.GuardedBatch{Reason: reason, Items: items}); err != nil {
 		if beads.IsPreconditionFailed(err) || errors.Is(err, beads.ErrNotFound) || errors.Is(err, beads.ErrGuardedBatchUnsupported) {
 			return false, nil
 		}
-		return false, fmt.Errorf("conditional close of workflow %s: %w", rootID, err)
+		return false, fmt.Errorf("conditional update of workflow %s: %w", rootID, err)
 	}
 	return true, nil
 }
 
 // workflowInputSweepScopes lists the city scope first, then each non-suspended
-// rig scope whose graph/work store pair is not already queued. A shared graph
-// paired with a different rig work store is kept: its roots' input convoys can
-// live in that rig's work store.
+// rig scope whose graph/work store pair is not already queued. The city scope
+// is named city and rig scopes are prefixed rig:, so a rig named city cannot
+// collide with the city scope's cursor or notice keys. A shared graph paired
+// with a different rig work store is kept: its roots' input convoys can live
+// in that rig's work store.
 func (cr *CityRuntime) workflowInputSweepScopes() []workflowInputSweepScope {
 	stores := cr.cityStores()
 	scopes := []workflowInputSweepScope{{
@@ -418,7 +478,7 @@ func (cr *CityRuntime) workflowInputSweepScopes() []workflowInputSweepScope {
 		if duplicate {
 			continue
 		}
-		scopes = append(scopes, workflowInputSweepScope{name: rig.Name, graph: graph, work: rig.Work})
+		scopes = append(scopes, workflowInputSweepScope{name: "rig:" + rig.Name, graph: graph, work: rig.Work})
 	}
 	return scopes
 }

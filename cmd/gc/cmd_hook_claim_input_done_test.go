@@ -1342,3 +1342,56 @@ func TestWorkflowInputSweepSkipsAssignedRoot(t *testing.T) {
 		}
 	}
 }
+
+// A member change injected while the guarded batch is being applied must
+// refuse the whole batch: the member row is guarded alongside the root/steps.
+type claimMemberOnBatchStore struct {
+	*beads.MemStore
+	memberID string
+	once     sync.Once
+}
+
+func (s *claimMemberOnBatchStore) ApplyGuarded(ctx context.Context, b beads.GuardedBatch) (beads.GuardedResult, error) {
+	s.once.Do(func() {
+		_ = s.Update(s.memberID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
+	})
+	return s.MemStore.ApplyGuarded(ctx, b)
+}
+
+func TestWorkflowInputSweepSkipsMemberChangeInsideBatch(t *testing.T) {
+	base := beads.NewMemStore()
+	store := &claimMemberOnBatchStore{MemStore: base}
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	root, step, workBead := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	store.memberID = workBead.ID
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+	if report.Retired != 0 {
+		t.Fatalf("report = %+v, want no retirement when the member changes inside the batch", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := base.Get(id)
+		if err != nil || got.Status == "closed" {
+			t.Fatalf("%s = %+v, %v; want open", id, got, err)
+		}
+	}
+	gotWork, err := base.Get(workBead.ID)
+	if err != nil || gotWork.Status != "in_progress" || gotWork.Assignee != "worker-1" {
+		t.Fatalf("member = %+v, %v; want the concurrent claim kept", gotWork, err)
+	}
+}
+
+// A rig named city gets a prefixed sweep scope name, so cursor and notice
+// keys do not collide with the city scope.
+func TestWorkflowInputSweepScopeNamesDoNotCollideWithCityRig(t *testing.T) {
+	c := newGateLaneCity(t, "city")
+	scopes := c.cr.workflowInputSweepScopes()
+	if len(scopes) != 2 {
+		t.Fatalf("scopes = %d (%+v), want city and rig:city", len(scopes), scopes)
+	}
+	if scopes[0].name != "city" || scopes[1].name != "rig:city" {
+		t.Fatalf("scope names = %q, %q; want city and rig:city", scopes[0].name, scopes[1].name)
+	}
+}

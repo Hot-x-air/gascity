@@ -2509,8 +2509,8 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 
 // retireDoneWorkflowCandidates drops every candidate this session would serve
 // (an adoptable/ready assignment of its own, or a claimable routed row) whose
-// workflow's input convoy work is already settled (terminal, handed off, or on
-// a configured settled-stage handoff), closing that workflow so the pool stops
+// workflow's input convoy work is already settled (terminal, handed off, or
+// settled in place by a configured settled stage), closing that workflow so the pool stops
 // re-dispatching it. A workflow poured for a bead that is
 // already closed — merged and closed by a refinery after the pour, or slung
 // twice — otherwise loops forever: the worker finds nothing to do, drain-acks
@@ -2657,7 +2657,7 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already settled: %v\n", verdict.RootID, err) //nolint:errcheck
 			return false
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured handoff, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured settled stage, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
 		return true
 	default:
 		missing := strings.Join(verdict.MissingIDs, ", ")
