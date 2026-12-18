@@ -234,6 +234,10 @@ periodic read would keep a suspended scope warm for good.
     directly.
   - A rig that shares the city's proxy root is not stopped on its own, because
     its pair also serves the city.
+  - A retiring fan-out (`gc stop`, supervisor shutdown, or the no-controller
+    suspend) leaves a suspended scope whose proxied pair is already stopped
+    out of its list, so cleanup never touches a cold suspended scope; a pair
+    still running is kept and stopped.
   - Resuming lets the next read restart the pair.
 - **Deliberate touches still reach a suspended rig.** An operator's
   `gc bd --rig` or `gc order run --rig` is not a poll. The pair it starts is
