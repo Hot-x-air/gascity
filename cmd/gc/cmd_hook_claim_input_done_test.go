@@ -1223,3 +1223,57 @@ func TestWorkflowInputSweepWaitsForAssignedInput(t *testing.T) {
 		t.Fatalf("assigned work = %+v, %v; want open and assigned", gotWork, err)
 	}
 }
+
+// A promoted graph.v2 launch root is in_progress with no assignee; the sweep
+// must still retire it once its input settles.
+func TestWorkflowInputSweepRetiresUnassignedPromotedRoot(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	root, step, _ := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	if err := store.Update(root.ID, beads.UpdateOpts{Status: strPtr("in_progress")}); err != nil {
+		t.Fatalf("promote root: %v", err)
+	}
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+	if report.Retired != 1 || report.Failed != 0 {
+		t.Fatalf("report = %+v, want the promoted root retired", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := store.Get(id)
+		if err != nil || got.Status != "closed" {
+			t.Fatalf("%s = %+v, %v; want closed", id, got, err)
+		}
+	}
+}
+
+// A subtree above the guarded batch cap is left open, reported once, and not
+// counted as a failed pass.
+func TestWorkflowInputSweepSkipsOversizedSubtreeOnce(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	root, _, _ := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "built work", Metadata: map[string]string{"stage": "built"}})
+	for i := 0; i < beads.MaxGuardedItems; i++ {
+		if _, err := graph.Create(beads.Bead{Title: "step", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}}); err != nil {
+			t.Fatalf("create step %d: %v", i, err)
+		}
+	}
+	var logs bytes.Buffer
+	cr := &CityRuntime{stderr: &logs}
+	for pass := 0; pass < 2; pass++ {
+		report := workflowInputSweepReport{}
+		cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+		if report.Retired != 0 || report.Failed != 0 {
+			t.Fatalf("pass %d report = %+v, want no retire and no failure", pass, report)
+		}
+	}
+	got, err := store.Get(root.ID)
+	if err != nil || got.Status == "closed" {
+		t.Fatalf("oversized root = %+v, %v; want left open", got, err)
+	}
+	if got := strings.Count(logs.String(), "skipping "+root.ID); got != 1 {
+		t.Fatalf("oversized notice count = %d, want 1; log=%q", got, logs.String())
+	}
+}

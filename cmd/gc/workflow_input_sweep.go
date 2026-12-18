@@ -224,6 +224,7 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 			}
 			continue
 		}
+		delete(cr.workflowInputSweepNoticed, root.ID)
 		if retired {
 			report.Retired++
 		}
@@ -314,7 +315,10 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 	if convoy.IsTerminalStatus(root.Status) {
 		return false, nil
 	}
-	if strings.TrimSpace(root.Assignee) != "" || strings.TrimSpace(root.Status) == "in_progress" {
+	// A graph.v2 launch promotes its root to in_progress with no assignee, so
+	// an unassigned in_progress root is still idle; only a live root owner
+	// blocks retirement.
+	if strings.TrimSpace(root.Assignee) != "" {
 		return false, nil
 	}
 	toClose = append(toClose, root)

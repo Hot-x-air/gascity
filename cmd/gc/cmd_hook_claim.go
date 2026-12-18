@@ -267,8 +267,9 @@ type hookClaimOps struct {
 	DrainPending hookDrainPendingFunc
 	// InputVerdict resolves a candidate to its workflow root and reports the
 	// state of that root's input convoy: pending, complete (tracked work
-	// terminal or handed off), or purged (proven absent by the prover it is
-	// handed). RetireWorkflow retires a root it reports complete or purged.
+	// terminal, settled by the root's input-settlement rule, or handed off), or
+	// purged (proven absent by the prover it is handed). RetireWorkflow retires
+	// a root it reports complete or purged.
 	InputVerdict hookInputVerdictFunc
 	// InputVerdicts is InputVerdict for many candidates in one pass, with its
 	// store reads batched (gc-snsf.238). The default is set only beside the
@@ -649,8 +650,8 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	}
 
 	// Retire, before any tier looks at them, the candidates whose workflow has
-	// nothing left to do because its input convoy work is already terminal or
-	// no longer exists anywhere.
+	// nothing left to do because its input convoy work is already settled or no
+	// longer exists anywhere.
 	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
 	if len(candidates) == 0 {
 		return hookClaimResult{}
