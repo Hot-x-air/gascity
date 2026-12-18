@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -129,6 +130,42 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScope(ctx context.Context, s
 		if verdict.State != workflowInputComplete {
 			continue
 		}
+		// Re-read the root and subtree fresh before retiring: a claim or
+		// rework may have landed since the candidate list. A step owned by a
+		// live (or unverifiable) seat keeps its workflow open.
+		freshRoot, err := scope.graph.Get(root.ID)
+		if err != nil {
+			report.Failed++
+			if cr.stderr != nil {
+				fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): rechecking %s: %v\n", cr.logPrefix, scope.name, root.ID, err) //nolint:errcheck // best-effort stderr
+			}
+			continue
+		}
+		if convoy.IsTerminalStatus(freshRoot.Status) || workflowRootIDForInputCheck(freshRoot) != freshRoot.ID {
+			continue
+		}
+		verdict, err = workflowInputDoneOver(ctx, scope.graph, scope.work, nil, members, freshRoot, nil, nil)
+		if err != nil {
+			report.Failed++
+			if cr.stderr != nil {
+				fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): rechecking %s: %v\n", cr.logPrefix, scope.name, root.ID, err) //nolint:errcheck // best-effort stderr
+			}
+			continue
+		}
+		if verdict.State != workflowInputComplete {
+			continue
+		}
+		idle, err := workflowInputSubtreeIdle(scope.graph, root.ID)
+		if err != nil {
+			report.Failed++
+			if cr.stderr != nil {
+				fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): checking owners of %s: %v\n", cr.logPrefix, scope.name, root.ID, err) //nolint:errcheck // best-effort stderr
+			}
+			continue
+		}
+		if !idle {
+			continue
+		}
 		if err := retireWorkflowSubtree(ctx, scope.graph, root.ID, skipDoneWorkflowMetadata()); err != nil {
 			report.Failed++
 			if cr.stderr != nil {
@@ -138,6 +175,30 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScope(ctx context.Context, s
 		}
 		report.Retired++
 	}
+}
+
+// workflowInputSubtreeIdle reports whether every non-terminal step of rootID
+// is unowned and not in_progress. The sweep must not close a step a live seat
+// is still running; an in_progress step cannot be verified dead here, so it
+// keeps the workflow open.
+func workflowInputSubtreeIdle(graph workflowInputGraphReader, rootID string) (bool, error) {
+	steps, err := graph.List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		return false, fmt.Errorf("listing steps of %s: %w", rootID, err)
+	}
+	for _, step := range steps {
+		if convoy.IsTerminalStatus(step.Status) {
+			continue
+		}
+		if strings.TrimSpace(step.Assignee) != "" || strings.TrimSpace(step.Status) == "in_progress" {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // workflowInputSweepScopes lists the city scope first, then each non-suspended

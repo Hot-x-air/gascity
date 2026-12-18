@@ -2673,14 +2673,15 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 // gc.root_bead_id, or itself when it is a root that carries
 // gc.input_convoy_id) and reports the state of the root's input convoy. The
 // input is complete when every member the convoy tracks is terminal, has left
-// the builder lane (unassigned stage=built, blocked, or on a dispatch hold),
-// or is non-terminal but handed off to an assignee outside
-// identityCandidates (no longer ours to wait on); a member that is still
-// waiting unassigned, or still assigned to one of identityCandidates, keeps
-// it pending. A root with no
-// input convoy, or a convoy with no resolvable members, is never complete. For
-// a live graph.v2 root, input that prove proves absent — the convoy itself, or
-// every member it tracks — is purged.
+// the builder lane of the mol-do-work builder workflow (unassigned stage=built),
+// or is non-terminal but handed off to an assignee outside identityCandidates
+// (no longer ours to wait on); a member that is still waiting unassigned, or
+// still assigned to one of identityCandidates, keeps it pending. Blocked
+// members and members on a dispatch hold wait, because a hold can be lifted;
+// other formulas and drain item roots keep their own convention. A root with
+// no input convoy, or a convoy with no resolvable members, is never complete.
+// For a live graph.v2 root, input that prove proves absent — the convoy itself,
+// or every member it tracks — is purged.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2778,7 +2779,7 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 	}
 	settled, err := workflowInputMembersSettled(tracked, identityCandidates, func() ([]string, error) {
 		return workflowStepAssignees(graph, rootID)
-	})
+	}, workflowInputUsesBuilderSettlement(root))
 	if err != nil || !settled {
 		return pending, err
 	}
@@ -2786,19 +2787,20 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 }
 
 // workflowInputMembersSettled reports whether every one of members is
-// terminal, or has otherwise left the builder lane: an unassigned member at
-// stage=built, blocked, or on a canonical dispatch hold, or a non-terminal
-// member handed off to an assignee outside identityCandidates that is not one
-// of the workflow's own seats. seats lists those seats, and is read at most
-// once, only for a member that needs it.
-func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error)) (bool, error) {
+// terminal, or — for the builder workflow that owns the convention — has
+// otherwise left the builder lane (unassigned stage=built), or is a
+// non-terminal member handed off to an assignee outside identityCandidates that
+// is not one of the workflow's own seats. Blocked members and dispatch holds
+// wait. seats lists those seats, and is read at most once, only for a member
+// that needs it.
+func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), builderWorkflow bool) (bool, error) {
 	var workflowSeats []string
 	seatsRead := false
 	for _, m := range members {
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
-		if workflowInputMemberLeftBuilderLane(m) {
+		if builderWorkflow && workflowInputMemberLeftBuilderLane(m) {
 			continue
 		}
 		if strings.TrimSpace(m.Assignee) == "" || hookClaimHasIdentity(m.Assignee, identityCandidates) {
@@ -2824,13 +2826,28 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 const (
 	workflowStageMetadataKey = "stage"
 	workflowStageBuilt       = "built"
+	// builderWorkflowFormulaName is the formula whose root declares stage=built
+	// as its builder handoff convention. Other input-convoy workflows (sling
+	// --on, drain items, review/closer workflows) keep their own waiting rules.
+	builderWorkflowFormulaName = "mol-do-work"
 )
 
+// workflowInputUsesBuilderSettlement reports whether root is the builder
+// workflow that owns the stage=built handoff convention. The formula declares
+// it in gc.formula_name; drain item roots are excluded even when they use the
+// same formula name.
+func workflowInputUsesBuilderSettlement(root beads.Bead) bool {
+	if strings.TrimSpace(root.Metadata[beadmeta.DrainControlIDMetadataKey]) != "" {
+		return false
+	}
+	return strings.TrimSpace(root.Metadata[beadmeta.FormulaNameMetadataKey]) == builderWorkflowFormulaName
+}
+
 // workflowInputMemberLeftBuilderLane reports whether an unassigned tracked
-// member has already left the builder lane, so no builder step should wait for
-// it: a finished build waiting for its closer (stage=built), a blocked bead,
-// or a bead on a canonical dispatch hold. Assigned members are judged by the
-// handoff rule in workflowInputMembersSettled instead, so live ownership is
+// member has already left the mol-do-work builder lane: a finished build
+// waiting for its closer (stage=built). Blocked members and dispatch holds
+// wait, because lifting the hold revives them. Assigned members are judged by
+// the handoff rule in workflowInputMembersSettled instead, so live ownership is
 // never retired out from under a seat. The check reads the bead's current
 // state: a built bead sent back for rework (stage cleared) is waiting again and
 // keeps its step.
@@ -2838,14 +2855,7 @@ func workflowInputMemberLeftBuilderLane(m beads.Bead) bool {
 	if strings.TrimSpace(m.Assignee) != "" {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(m.Metadata[workflowStageMetadataKey]), workflowStageBuilt) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(m.Status), "blocked") ||
-		strings.EqualFold(strings.TrimSpace(m.SourceStatus), "blocked") {
-		return true
-	}
-	return beadmeta.HasDispatchHold(m.Labels)
+	return strings.EqualFold(strings.TrimSpace(m.Metadata[workflowStageMetadataKey]), workflowStageBuilt)
 }
 
 // workflowStepAssignees lists every seat recorded on any step (open or closed)
