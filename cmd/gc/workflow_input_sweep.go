@@ -397,15 +397,15 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, wor
 		if member.ID == "" || convoy.IsTerminalStatus(member.Status) {
 			continue
 		}
-		priority := member.Priority
+		title := member.Title
 		revision := member.Revision
-		// A same-priority touch bumps the member's revision without writing
+		// A same-title touch bumps the member's revision without writing
 		// status, so it does not clear bd's richer SourceStatus or
 		// IndefinitelyDeferred state carried on normalized rows.
 		memberItems = append(memberItems, beads.GuardedItem{Update: &beads.GuardedUpdate{
 			ID:               member.ID,
 			ExpectedRevision: &revision,
-			Opts:             beads.UpdateOpts{Priority: &priority},
+			Opts:             beads.UpdateOpts{Title: &title},
 		}})
 	}
 	if beads.SameStore(graph, work) {
