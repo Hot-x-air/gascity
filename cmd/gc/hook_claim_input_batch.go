@@ -78,7 +78,7 @@ func workflowInputVerdictsBatch(ctx context.Context, reads workflowInputBatchRea
 		if ctx.Err() != nil {
 			break
 		}
-		verdict, err := workflowInputDoneOver(ctx, cache, cache, nil, members, candidate, identityCandidates, prove)
+		verdict, err := workflowInputDoneOver(ctx, cache, cache, nil, members, candidate, identityCandidates, prove, true)
 		checks[i] = hookInputCheck{Verdict: verdict, Err: err, Checked: true}
 		if settle != nil {
 			settle(i, checks[i])

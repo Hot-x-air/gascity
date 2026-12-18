@@ -206,15 +206,16 @@ func crossStoreGateID(store beads.GraphStore, control beads.Bead, blockerID stri
 // A scope abort (scopeAbortSkippedCloseReason) closes only the members of one
 // scope, which a gate never is.
 var controllerCloseReasons = map[string]bool{
-	molecule.SubtreeClosedReason:                      true,
-	sourceworkflow.WorkflowSubtreeClosedReason:        true,
-	sourceworkflow.WorkflowSkippedCloseReason:         true,
-	sourceworkflow.RunCanceledCloseReason:             true,
-	workflowCanceledMemberCloseReason:                 true,
-	sourceworkflow.HookSkipDoneWorkflowCloseReason:    true,
-	sourceworkflow.HookInputPurgedWorkflowCloseReason: true,
-	sourceworkflow.WorkflowInputSweepCloseReason:      true,
-	sourceworkflow.StaleOrderWispCloseReason:          true,
+	molecule.SubtreeClosedReason:                         true,
+	sourceworkflow.WorkflowSubtreeClosedReason:           true,
+	sourceworkflow.WorkflowSkippedCloseReason:            true,
+	sourceworkflow.RunCanceledCloseReason:                true,
+	workflowCanceledMemberCloseReason:                    true,
+	sourceworkflow.HookSkipDoneWorkflowCloseReason:       true,
+	sourceworkflow.LegacyHookSkipDoneWorkflowCloseReason: true,
+	sourceworkflow.HookInputPurgedWorkflowCloseReason:    true,
+	sourceworkflow.WorkflowInputSweepCloseReason:         true,
+	sourceworkflow.StaleOrderWispCloseReason:             true,
 }
 
 // IsControllerClosedCrossStoreGate reports whether gate is a closed

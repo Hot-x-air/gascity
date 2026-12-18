@@ -80,6 +80,12 @@ const RunCanceledCloseReason = "run canceled via POST /runs/{id}/cancel"
 // its own copy; a cmd/gc test pins that the two agree).
 const HookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already settled; nothing to do"
 
+// LegacyHookSkipDoneWorkflowCloseReason is the pre-settlement wording that
+// earlier gc hook --claim builds stamped. Gates closed with it before an
+// upgrade still have to read as controller closes, so dispatch keeps it in
+// controllerCloseReasons beside the current reason.
+const LegacyHookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+
 // WorkflowInputSweepCloseReason is the close_reason the controller's workflow
 // input sweep stamps on every open bead of a settled workflow root.
 const WorkflowInputSweepCloseReason = "workflow input sweep: input convoy work already settled; nothing to do"

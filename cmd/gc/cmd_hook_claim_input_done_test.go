@@ -970,23 +970,20 @@ func TestWorkflowInputSweepSkipsConcurrentlyClaimedStep(t *testing.T) {
 	}
 }
 
-// claimBetweenCheckAndCloseStore returns the pre-claim step row and claims it
-// immediately after, so the sweep's conditional close must lose the revision
-// race and leave the step to the live worker.
+// claimBetweenCheckAndCloseStore claims the step when the sweep applies its
+// guarded batch, so the batch must lose the revision race and leave the step
+// to the live worker.
 type claimBetweenCheckAndCloseStore struct {
 	*beads.MemStore
 	stepID string
 	once   sync.Once
 }
 
-func (s *claimBetweenCheckAndCloseStore) Get(id string) (beads.Bead, error) {
-	b, err := s.MemStore.Get(id)
-	if err == nil && id == s.stepID {
-		s.once.Do(func() {
-			_ = s.Update(id, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
-		})
-	}
-	return b, err
+func (s *claimBetweenCheckAndCloseStore) ApplyGuarded(ctx context.Context, b beads.GuardedBatch) (beads.GuardedResult, error) {
+	s.once.Do(func() {
+		_ = s.Update(s.stepID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr("worker-1")})
+	})
+	return s.MemStore.ApplyGuarded(ctx, b)
 }
 
 func TestWorkflowInputSweepSkipsClaimBetweenCheckAndClose(t *testing.T) {
@@ -1195,5 +1192,34 @@ func TestWorkflowInputSweepResumesAfterCursor(t *testing.T) {
 	}
 	if cr.workflowInputSweepPos.Scope != "city" || cr.workflowInputSweepPos.RootID != roots[1].ID {
 		t.Fatalf("cursor = %+v, want city/%s", cr.workflowInputSweepPos, roots[1].ID)
+	}
+}
+
+// The sweep has no claiming seat identity, so a member already assigned to the
+// seat that will work it must wait rather than read as handed off to another
+// lane.
+func TestWorkflowInputSweepWaitsForAssignedInput(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	workHandle := beads.WorkStore{Store: store}
+	root, step, workBead := seedSplitWorkflow(t, graph, workHandle, beads.Bead{Title: "assigned work", Metadata: map[string]string{"stage": "built"}})
+	if err := store.Update(workBead.ID, beads.UpdateOpts{Assignee: strPtr("worker-1")}); err != nil {
+		t.Fatalf("assign work: %v", err)
+	}
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: workHandle}, &report)
+	if report.Retired != 0 {
+		t.Fatalf("report = %+v, want no retirement while a member is assigned", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := store.Get(id)
+		if err != nil || got.Status == "closed" {
+			t.Fatalf("%s = %+v, %v; want open", id, got, err)
+		}
+	}
+	gotWork, err := store.Get(workBead.ID)
+	if err != nil || gotWork.Assignee != "worker-1" || gotWork.Status == "closed" {
+		t.Fatalf("assigned work = %+v, %v; want open and assigned", gotWork, err)
 	}
 }

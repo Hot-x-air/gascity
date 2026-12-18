@@ -177,6 +177,8 @@ type CityRuntime struct {
 	// root checked when a pass hits its budget; only the sweep goroutine reads
 	// or writes it (workflow_input_sweep.go).
 	workflowInputSweepPos workflowInputSweepPos
+	// workflowInputSweepNoticed records oversized roots already reported once.
+	workflowInputSweepNoticed map[string]bool
 
 	// routeRecovery is the route-repair lane: an event-fed delta pass in the
 	// tick and a cadenced authoritative scan behind it. Created on first use so

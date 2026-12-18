@@ -52,6 +52,12 @@ type workflowInputSweepReport struct {
 	Failed  int
 }
 
+// errWorkflowInputSweepTooLarge marks a settled subtree above the guarded
+// batch's item cap. The sweep leaves it open and reports it once rather than
+// failing every minute; a seat polling it can still retire it through the
+// claim path.
+var errWorkflowInputSweepTooLarge = errors.New("workflow input sweep: subtree exceeds guarded batch limit")
+
 // runWorkflowInputSweepLoop polls the workflow input sweep off-tick until ctx
 // ends.
 func (cr *CityRuntime) runWorkflowInputSweepLoop(ctx context.Context) {
@@ -171,7 +177,7 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 		}
 		cr.workflowInputSweepPos = workflowInputSweepPos{Scope: scope.name, RootID: root.ID}
 		report.Scanned++
-		verdict, err := workflowInputDoneOver(ctx, graphLive, workLive, nil, members, root, nil, nil)
+		verdict, err := workflowInputDoneOver(ctx, graphLive, workLive, nil, members, root, nil, nil, false)
 		if err != nil {
 			report.Failed++
 			if cr.stderr != nil {
@@ -195,7 +201,7 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 		if convoy.IsTerminalStatus(freshRoot.Status) || !sourceworkflow.IsWorkflowRoot(freshRoot) || workflowRootIDForInputCheck(freshRoot) != freshRoot.ID {
 			continue
 		}
-		verdict, err = workflowInputDoneOver(ctx, graphLive, workLive, nil, members, freshRoot, nil, nil)
+		verdict, err = workflowInputDoneOver(ctx, graphLive, workLive, nil, members, freshRoot, nil, nil, false)
 		if err != nil {
 			report.Failed++
 			if cr.stderr != nil {
@@ -208,6 +214,10 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 		}
 		retired, err := retireSweepWorkflowSubtree(ctx, scope.graph, root.ID)
 		if err != nil {
+			if errors.Is(err, errWorkflowInputSweepTooLarge) {
+				cr.noteWorkflowInputSweepOversized(scope.name, root.ID, err)
+				continue
+			}
 			report.Failed++
 			if cr.stderr != nil {
 				fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): retiring %s: %v\n", cr.logPrefix, scope.name, root.ID, err) //nolint:errcheck // best-effort stderr
@@ -252,6 +262,21 @@ func listWorkflowInputSweepRoots(graphLive beads.LiveReader) ([]beads.Bead, erro
 	return roots, nil
 }
 
+// noteWorkflowInputSweepOversized logs an oversized subtree once per root so a
+// pass neither fails on it every minute nor hides the limit.
+func (cr *CityRuntime) noteWorkflowInputSweepOversized(scopeName, rootID string, err error) {
+	if cr.workflowInputSweepNoticed == nil {
+		cr.workflowInputSweepNoticed = make(map[string]bool)
+	}
+	if cr.workflowInputSweepNoticed[rootID] {
+		return
+	}
+	cr.workflowInputSweepNoticed[rootID] = true
+	if cr.stderr != nil {
+		fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): skipping %s until a claim retires it: %v\n", cr.logPrefix, scopeName, rootID, err) //nolint:errcheck // best-effort stderr
+	}
+}
+
 // retireSweepWorkflowSubtree retires rootID and its non-terminal steps only
 // when every one is still unowned and not in_progress, applying one guarded
 // batch with each row's live revision. A claim or ownership change landing
@@ -294,7 +319,7 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, roo
 	}
 	toClose = append(toClose, root)
 	if len(toClose) > beads.MaxGuardedItems {
-		return false, fmt.Errorf("workflow %s has %d open beads, above the %d-item guarded batch limit", rootID, len(toClose), beads.MaxGuardedItems)
+		return false, fmt.Errorf("%w: %s has %d open beads, limit %d", errWorkflowInputSweepTooLarge, rootID, len(toClose), beads.MaxGuardedItems)
 	}
 	metadata := skipDoneWorkflowMetadata()
 	metadata["close_reason"] = workflowInputSweepReason

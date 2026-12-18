@@ -2720,7 +2720,7 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	members := func(convoyID string) ([]beads.Bead, error) {
 		return convoy.MembersIn(convoy.MemberClasses{Convoy: work}, convoyID, true)
 	}
-	return workflowInputDoneOver(ctx, graph, work, graphLeg, members, candidate, identityCandidates, prove)
+	return workflowInputDoneOver(ctx, graph, work, graphLeg, members, candidate, identityCandidates, prove, true)
 }
 
 // workflowInputGraphReader is the read a workflow input check makes of the
@@ -2737,7 +2737,7 @@ type workflowInputGraphReader interface {
 // (workflowInputVerdictsBatch) both answer through it, and the batch's cache
 // holds only what the one-id reads would answer (workflowInputPrefetch), so
 // the two agree about what a workflow's input state is.
-func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, work workflowInputReader, graphLeg []workflowInputReader, members func(convoyID string) ([]beads.Bead, error), candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, work workflowInputReader, graphLeg []workflowInputReader, members func(convoyID string) ([]beads.Bead, error), candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver, allowHandoff bool) (workflowInputVerdict, error) {
 	rootID := workflowRootIDForInputCheck(candidate)
 	if rootID == "" {
 		return workflowInputVerdict{}, nil
@@ -2779,9 +2779,9 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 		return purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove)
 	}
 	settleKey, settleValue := workflowInputSettleRule(root)
-	settled, err := workflowInputMembersSettled(tracked, identityCandidates, func() ([]string, error) {
+	settled, err := workflowInputMembersSettledWithPolicy(tracked, identityCandidates, func() ([]string, error) {
 		return workflowStepAssignees(graph, rootID)
-	}, settleKey, settleValue)
+	}, settleKey, settleValue, allowHandoff)
 	if err != nil || !settled {
 		return pending, err
 	}
@@ -2796,6 +2796,15 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 // wait. seats lists those seats, and is read at most once, only for a member
 // that needs it. An empty rule means no member leaves the lane by metadata.
 func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), settleKey, settleValue string) (bool, error) {
+	return workflowInputMembersSettledWithPolicy(members, identityCandidates, seats, settleKey, settleValue, true)
+}
+
+// workflowInputMembersSettledWithPolicy is workflowInputMembersSettled with
+// the handoff rule switchable. The sweep passes allowHandoff=false so an
+// assigned member waits: with no claiming seat identity, the sweep cannot tell
+// a member assigned to the seat about to work it from a genuine handoff to
+// another lane.
+func workflowInputMembersSettledWithPolicy(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), settleKey, settleValue string, allowHandoff bool) (bool, error) {
 	var workflowSeats []string
 	seatsRead := false
 	for _, m := range members {
@@ -2808,7 +2817,7 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
 			continue
 		}
-		if strings.TrimSpace(m.Assignee) == "" || hookClaimHasIdentity(m.Assignee, identityCandidates) {
+		if strings.TrimSpace(m.Assignee) == "" || !allowHandoff || hookClaimHasIdentity(m.Assignee, identityCandidates) {
 			return false, nil
 		}
 		// A seat that ran a step of this workflow is its own pool worker
