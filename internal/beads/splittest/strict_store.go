@@ -184,6 +184,7 @@ var (
 	_ beads.ConditionalAssignmentReleaser    = (*StrictStore)(nil)
 	_ beads.ConditionalWriterHandleProvider  = (*StrictStore)(nil)
 	_ beads.ConditionalWritesResolveTargeter = (*StrictStore)(nil)
+	_ beads.GuardedBatcherHandleProvider     = (*StrictStore)(nil)
 	_ beads.BatchDeleter                     = (*StrictStore)(nil)
 	_ beads.ForeignIDCreator                 = (*StrictStore)(nil)
 	_ beads.Counter                          = (*StrictStore)(nil)
@@ -679,6 +680,14 @@ func (s *StrictStore) GraphApplyHandle() (beads.GraphApplyStore, bool) {
 // beads.ConditionalWriter for a leaf that lacks it.
 func (s *StrictStore) ConditionalWriterHandle() (beads.ConditionalWriter, bool) {
 	return beads.ConditionalWriterFor(s.Store)
+}
+
+// GuardedBatcherHandle forwards the leaf's guarded-batch capability the same
+// way ConditionalWriterHandle forwards conditional writes, so a store wrapper
+// above this strict leaf still sees the batch capability production wrappers
+// expose.
+func (s *StrictStore) GuardedBatcherHandle() (beads.GuardedBatcher, bool) {
+	return beads.GuardedBatcherFor(s.Store)
 }
 
 // ConditionalWritesResolveTarget declares the wrapped leaf as the

@@ -173,6 +173,14 @@ type CityRuntime struct {
 	orderRescanLast         time.Time
 	trace                   *sessionReconcilerTraceManager
 
+	// workflowInputSweepPos resumes the workflow input sweep after the last
+	// root checked when a pass hits its budget; only the sweep goroutine reads
+	// or writes it (workflow_input_sweep.go).
+	workflowInputSweepPos workflowInputSweepPos
+	// workflowInputSweepNoticed records oversized roots already reported once,
+	// mapped to the scope name that reported them.
+	workflowInputSweepNoticed map[string]string
+
 	// routeRecovery is the route-repair lane: an event-fed delta pass in the
 	// tick and a cadenced authoritative scan behind it. Created on first use so
 	// a directly-constructed runtime needs no wiring.

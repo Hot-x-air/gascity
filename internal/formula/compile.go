@@ -356,6 +356,23 @@ func toRecipeWithGraph(f *Formula, graphWorkflow bool) (*Recipe, error) {
 		}
 		rootStep.Metadata[beadmeta.FormulaNameMetadataKey] = f.Formula
 	}
+	// The declared input-settlement rule is the one formula metadata allowed
+	// onto the root bead. Other gc.* formula metadata stays inspection-only so
+	// a formula cannot stamp runtime control keys such as gc.input_convoy_id,
+	// gc.drain_control_id or gc.outcome onto a poured root.
+	for _, key := range []string{beadmeta.InputSettleKeyMetadataKey, beadmeta.InputSettleValueMetadataKey} {
+		value, ok := f.Metadata[key].(string)
+		if !ok {
+			continue
+		}
+		if _, exists := rootStep.Metadata[key]; exists {
+			continue
+		}
+		if rootStep.Metadata == nil {
+			rootStep.Metadata = map[string]string{}
+		}
+		rootStep.Metadata[key] = value
+	}
 	defPriority := 2
 	rootStep.Priority = &defPriority
 	r.Steps = append(r.Steps, rootStep)

@@ -18,7 +18,9 @@ type Recipe struct {
 	Description string
 
 	// Metadata is formula-level metadata preserved for inspection APIs.
-	// It is not copied into bead metadata.
+	// It is not copied into bead metadata, except the declared input-settlement
+	// pair gc.input_settle_key and gc.input_settle_value, which compile copies
+	// onto the workflow root when present as strings.
 	Metadata map[string]any
 
 	// Steps is the flattened, ordered step list. Steps[0] is always the
