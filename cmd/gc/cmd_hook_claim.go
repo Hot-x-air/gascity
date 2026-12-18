@@ -2508,9 +2508,9 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 
 // retireDoneWorkflowCandidates drops every candidate this session would serve
 // (an adoptable/ready assignment of its own, or a claimable routed row) whose
-// workflow's input convoy work is already settled (terminal, built, blocked,
-// held, or handed off), closing that workflow so the pool stops re-dispatching
-// it. A workflow poured for a bead that is
+// workflow's input convoy work is already settled (terminal, handed off, or on
+// a configured settled-stage handoff), closing that workflow so the pool stops
+// re-dispatching it. A workflow poured for a bead that is
 // already closed — merged and closed by a refinery after the pour, or slung
 // twice — otherwise loops forever: the worker finds nothing to do, drain-acks
 // while still holding its step, the reconciler wakes the same seat (holding
@@ -2623,7 +2623,7 @@ func hookRetireScanContext(ops hookClaimOps) (context.Context, context.CancelFun
 }
 
 // hookRetireCheckedWorkflow acts on one root's input check and reports whether
-// it retired the workflow: when the input convoy work is already terminal, or
+// it retired the workflow: when the input convoy work is already settled, or
 // proven to exist in no store, the root and its open steps are closed (as
 // skipped, or as a hard failure for purged input). Lookup and close failures,
 // and an absence proof that could not finish (a store that could hold the
@@ -2653,10 +2653,10 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 	switch verdict.State {
 	case workflowInputComplete:
 		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
-			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already terminal: %v\n", verdict.RootID, err) //nolint:errcheck
+			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already settled: %v\n", verdict.RootID, err) //nolint:errcheck
 			return false
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, built, blocked, held, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured handoff, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
 		return true
 	default:
 		missing := strings.Join(verdict.MissingIDs, ", ")
@@ -2673,15 +2673,16 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 // gc.root_bead_id, or itself when it is a root that carries
 // gc.input_convoy_id) and reports the state of the root's input convoy. The
 // input is complete when every member the convoy tracks is terminal, has left
-// the builder lane of the mol-do-work builder workflow (unassigned stage=built),
-// or is non-terminal but handed off to an assignee outside identityCandidates
-// (no longer ours to wait on); a member that is still waiting unassigned, or
-// still assigned to one of identityCandidates, keeps it pending. Blocked
-// members and members on a dispatch hold wait, because a hold can be lifted;
-// other formulas and drain item roots keep their own convention. A root with
-// no input convoy, or a convoy with no resolvable members, is never complete.
-// For a live graph.v2 root, input that prove proves absent — the convoy itself,
-// or every member it tracks — is purged.
+// the lane declared by the root's settlement metadata (an unassigned member
+// whose metadata[key] equals value), or is non-terminal but handed off to an
+// assignee outside identityCandidates (no longer ours to wait on); a member
+// that is still waiting unassigned, or still assigned to one of
+// identityCandidates, keeps it pending. Blocked members and members on a
+// dispatch hold wait, because a hold can be lifted; a root that declares no
+// settlement rule keeps its own convention. A root with no input convoy, or a
+// convoy with no resolvable members, is never complete. For a live graph.v2
+// root, input that prove proves absent (the convoy itself, or every member it
+// tracks) is purged.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2777,9 +2778,10 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 	if missing := unresolvedMemberIDs(tracked); purgeable && len(missing) == len(tracked) {
 		return purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove)
 	}
+	settleKey, settleValue := workflowInputSettleRule(root)
 	settled, err := workflowInputMembersSettled(tracked, identityCandidates, func() ([]string, error) {
 		return workflowStepAssignees(graph, rootID)
-	}, workflowInputUsesBuilderSettlement(root))
+	}, settleKey, settleValue)
 	if err != nil || !settled {
 		return pending, err
 	}
@@ -2787,20 +2789,20 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 }
 
 // workflowInputMembersSettled reports whether every one of members is
-// terminal, or — for the builder workflow that owns the convention — has
-// otherwise left the builder lane (unassigned stage=built), or is a
+// terminal, or has left the lane declared by settleKey/settleValue (an
+// unassigned member whose metadata[settleKey] equals settleValue), or is a
 // non-terminal member handed off to an assignee outside identityCandidates that
 // is not one of the workflow's own seats. Blocked members and dispatch holds
 // wait. seats lists those seats, and is read at most once, only for a member
-// that needs it.
-func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), builderWorkflow bool) (bool, error) {
+// that needs it. An empty rule means no member leaves the lane by metadata.
+func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), settleKey, settleValue string) (bool, error) {
 	var workflowSeats []string
 	seatsRead := false
 	for _, m := range members {
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
-		if builderWorkflow && workflowInputMemberLeftBuilderLane(m) {
+		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
 			continue
 		}
 		if strings.TrimSpace(m.Assignee) == "" || hookClaimHasIdentity(m.Assignee, identityCandidates) {
@@ -2823,39 +2825,40 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 	return true, nil
 }
 
+// A workflow root can declare an input-member settlement rule in its own
+// metadata: an unassigned tracked member whose metadata[settleKey] equals
+// settleValue has left the workflow's lane, so its step need not wait for it.
+// The rule lives in configuration, not in Go: the builder overlay sets
+// gc.input_settle_key=stage and gc.input_settle_value=built on its root.
 const (
-	workflowStageMetadataKey = "stage"
-	workflowStageBuilt       = "built"
-	// builderWorkflowFormulaName is the formula whose root declares stage=built
-	// as its builder handoff convention. Other input-convoy workflows (sling
-	// --on, drain items, review/closer workflows) keep their own waiting rules.
-	builderWorkflowFormulaName = "mol-do-work"
+	workflowInputSettleKeyMetadataKey   = "gc.input_settle_key"
+	workflowInputSettleValueMetadataKey = "gc.input_settle_value"
 )
 
-// workflowInputUsesBuilderSettlement reports whether root is the builder
-// workflow that owns the stage=built handoff convention. The formula declares
-// it in gc.formula_name; drain item roots are excluded even when they use the
-// same formula name.
-func workflowInputUsesBuilderSettlement(root beads.Bead) bool {
-	if strings.TrimSpace(root.Metadata[beadmeta.DrainControlIDMetadataKey]) != "" {
-		return false
+// workflowInputSettleRule returns the settlement rule root declares, or two
+// empty strings when it declares none.
+func workflowInputSettleRule(root beads.Bead) (key, value string) {
+	key = strings.TrimSpace(root.Metadata[workflowInputSettleKeyMetadataKey])
+	value = strings.TrimSpace(root.Metadata[workflowInputSettleValueMetadataKey])
+	if key == "" || value == "" {
+		return "", ""
 	}
-	return strings.TrimSpace(root.Metadata[beadmeta.FormulaNameMetadataKey]) == builderWorkflowFormulaName
+	return key, value
 }
 
-// workflowInputMemberLeftBuilderLane reports whether an unassigned tracked
-// member has already left the mol-do-work builder lane: a finished build
-// waiting for its closer (stage=built). Blocked members and dispatch holds
+// workflowInputMemberLeftLane reports whether an unassigned tracked member
+// matches the settlement rule the workflow root declared: metadata[settleKey]
+// equals settleValue (case-insensitive). Blocked members and dispatch holds
 // wait, because lifting the hold revives them. Assigned members are judged by
 // the handoff rule in workflowInputMembersSettled instead, so live ownership is
 // never retired out from under a seat. The check reads the bead's current
-// state: a built bead sent back for rework (stage cleared) is waiting again and
-// keeps its step.
-func workflowInputMemberLeftBuilderLane(m beads.Bead) bool {
-	if strings.TrimSpace(m.Assignee) != "" {
+// state: a member whose settled metadata is cleared for rework is waiting
+// again and keeps its step.
+func workflowInputMemberLeftLane(m beads.Bead, settleKey, settleValue string) bool {
+	if settleKey == "" || settleValue == "" || strings.TrimSpace(m.Assignee) != "" {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(m.Metadata[workflowStageMetadataKey]), workflowStageBuilt)
+	return strings.EqualFold(strings.TrimSpace(m.Metadata[settleKey]), settleValue)
 }
 
 // workflowStepAssignees lists every seat recorded on any step (open or closed)
@@ -2908,7 +2911,7 @@ func skipDoneWorkflowMetadata() map[string]string {
 	}
 }
 
-const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already settled; nothing to do"
 
 // hookInputDoneWithBdStore is the default InputVerdict seam: workflowInputDone
 // over the bd store at dir.

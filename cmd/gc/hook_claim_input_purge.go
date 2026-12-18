@@ -23,7 +23,8 @@ const (
 	// could not settle: the candidate stays claimable.
 	workflowInputPending workflowInputState = iota
 	// workflowInputComplete is input whose tracked work is terminal, left the
-	// builder lane (built, blocked, or held), or was handed off to another
+	// lane declared by the root's settlement metadata (an unassigned settled
+	// stage), or was handed off to another
 	// lane: the workflow is retired as skipped.
 	workflowInputComplete
 	// workflowInputPurged is input proven to exist in no store of the city:

@@ -309,8 +309,8 @@ func prefetchWorkflowInputs(ctx context.Context, reads workflowInputBatchReads, 
 			if seenSeatRoot[rootID] {
 				continue
 			}
-			builder := workflowInputUsesBuilderSettlement(rootByID[rootID])
-			if !workflowInputHandedOff(p, convoyID, identityCandidates, builder) {
+			settleKey, settleValue := workflowInputSettleRule(rootByID[rootID])
+			if !workflowInputHandedOff(p, convoyID, identityCandidates, settleKey, settleValue) {
 				continue
 			}
 			seenSeatRoot[rootID] = true
@@ -332,11 +332,11 @@ func (p *workflowInputPrefetch) membersCached(convoyID string) bool {
 }
 
 // workflowInputHandedOff reports whether the check of a workflow whose input is
-// convoyID can read the workflow's step seats: some non-terminal, non-settled
-// member is assigned outside identityCandidates (workflowInputMembersSettled).
-// A builder workflow skips an unassigned stage=built member just as the check
-// does.
-func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityCandidates []string, builderWorkflow bool) bool {
+// convoyID can read the workflow's step seats: some non-terminal,
+// non-settled member is assigned outside identityCandidates
+// (workflowInputMembersSettled). A member matching the workflow's declared
+// settlement rule is skipped just as the check does.
+func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityCandidates []string, settleKey, settleValue string) bool {
 	members, err := convoy.MembersVia(p, convoyID, true)
 	if err != nil {
 		return false
@@ -345,7 +345,7 @@ func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityC
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
-		if builderWorkflow && workflowInputMemberLeftBuilderLane(m) {
+		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
 			continue
 		}
 		// The check stops at the first member still unassigned or still ours,

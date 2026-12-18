@@ -356,6 +356,23 @@ func toRecipeWithGraph(f *Formula, graphWorkflow bool) (*Recipe, error) {
 		}
 		rootStep.Metadata[beadmeta.FormulaNameMetadataKey] = f.Formula
 	}
+	// Formula metadata in the gc.* namespace is configuration the workflow root
+	// declares (for example gc.input_settle_key/value). Copy string values onto
+	// the root without overwriting the compiler's own keys.
+	for key, raw := range f.Metadata {
+		if !strings.HasPrefix(key, "gc.") {
+			continue
+		}
+		if _, exists := rootStep.Metadata[key]; exists {
+			continue
+		}
+		if value, ok := raw.(string); ok {
+			if rootStep.Metadata == nil {
+				rootStep.Metadata = map[string]string{}
+			}
+			rootStep.Metadata[key] = value
+		}
+	}
 	defPriority := 2
 	rootStep.Priority = &defPriority
 	r.Steps = append(r.Steps, rootStep)
