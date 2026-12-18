@@ -634,13 +634,13 @@ func TestHookContinuationNudgeEnqueueUnderLane(t *testing.T) {
 			if err != nil {
 				t.Fatalf("creating the session row: %v", err)
 			}
-			prevOpen, prevPoller, prevRing := openOwnedNudgeBeadStore, startNudgePoller, cliLaneRing
-			t.Cleanup(func() { openOwnedNudgeBeadStore, startNudgePoller, cliLaneRing = prevOpen, prevPoller, prevRing })
-			openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
+			prevOpen, prevPoller, prevRing := openOwnedNudgeBeadStoreErr, startNudgePoller, cliLaneRing
+			t.Cleanup(func() { openOwnedNudgeBeadStoreErr, startNudgePoller, cliLaneRing = prevOpen, prevPoller, prevRing })
+			openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
 				if tc.unopened {
-					return beads.NudgesStore{}, nil
+					return beads.NudgesStore{}, nil, nil
 				}
-				return beads.NudgesStore{Store: store}, tc.opened(store)
+				return beads.NudgesStore{Store: store}, tc.opened(store), nil
 			}
 			var pollers, rings []string
 			startNudgePoller = func(_, _, sessionName string) error {

@@ -30,17 +30,17 @@ import (
 func TestFileNudgeQueueConformance(t *testing.T) {
 	var mu sync.Mutex
 	stores := map[string]*beads.MemStore{}
-	prev := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(cityPath string) (beads.NudgesStore, beads.Store) {
+	prev := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(cityPath string) (beads.NudgesStore, beads.Store, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		store := stores[cityPath]
 		if store == nil {
-			return beads.NudgesStore{}, nil
+			return beads.NudgesStore{}, nil, nil
 		}
-		return beads.NudgesStore{Store: store}, store
+		return beads.NudgesStore{Store: store}, store, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prev })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prev })
 
 	for _, leg := range []struct {
 		name      string
@@ -85,12 +85,12 @@ func TestFileNudgeQueueZeroStoreRollbackPaysAndWithdrawOpensNoStore(t *testing.T
 	city := t.TempDir()
 	mem := beads.NewMemStore()
 	opens := 0
-	prev := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
+	prev := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
 		opens++
-		return beads.NudgesStore{Store: mem}, mem
+		return beads.NudgesStore{Store: mem}, mem, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prev })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prev })
 
 	now := time.Now().UTC()
 	roll := newQueuedNudgeWithOptions("alpha", "m", "session", now, queuedNudgeOptions{ID: "n-roll"})
@@ -378,22 +378,32 @@ func TestEnqueueWithUnavailableShadowStoreLeavesCorruptQueue(t *testing.T) {
 	}
 }
 
-// A city with no bead store at all recovers a corrupt queue as an explicit
-// empty queue, so enqueue keeps working instead of blocking forever.
-func TestEnqueueCorruptQueueInNoStoreCityStartsEmpty(t *testing.T) {
+// A city without a usable store takes the retry path on a corrupt queue: the
+// recovery error is returned and the corrupt file stays for when a store opens.
+func TestEnqueueCorruptQueueWithoutUsableStoreLeavesCorruptQueue(t *testing.T) {
 	h := newNQCharHarness(t)
-	h.setState("{not json\n")
+	path := nudgequeue.StatePath(h.city)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	torn := []byte("{not json\n")
+	if err := os.WriteFile(path, torn, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	h.storeOff = true
-	if err := enqueueQueuedNudgeWithStore(h.city, beads.NudgesStore{}, h.item("n-1", "alpha", 0, queuedNudgeOptions{})); err != nil {
-		t.Fatalf("enqueue in a no-store city: %v", err)
+	err := enqueueQueuedNudgeWithStore(h.city, beads.NudgesStore{}, h.item("n-1", "alpha", 0, queuedNudgeOptions{}))
+	if err == nil || !strings.Contains(err.Error(), "opener returned no store") {
+		t.Fatalf("enqueue without a usable store = %v, want the no-store recovery error", err)
+	}
+	if kept, readErr := os.ReadFile(path); readErr != nil || !bytes.Equal(kept, torn) {
+		t.Fatalf("corrupt state.json changed without a usable store (err %v)", readErr)
 	}
 	h.storeOff = false
+	if err := enqueueQueuedNudgeWithStore(h.city, beads.NudgesStore{}, h.item("n-1", "alpha", 0, queuedNudgeOptions{})); err != nil {
+		t.Fatalf("retry in a city with a store: %v", err)
+	}
 	state := loadNudgeStateForTest(t, h.city)
 	if len(state.Pending) != 1 || state.Pending[0].ID != "n-1" {
-		t.Fatalf("pending in no-store city = %v, want n-1", nqCharItems(state.Pending))
-	}
-	matches, err := filepath.Glob(nudgequeue.StatePath(h.city) + ".corrupt-*")
-	if err != nil || len(matches) != 1 {
-		t.Fatalf("quarantined copies = %v, %v; want one", matches, err)
+		t.Fatalf("pending after retry = %v, want n-1", nqCharItems(state.Pending))
 	}
 }

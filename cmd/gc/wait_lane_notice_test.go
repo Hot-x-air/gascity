@@ -415,11 +415,11 @@ func TestWithdrawQueuedWaitNudgesCancelsTheNoticeInTheSessionsClass(t *testing.T
 	dispatchWaits(t, f)
 	op := waitNotice(t, f, st, wait)
 	nudgesClass := newLaneTestStore()
-	prev := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-		return beads.NudgesStore{Store: nudgesClass}, f.store
+	prev := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		return beads.NudgesStore{Store: nudgesClass}, f.store, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prev })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prev })
 	if err := withdrawQueuedWaitNudges(f.dir, []string{op.ID, "wait-legacy-1-1"}); err != nil {
 		t.Fatalf("withdrawQueuedWaitNudges: %v", err)
 	}
@@ -430,9 +430,9 @@ func TestWithdrawQueuedWaitNudgesCancelsTheNoticeInTheSessionsClass(t *testing.T
 
 // With no city store opened, the CLI's withdrawal of a notice says so.
 func TestWithdrawQueuedWaitNudgesReportsAnUnopenedCityStore(t *testing.T) {
-	prev := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) { return beads.NudgesStore{}, nil }
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prev })
+	prev := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) { return beads.NudgesStore{}, nil, nil }
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prev })
 	err := withdrawQueuedWaitNudges(t.TempDir(), []string{"gc-op-" + strings.Repeat("a", 26)})
 	if err == nil || !strings.Contains(err.Error(), "city store did not open") {
 		t.Fatalf("withdrawQueuedWaitNudges = %v, want the unopened city store reported", err)
@@ -871,14 +871,14 @@ func cliWaitCity(t *testing.T) *cliLaneCity {
 	clearGCEnv(t)
 	c := newCLILaneCity(t)
 	c.cityOnDisk(t)
-	prevFactory, prevNudges := openStoreFactoryForCity, openOwnedNudgeBeadStore
+	prevFactory, prevNudges := openStoreFactoryForCity, openOwnedNudgeBeadStoreErr
 	openStoreFactoryForCity = func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
 		return beads.StoreOpenResult{Store: c.store}, nil
 	}
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-		return beads.NudgesStore{Store: c.store}, c.store
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		return beads.NudgesStore{Store: c.store}, c.store, nil
 	}
-	t.Cleanup(func() { openStoreFactoryForCity, openOwnedNudgeBeadStore = prevFactory, prevNudges })
+	t.Cleanup(func() { openStoreFactoryForCity, openOwnedNudgeBeadStoreErr = prevFactory, prevNudges })
 	newNoticeLaneHost(t, c.laneFixture, "message")
 	return c
 }

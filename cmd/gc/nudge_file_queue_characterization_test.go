@@ -226,17 +226,6 @@ func newNQCharHarness(t *testing.T) *nqCharHarness {
 	}
 	h.rec = beadstest.NewOpRecordingStore(nqLockProbeStore{Store: beads.NewMemStore(), h: h})
 
-	prevOpen := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-		h.probe("store open")
-		h.opens++
-		if h.storeErr != nil || h.storeOff {
-			return beads.NudgesStore{}, nil
-		}
-		s := h.store()
-		return beads.NudgesStore{Store: s}, s
-	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
 	prevOpenErr := openOwnedNudgeBeadStoreErr
 	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
 		h.probe("store open")

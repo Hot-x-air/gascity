@@ -58,18 +58,17 @@ var openNudgeBeadStore = func(cityPath string) beads.NudgesStore {
 // resolver, and is how this bug class reproduces
 // (scripts/residency-boundary-patterns.txt, rule b).
 //
-// It is a seam for the same reason openNudgeBeadStore is, and is the one the
-// counting fake replaces: openNudgeBeadStore delegates here, so a test that
-// substitutes this var moves both forms at once and the two can never disagree.
-//
-// openOwnedNudgeBeadStoreErr is the owning form that keeps the open error. Queue
-// recovery uses it to tell a city with no store (zero store, nil error) from a
-// store that failed to open (error).
+// It is a seam for the same reason openNudgeBeadStore is. The base owning seam
+// is openOwnedNudgeBeadStoreErr, which also keeps the open error: every fake
+// replaces that one and the non-error forms delegate to it, so a fake observes
+// every owning open and the forms cannot disagree.
 var openOwnedNudgeBeadStoreErr = func(cityPath string) (beads.NudgesStore, beads.Store, error) {
 	return openNudgeBeadStoreOwned(cityPath)
 }
 
-var openOwnedNudgeBeadStore = func(cityPath string) (beads.NudgesStore, beads.Store) {
+// openOwnedNudgeBeadStore is the non-error owning form; it delegates to the
+// base seam openOwnedNudgeBeadStoreErr.
+func openOwnedNudgeBeadStore(cityPath string) (beads.NudgesStore, beads.Store) {
 	store, opened, _ := openOwnedNudgeBeadStoreErr(cityPath)
 	return store, opened
 }

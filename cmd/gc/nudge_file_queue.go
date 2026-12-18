@@ -1071,10 +1071,10 @@ func recoverNudgeQueueFromShadows(cityPath string) (*nudgequeue.State, error) {
 		return nil, fmt.Errorf("opening nudge shadow store: %w", err)
 	}
 	if store.Store == nil {
-		// This city has no store at all, not a store that failed to open.
-		// No shadow can exist, so an explicit empty queue is the valid rebuild
-		// and enqueue keeps working with the zero store.
-		return &nudgequeue.State{}, nil
+		// Production cannot reach this pair (an opener returns either a store
+		// or an error), but never mistake a broken opener for a valid empty
+		// rebuild: leave the corrupt queue for retry.
+		return nil, fmt.Errorf("opening nudge shadow store: opener returned no store")
 	}
 	shadows, err := nudgeFrontDoor(store).OpenShadows()
 	if err != nil {
