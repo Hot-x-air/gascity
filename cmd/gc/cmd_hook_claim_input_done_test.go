@@ -1487,3 +1487,50 @@ func TestWorkflowInputSweepSplitStoreMemberChangeInsideGraphBatch(t *testing.T) 
 		t.Fatalf("member = %+v, %v; want the concurrent claim kept", gotWork, err)
 	}
 }
+
+// The member guard touch must advance the member revision without changing its
+// normalized richer status state (SourceStatus, IndefinitelyDeferred), title or
+// status.
+func TestWorkflowInputSweepMemberGuardPreservesRicherStatus(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	work := beads.WorkStore{Store: store}
+	root, step, workBead := seedSplitWorkflow(t, graph, work, beads.Bead{
+		Title:                "built work",
+		Metadata:             map[string]string{"stage": "built"},
+		SourceStatus:         "deferred",
+		IndefinitelyDeferred: true,
+	})
+	before, err := store.Get(workBead.ID)
+	if err != nil {
+		t.Fatalf("get member before sweep: %v", err)
+	}
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: work}, &report)
+	if report.Retired != 1 || report.Failed != 0 {
+		t.Fatalf("report = %+v, want the workflow retired", report)
+	}
+	for _, id := range []string{root.ID, step.ID} {
+		got, err := store.Get(id)
+		if err != nil || got.Status != "closed" {
+			t.Fatalf("%s = %+v, %v; want closed", id, got, err)
+		}
+	}
+	got, err := store.Get(workBead.ID)
+	if err != nil {
+		t.Fatalf("get member after sweep: %v", err)
+	}
+	if got.Title != before.Title || got.Status != before.Status {
+		t.Fatalf("member title/status = %q/%q, want %q/%q", got.Title, got.Status, before.Title, before.Status)
+	}
+	if got.SourceStatus != "deferred" || !got.IndefinitelyDeferred {
+		t.Fatalf("member richer state = source %q deferred %v, want deferred/true", got.SourceStatus, got.IndefinitelyDeferred)
+	}
+	if got.Revision == before.Revision {
+		t.Fatalf("member revision = %d, want it advanced past %d", got.Revision, before.Revision)
+	}
+	if got.Metadata[beadmeta.InputSweepTouchMetadataKey] == "" {
+		t.Fatal("member guard touch metadata is missing")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -321,13 +322,16 @@ func (cr *CityRuntime) noteWorkflowInputSweepOversized(scopeName, rootID string,
 // (an unassigned in_progress root is the idle graph.v2 launch state). It runs
 // verify, which rechecks the root and input members live, immediately before
 // the guarded writes. The closed root and steps carry their live
-// ExpectedRevision, and every non-terminal input member is guarded by a
-// same-status update at its live ExpectedRevision: in the same batch when
-// graph and work share a store, otherwise in a member batch on the work store
-// immediately before the graph batch. A claim or ownership change landing
-// before the guarded write refuses it, so no step is closed on its own while
-// the root stays open. A store that cannot apply guarded batches leaves the
-// subtree open.
+// ExpectedRevision, and every non-terminal input member receives a guarded
+// metadata touch at its live ExpectedRevision (a fresh guard value in
+// gc.input_sweep_touch, leaving status untouched so normalized SourceStatus and
+// IndefinitelyDeferred survive): in the same batch when graph and work share a
+// store, otherwise in a member batch on the work store before the graph batch.
+// On one store a claim or ownership change landing before the batch refuses it
+// all. On separate stores, a work-store claim or rework landing after the live
+// re-verify and before the graph batch can still win the documented
+// cross-store window; earlier races refuse the batch and leave the subtree
+// open. A store that cannot apply guarded batches leaves the subtree open.
 func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, work beads.WorkStore, rootID string, verify func(context.Context) (bool, []beads.Bead, error)) (bool, error) {
 	live := beads.HandlesFor(graph).Live
 	graphBatcher, ok := beads.GuardedBatcherFor(graph)
@@ -397,15 +401,17 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, wor
 		if member.ID == "" || convoy.IsTerminalStatus(member.Status) {
 			continue
 		}
-		title := member.Title
 		revision := member.Revision
-		// A same-title touch bumps the member's revision without writing
-		// status, so it does not clear bd's richer SourceStatus or
-		// IndefinitelyDeferred state carried on normalized rows.
+		// A fresh metadata value is a real content change on every store, so
+		// the guarded touch advances the revision (a same-value write may leave
+		// it unchanged on bd-backed stores). It leaves status untouched, so bd's
+		// normalized SourceStatus and IndefinitelyDeferred state survive.
 		memberItems = append(memberItems, beads.GuardedItem{Update: &beads.GuardedUpdate{
 			ID:               member.ID,
 			ExpectedRevision: &revision,
-			Opts:             beads.UpdateOpts{Title: &title},
+			Opts: beads.UpdateOpts{Metadata: map[string]string{
+				beadmeta.InputSweepTouchMetadataKey: workflowInputSweepTouchValue(),
+			}},
 		}})
 	}
 	if beads.SameStore(graph, work) {
@@ -452,6 +458,14 @@ func retireSweepWorkflowSubtree(ctx context.Context, graph beads.GraphStore, wor
 		return false, err
 	}
 	return applied, nil
+}
+
+var workflowInputSweepTouchSeq atomic.Int64
+
+// workflowInputSweepTouchValue mints a fresh guard value for one member touch,
+// so two sweeps or retries never write the same metadata content.
+func workflowInputSweepTouchValue() string {
+	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), workflowInputSweepTouchSeq.Add(1))
 }
 
 // applySweepGuardedBatch applies one guarded batch and reports whether it

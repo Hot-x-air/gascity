@@ -249,10 +249,16 @@ const (
 	// member whose metadata[key] equals value has left the workflow's lane.
 	InputSettleKeyMetadataKey   = "gc.input_settle_key"
 	InputSettleValueMetadataKey = "gc.input_settle_value"
-	InstantiatingMetadataKey    = "gc.instantiating"
-	IterationMetadataKey        = "gc.iteration"
-	ItemRootKeyMetadataKey      = "gc.item_root_key"
-	KindMetadataKey             = "gc.kind"
+	// InputSweepTouchMetadataKey carries a fresh guard value written to a
+	// non-terminal input member by the workflow input sweep's revision-guarded
+	// close batch. It advances the member revision on every store while leaving
+	// status untouched, so normalized SourceStatus and IndefinitelyDeferred
+	// survive.
+	InputSweepTouchMetadataKey = "gc.input_sweep_touch"
+	InstantiatingMetadataKey   = "gc.instantiating"
+	IterationMetadataKey       = "gc.iteration"
+	ItemRootKeyMetadataKey     = "gc.item_root_key"
+	KindMetadataKey            = "gc.kind"
 	// CompletionFactsConvergedMetadataKey stamps a graph.v2 workflow root whose
 	// completion facts the completions backstop has fully reconciled: the root
 	// is closed, every listed step is closed, and every emittable fact is in
@@ -717,6 +723,7 @@ var KnownMetadataKeys = []string{
 	InputConvoyIDMetadataKey,
 	InputSettleKeyMetadataKey,
 	InputSettleValueMetadataKey,
+	InputSweepTouchMetadataKey,
 	InstantiatingMetadataKey,
 	IterationMetadataKey,
 	ItemRootKeyMetadataKey,
