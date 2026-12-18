@@ -1534,3 +1534,47 @@ func TestWorkflowInputSweepMemberGuardPreservesRicherStatus(t *testing.T) {
 		t.Fatal("member guard touch metadata is missing")
 	}
 }
+
+// Each member guard touch must write fresh metadata content (not a stable
+// value) and advance the member revision, so bd-backed stores that turn a
+// same-value write into a no-op still see a revision change.
+func TestWorkflowInputSweepMemberGuardTouchIsFresh(t *testing.T) {
+	store := beads.NewMemStore()
+	graph := beads.GraphStore{Store: store}
+	work := beads.WorkStore{Store: store}
+	_, _, firstWork := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "first built work", Metadata: map[string]string{"stage": "built"}})
+	_, _, secondWork := seedSplitWorkflow(t, graph, work, beads.Bead{Title: "second built work", Metadata: map[string]string{"stage": "built"}})
+	beforeFirst, err := store.Get(firstWork.ID)
+	if err != nil {
+		t.Fatalf("get first member before sweep: %v", err)
+	}
+	beforeSecond, err := store.Get(secondWork.ID)
+	if err != nil {
+		t.Fatalf("get second member before sweep: %v", err)
+	}
+	cr := &CityRuntime{stderr: io.Discard}
+	report := workflowInputSweepReport{}
+	cr.retireSettledInputWorkflowsInScope(context.Background(), workflowInputSweepScope{name: "city", graph: graph, work: work}, &report)
+	if report.Retired != 2 || report.Failed != 0 {
+		t.Fatalf("report = %+v, want both workflows retired", report)
+	}
+	gotFirst, err := store.Get(firstWork.ID)
+	if err != nil {
+		t.Fatalf("get first member after sweep: %v", err)
+	}
+	gotSecond, err := store.Get(secondWork.ID)
+	if err != nil {
+		t.Fatalf("get second member after sweep: %v", err)
+	}
+	firstTouch := gotFirst.Metadata[beadmeta.InputSweepTouchMetadataKey]
+	secondTouch := gotSecond.Metadata[beadmeta.InputSweepTouchMetadataKey]
+	if firstTouch == "" || secondTouch == "" {
+		t.Fatalf("guard touch values = %q/%q, want both set", firstTouch, secondTouch)
+	}
+	if firstTouch == secondTouch {
+		t.Fatalf("guard touch values both %q, want a fresh value per touch", firstTouch)
+	}
+	if gotFirst.Revision <= beforeFirst.Revision || gotSecond.Revision <= beforeSecond.Revision {
+		t.Fatalf("revisions = %d/%d from %d/%d, want both advanced", gotFirst.Revision, gotSecond.Revision, beforeFirst.Revision, beforeSecond.Revision)
+	}
+}
