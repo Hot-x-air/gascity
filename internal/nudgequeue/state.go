@@ -117,13 +117,9 @@ type State struct {
 	// dedupe ignore this bucket.
 	Retired []Item `json:"retired,omitempty"`
 
-	// DispatchSkips counts, by reason, how many times the supervisor
-	// dispatch tick's per-session loop has silently skipped a target
-	// without delivering (see dispatchAllQueuedNudges in cmd/gc). It is a
-	// running total since this state file was first created; there is no
-	// reset/rotation. Persisted here (rather than kept in-process) so it
-	// stays visible to a `gc nudge status` invocation running in a
-	// different process than the supervisor that incremented it.
+	// DispatchSkips holds the legacy skip totals. New increments go to
+	// dispatch-skips.json. Keep this field readable and intact for rollback,
+	// and combine both files for the city-wide totals in LoadDispatchSkips.
 	DispatchSkips map[string]int64 `json:"dispatch_skips,omitempty"`
 }
 
@@ -296,7 +292,30 @@ const nudgeQueueLockPollInterval = 10 * time.Millisecond
 // the in-memory State and returns, with no bead-store call, store open,
 // config load, census, socket or subprocess (ga-fsp5w9). A hold whose fn
 // leaves the state's bytes unchanged writes nothing.
-func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(*State) error) (err error) {
+func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(*State) error) error {
+	return withQueueLock(cityPath, verb, waitTimeout, func() error {
+		state, before, err := loadStateBytes(cityPath)
+		if err != nil {
+			return err
+		}
+		if err := fn(&state); err != nil {
+			return err
+		}
+		data, err := marshalState(state)
+		if err != nil {
+			return err
+		}
+		if before != nil && bytes.Equal(data, before) {
+			return nil
+		}
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
+			return fmt.Errorf("write nudge queue: %w", err)
+		}
+		return nil
+	})
+}
+
+func withQueueLock(cityPath, verb string, waitTimeout time.Duration, fn func() error) (err error) {
 	start := time.Now()
 	unlock, err := lockState(cityPath, waitTimeout)
 	if err != nil {
@@ -317,24 +336,84 @@ func withStateBounded(cityPath, verb string, waitTimeout time.Duration, fn func(
 		observeLock(LockSample{Verb: verb, Outcome: outcome, Wait: locked.Sub(start), Hold: time.Since(locked)})
 	}()
 
-	state, before, err := loadStateBytes(cityPath)
-	if err != nil {
-		return err
+	return fn()
+}
+
+// RecordDispatchSkipsWithin merges increments under the queue lock without
+// loading or rewriting state.json. The counters are telemetry, not part of
+// a delivery transaction. Both versions keep using the same bounded lock.
+func RecordDispatchSkipsWithin(cityPath string, counts map[string]int64, waitTimeout time.Duration) error {
+	changed := false
+	for _, n := range counts {
+		if n != 0 {
+			changed = true
+			break
+		}
 	}
-	if err := fn(&state); err != nil {
-		return err
-	}
-	data, err := marshalState(state)
-	if err != nil {
-		return err
-	}
-	if before != nil && bytes.Equal(data, before) {
+	if !changed {
 		return nil
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
-		return fmt.Errorf("write nudge queue: %w", err)
+	return withQueueLock(cityPath, "record_skips", waitTimeout, func() error {
+		path := dispatchSkipsPath(cityPath)
+		totals, err := loadDispatchSkipDeltas(path)
+		if err != nil {
+			return err
+		}
+		for reason, count := range counts {
+			if count != 0 {
+				totals[reason] += count
+			}
+		}
+		data, err := json.Marshal(totals)
+		if err != nil {
+			return fmt.Errorf("marshal nudge dispatch skips: %w", err)
+		}
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, append(data, '\n'), 0o644); err != nil {
+			return fmt.Errorf("write nudge dispatch skips: %w", err)
+		}
+		return nil
+	})
+}
+
+// LoadDispatchSkips combines legacy counts and sidecar increments. The
+// legacy counter stays in state.json, avoiding a two-file migration and
+// retaining any increments a rolled-back binary records there. Each read
+// sees a complete file and has no dependence on the queue lock.
+func LoadDispatchSkips(cityPath string) (map[string]int64, error) {
+	state, err := LoadState(cityPath)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	totals, err := loadDispatchSkipDeltas(dispatchSkipsPath(cityPath))
+	if err != nil {
+		return nil, err
+	}
+	for reason, count := range state.DispatchSkips {
+		totals[reason] += count
+	}
+	return totals, nil
+}
+
+func dispatchSkipsPath(cityPath string) string {
+	return citylayout.RuntimePath(cityPath, "nudges", "dispatch-skips.json")
+}
+
+func loadDispatchSkipDeltas(path string) (map[string]int64, error) {
+	totals := make(map[string]int64)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return totals, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read nudge dispatch skips: %w", err)
+	}
+	if err := json.Unmarshal(data, &totals); err != nil {
+		return nil, fmt.Errorf("parse nudge dispatch skips: %w", err)
+	}
+	if totals == nil {
+		return nil, errors.New("parse nudge dispatch skips: expected a JSON object")
+	}
+	return totals, nil
 }
 
 // UpdateIfChanged is WithState for a verb that is often a no-op. It first runs
