@@ -197,8 +197,10 @@ type nqCharHarness struct {
 	base time.Time
 	rec  *beadstest.OpRecordingStore
 
-	// storeOff makes every frame that opens its own store get none.
+	// storeOff makes every frame that opens its own store get none (a city
+	// with no store); storeErr makes the opener fail (unavailable store).
 	storeOff   bool
+	storeErr   error
 	failWrites bool
 	live       map[string]struct{}
 
@@ -224,17 +226,20 @@ func newNQCharHarness(t *testing.T) *nqCharHarness {
 	}
 	h.rec = beadstest.NewOpRecordingStore(nqLockProbeStore{Store: beads.NewMemStore(), h: h})
 
-	prevOpen := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
+	prevOpenErr := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
 		h.probe("store open")
 		h.opens++
+		if h.storeErr != nil {
+			return beads.NudgesStore{}, nil, h.storeErr
+		}
 		if h.storeOff {
-			return beads.NudgesStore{}, nil
+			return beads.NudgesStore{}, nil, nil
 		}
 		s := h.store()
-		return beads.NudgesStore{Store: s}, s
+		return beads.NudgesStore{Store: s}, s, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpenErr })
 	prevWork := openNudgeWorkStore
 	openNudgeWorkStore = func(string, string) (beads.Store, error) {
 		h.probe("work store open")
@@ -452,7 +457,7 @@ func TestNudgeFileQueueCharacterizationEnqueue(t *testing.T) {
 	})
 	good := h.readState()
 	h.setState("{not json\n")
-	h.step("enqueue n-e over an unreadable queue rolls back its shadow", func() string {
+	h.step("enqueue n-e over an unreadable queue recovers open shadows and keeps n-e", func() string {
 		return nqCharErr(v.enqueue(h.city, h.shadow(), h.item("n-e", "alpha", 0, queuedNudgeOptions{})))
 	})
 	h.setState(good)
