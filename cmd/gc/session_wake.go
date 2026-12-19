@@ -498,6 +498,31 @@ func setReconcilerDrainAckMetadata(sp runtime.Provider, name string, ds *drainSt
 	return nil
 }
 
+// clearDrainAckResidueAfterStart is the post-start clear. It removes the drain
+// ack an earlier incarnation left on the chair, but keeps an acknowledgement the
+// incarnation just started has already written (gc-snsf.80). A fast agent turn
+// can run `gc runtime drain-ack` before the controller commits the start; an
+// unconditional clear then erases the only drain the new process will ever ask
+// for, and the session idles until something else stops it.
+//
+// It keeps the ack only on positive proof: the source is the agent and the
+// requester stamp is the digest of startedToken, the instance token this start
+// handed the runtime. Each wake mints a new token, so a previous occupant's
+// stamp classifies as stale and is cleared. Any read error, an empty token, an
+// absent stamp or a reconciler-sourced ack clears exactly as before.
+func clearDrainAckResidueAfterStart(sp runtime.Provider, name, startedToken string) error {
+	if sp != nil && name != "" && strings.TrimSpace(startedToken) != "" {
+		source, err := sp.GetMeta(name, reconcilerDrainAckSourceKey)
+		if err == nil && strings.TrimSpace(source) == drainAckSourceAgentValue {
+			binding, bindErr := classifyAgentDrainAckBinding(sp, name, startedToken)
+			if bindErr == nil && binding == agentAckBindingCurrent {
+				return nil
+			}
+		}
+	}
+	return clearReconcilerDrainAckMetadata(sp, name)
+}
+
 func clearReconcilerDrainAckMetadata(sp runtime.Provider, name string) error {
 	if sp == nil {
 		return fmt.Errorf("session provider is nil")
