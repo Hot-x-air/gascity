@@ -1754,6 +1754,19 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 	if err != nil {
 		return "", false, fmt.Errorf("%s: loading workflow root %q for drain item launch metadata: %w", control.ID, runRootID, err)
 	}
+	// A drain item is a new self-rooted workflow over one member. It keeps
+	// its parent's own restrictions and adds the member's. The run root and
+	// control also exclude every other member's seats, marked member-only by
+	// sling; an item does not inherit those (gc-je5sg F2).
+	for i := range recipe.Steps {
+		for _, inherited := range []string{
+			beadmeta.InheritableExcludedClaimants(runRoot.Metadata),
+			beadmeta.InheritableExcludedClaimants(control.Metadata),
+			member.Metadata[beadmeta.ExcludeClaimantsMetadataKey],
+		} {
+			recipe.Steps[i].Metadata = beadmeta.MergeExcludedClaimants(recipe.Steps[i].Metadata, inherited)
+		}
+	}
 	result, err := molecule.Instantiate(context.Background(), storeMolecule, recipe, molecule.Options{
 		Vars:             runtimeVars,
 		ExternalDeps:     drainWorkflowExternalDeps(recipe, blockerIDs),
