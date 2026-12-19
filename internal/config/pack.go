@@ -2892,6 +2892,7 @@ func (ov *AgentOverride) toAgentPatch() *AgentPatch {
 		AssignedWorkDeferLimit:  ov.AssignedWorkDeferLimit,
 		SleepAfterIdle:          ov.SleepAfterIdle,
 		AutoReclaimStaleClaims:  ov.AutoReclaimStaleClaims,
+		RoutedClaimAllow:        ov.RoutedClaimAllow,
 		InstallAgentHooks:       ov.InstallAgentHooks,
 		Skills:                  ov.Skills,
 		MCP:                     ov.MCP,

@@ -1422,6 +1422,7 @@ go_test(
         "cmd_hook_claim_metadata_test.go",
         "cmd_hook_claim_read_budget_test.go",
         "cmd_hook_claim_receipt_ownership_test.go",
+        "cmd_hook_claim_routed_filter_test.go",
         "cmd_hook_claim_runid_test.go",
         "cmd_hook_claim_runmap_dir_test.go",
         "cmd_hook_claim_runmap_test.go",

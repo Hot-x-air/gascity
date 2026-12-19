@@ -1456,6 +1456,7 @@ export const zAgentPatch = z.object({
     Provider: z.string().nullable(),
     ResumeCommand: z.string().nullable(),
     Rig: z.string(),
+    RoutedClaimAllow: z.array(z.string()).nullable(),
     ScaleCheck: z.string().nullable(),
     ScaleCheckAuthoritative: z.boolean().nullable(),
     Scope: z.string().nullable(),

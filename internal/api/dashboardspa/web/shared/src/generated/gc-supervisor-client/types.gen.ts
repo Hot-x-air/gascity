@@ -125,6 +125,7 @@ export type AgentPatch = {
     Provider: string | null;
     ResumeCommand: string | null;
     Rig: string;
+    RoutedClaimAllow: Array<string> | null;
     ScaleCheck: string | null;
     ScaleCheckAuthoritative: boolean | null;
     Scope: string | null;
