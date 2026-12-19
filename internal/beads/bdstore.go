@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -481,6 +482,10 @@ type BdStore struct {
 	idPrefix    string          // bead ID prefix owned by this store, without trailing "-"
 
 	listSkipLabelsEnabled bool // whether bd list may receive --skip-labels
+
+	// listIDPushdownOff latches once bd list refuses --id (a bd older than
+	// the flag), so later ID-set reads skip the refused attempt.
+	listIDPushdownOff atomic.Bool
 
 	// relocatedClasses names the coordination classes this ledger does not
 	// serve. Empty on every city that keeps all classes on one store, which is
@@ -3205,7 +3210,7 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		args = append(args, "--skip-labels")
 	}
 
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.runBDListWithIDs(args, serverQuery.IDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bd list: %w", err)
 	}
@@ -3259,9 +3264,9 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// IDs is exact only Go-side (see ListQuery.Matches): --id is pushed only
+	// when bd accepts it and the set fits (runBDListWithIDs), so a bd-side
+	// limit could truncate before the matching IDs are even fetched.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -3350,6 +3355,10 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	// An ID set narrows the read too, as --id does for the bd list leg.
+	if idClause, ok := bdQueryIDClause(serverQuery.IDs); ok {
+		clauses = append(clauses, idClause)
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
