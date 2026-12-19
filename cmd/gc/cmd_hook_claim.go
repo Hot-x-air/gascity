@@ -115,7 +115,8 @@ var hookClaimMutationTimeout = 10 * time.Second
 // than whatever sliver of the window the read left, so a found bead is always
 // claimable; the straddle unwind fires only past window + that reserve.
 //
-// The read deadline (hookClaimReadBudget, 10 s) binds first: no read runs and
+// The read deadline (hookClaimReadBudget, 10 s unless GC_HOOK_CLAIM_READ_BUDGET
+// sets it) binds first: no read runs and
 // no write starts past it, whatever the window says, so the window refuses a
 // claim on its own only when GC_HOOK_CLAIM_WINDOW sets it below the read
 // budget.
@@ -995,10 +996,12 @@ var hookClaimWriteCap = 5 * time.Second
 
 // hookClaimAnswerBudget is how long after it starts `gc hook --claim` has
 // printed its result: the read budget, then one write's cap. It must fit the
-// shortest caller timeout in the city, the 15 s a provider hook callback gets
-// (defaultHookRunTimeout). A caller that kills the command first gets no JSON
-// at all, and the seat drains without claiming even when work was there
-// (gc-snsf.238).
+// timeout of the direct agent turn that runs the claim (provider callback
+// lanes are refused before any read, so their 15 s defaultHookRunTimeout never
+// wraps a claim). With the default budget it fits 15 s; a city that raises
+// GC_HOOK_CLAIM_READ_BUDGET must keep its seats' tool timeouts above this. A
+// caller that kills the command first gets no JSON at all, and the seat drains
+// without claiming even when work was there (gc-snsf.238).
 func hookClaimAnswerBudget() time.Duration {
 	return hookClaimReadBudget + hookClaimWriteCap
 }
