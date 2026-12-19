@@ -164,8 +164,8 @@ Entries older than the retention window are pruned on each run.
 **Why.** The controller's claims-stall guard notices when an agent
 template's seats stop claiming the routed work they were spawned for: a
 provider out of usage, an expired account, a CLI that never reads its prompt.
-It holds the template's spawns back and records `agent.claims_stalled`; a seat
-that claims again records `agent.claims_resumed`. Events alone reach only the
+It records `agent.claims_stalled` without changing demand or draining seats;
+a seat that claims again records `agent.claims_resumed`. Events alone reach only the
 event log. On 2026-10-31 a review lane stood dead for ten hours while ~1,400
 seats came and went, and nobody was told.
 
@@ -174,15 +174,14 @@ which reads both event types over a lookback window and mails through
 `escalate.sh` to `$GC_ESCALATION_RECIPIENT` (default `human`):
 
 - a stall mails once per episode: the incident key and fingerprint are the
-  episode the guard names, so its probe alerts are not mailed again
+  episode the guard names
   (`escalate.sh` reminds once a day while the stall stands);
 - a resumption resolves that incident and mails one short note; an episode
   that is already over is reported by its resumption alone.
 
 **Loud-fail.** An undeliverable mail exits non-zero, so the controller logs
 the order's output. It is sent again by the next run that still finds the
-event inside the lookback: the next matching event (a probe alert, the
-resumption) runs the order. An event read that fails, or `gc events` output
+event inside the lookback: the next matching event runs the order. An event read that fails, or `gc events` output
 that does not decode, also exits non-zero and mails nothing; a window with no
 event is a clean run.
 

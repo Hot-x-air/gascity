@@ -78,13 +78,11 @@ const (
 	// in a row failed to start, were escalated by the work ladder for an
 	// unanswered trigger, or stayed unclaimed past the claim deadline while
 	// their trigger waited. It is an operator alert (the core pack's
-	// notify-on-claims-stalled order mails it); the payload says what the
-	// guard did about it and until when, and it is raised again, in the same
-	// episode, each time a probe seat fails.
+	// notify-on-claims-stalled order mails it), with no change to demand.
 	AgentClaimsStalled = "agent.claims_stalled"
 	// AgentClaimsResumed fires when a stall the guard found ends: a seat on
 	// the stalled provider claimed its work, or a config change moved the
-	// template off it. Any hold on the template's demand is lifted.
+	// template off it.
 	AgentClaimsResumed = "agent.claims_resumed"
 	// HookClaimReclaimedStale fires when gc hook --claim (ga-7rj87d), opted in
 	// via config.Agent.AutoReclaimStaleClaims, recovers a route-matched
