@@ -45,6 +45,10 @@ func mainExitCode(args []string, stdout, stderr io.Writer) int {
 	// Also before dispatch: every MySQL connection config copies the driver
 	// logger when it is built (mysql_driver_log.go).
 	installMySQLDriverLogger()
+	// Also before any store opens: beads keeps its circuit-breaker file under
+	// the temp directory and rewrites it on every successful write
+	// (beads_circuit_dir.go).
+	redirectBeadsCircuitDir()
 	// A test-only cadence hook (internal/clock.BackstopSpeedupEnv) announces
 	// itself before anything else runs, active or ignored.
 	clock.AnnounceBackstopSpeedup(stderr)
