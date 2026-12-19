@@ -88,6 +88,27 @@ func (c *City) Init(provider string) {
 	})
 }
 
+// InitWithCPUUsage is Init and returns the CPU time (user+system) consumed by
+// the gc init invocation, including a proxy-stall retry if one occurs. A
+// fast-path test judges this work instead of wall-clock time, which a loaded
+// shared runner inflates without any extra work.
+func (c *City) InitWithCPUUsage(provider string) time.Duration {
+	c.t.Helper()
+	args := []string{"init", "--skip-provider-readiness"}
+	if provider != "" {
+		args = append(args, "--provider", provider)
+	}
+	args = append(args, c.Dir)
+	out, usage, err := c.runInitUsage(args...)
+	if err != nil {
+		c.t.Fatalf("gc init failed: %v\n%s", err, out)
+	}
+	c.t.Cleanup(func() {
+		c.cleanupRuntime()
+	})
+	return usage
+}
+
 // InitSingleStore is Init with --storage=single: the city keeps every storage
 // class on its work ledger instead of being born split, for tests whose
 // subject is single-store behavior.
