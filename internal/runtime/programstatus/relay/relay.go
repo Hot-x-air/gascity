@@ -47,8 +47,9 @@ type Options struct {
 	// receives none.
 	Signals <-chan os.Signal
 
-	// forwarded observes each output chunk's forward time (tests only).
-	forwarded func(time.Duration)
+	// forwarded observes each output chunk's forward wall and thread CPU
+	// time (tests only).
+	forwarded func(wall, cpu time.Duration)
 }
 
 // Status is how the program ended.
