@@ -115,7 +115,8 @@ var hookClaimMutationTimeout = 10 * time.Second
 // than whatever sliver of the window the read left, so a found bead is always
 // claimable; the straddle unwind fires only past window + that reserve.
 //
-// The read deadline (hookClaimReadBudget, 10 s) binds first: no read runs and
+// The read deadline (hookClaimReadBudget, 10 s unless GC_HOOK_CLAIM_READ_BUDGET
+// sets it) binds first: no read runs and
 // no write starts past it, whatever the window says, so the window refuses a
 // claim on its own only when GC_HOOK_CLAIM_WINDOW sets it below the read
 // budget.
@@ -954,7 +955,38 @@ func (ops *hookClaimOps) claimMutationContext() (context.Context, context.Cancel
 // claim, an adoption, a retirement) may start. A read still running then is
 // abandoned (a work query is stopped, gc-snsf.267) and the claim answers
 // reason deadline with no claim, so its caller runs it again (gc-snsf.245).
-var hookClaimReadBudget = 10 * time.Second
+//
+// The default fits the 15 s provider-callback caller (gc-snsf.238), but a
+// city whose work query takes longer than it answers deadline on every claim:
+// on the cachyos city (2026-12-19) one store's default query took about 8 s
+// and the claim searched two, so every reviewer seat drained without claiming
+// and the pool churned for hours. GC_HOOK_CLAIM_READ_BUDGET sets it for such a
+// city (resolveHookClaimReadBudget); its callers' own timeouts must exceed the
+// budget plus hookClaimWriteCap, or they kill the claim before it answers.
+var hookClaimReadBudget = resolveHookClaimReadBudget()
+
+// hookClaimReadBudgetDefault is hookClaimReadBudget with no override.
+const hookClaimReadBudgetDefault = 10 * time.Second
+
+// resolveHookClaimReadBudget returns the claim read budget, honoring the
+// GC_HOOK_CLAIM_READ_BUDGET operator override (a Go duration). An
+// unparseable or non-positive override falls back to the default, and an
+// override above hookWorkQueryTimeout is held to it: the work query cannot
+// run longer than that anyway.
+func resolveHookClaimReadBudget() time.Duration {
+	v := strings.TrimSpace(os.Getenv("GC_HOOK_CLAIM_READ_BUDGET"))
+	if v == "" {
+		return hookClaimReadBudgetDefault
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return hookClaimReadBudgetDefault
+	}
+	if d > hookWorkQueryTimeout {
+		return hookWorkQueryTimeout
+	}
+	return d
+}
 
 // hookClaimWriteCap caps a write on the claim path. A write that starts
 // before the read deadline gets the whole cap, so it is never cut off by the
@@ -964,10 +996,12 @@ var hookClaimWriteCap = 5 * time.Second
 
 // hookClaimAnswerBudget is how long after it starts `gc hook --claim` has
 // printed its result: the read budget, then one write's cap. It must fit the
-// shortest caller timeout in the city, the 15 s a provider hook callback gets
-// (defaultHookRunTimeout). A caller that kills the command first gets no JSON
-// at all, and the seat drains without claiming even when work was there
-// (gc-snsf.238).
+// timeout of the direct agent turn that runs the claim (provider callback
+// lanes are refused before any read, so their 15 s defaultHookRunTimeout never
+// wraps a claim). With the default budget it fits 15 s; a city that raises
+// GC_HOOK_CLAIM_READ_BUDGET must keep its seats' tool timeouts above this. A
+// caller that kills the command first gets no JSON at all, and the seat drains
+// without claiming even when work was there (gc-snsf.238).
 func hookClaimAnswerBudget() time.Duration {
 	return hookClaimReadBudget + hookClaimWriteCap
 }
