@@ -105,12 +105,16 @@ func oldEffectiveOnDeath(a *Agent, topo QueryTopology) string {
 		route = a.PoolName
 	}
 	_ = topo
+	// gc-snsf.263: a graph takeover reports "graph-takeover" as its route so it
+	// reopens without the fallback gc.run_target.
+	routeCol := `(if ` + jqMeta(beadmeta.RoutedToMetadataKey) + ` != "" then ` + jqMeta(beadmeta.RoutedToMetadataKey) +
+		` elif ` + jqMeta(beadmeta.ExecutionRoutedToMetadataKey) + ` != "" and ` + jqMeta(beadmeta.RootBeadIDMetadataKey) + ` == "" and ` + jqMeta(beadmeta.KindMetadataKey) + ` == "" then "graph-takeover" else "" end)`
 	ephemeralRead := `if r=$(` + bdQueryEphemeralStatusShell("in_progress") + ` 2>/dev/null); then printf '%s\n' "$r" | ` +
-		`jq -r --arg assignee ` + shellquote.Quote(a.QualifiedName()) + ` '.[] | select((.assignee // "") == $assignee) | [.id, ` + jqMeta(beadmeta.RunTargetMetadataKey) + `, ` + jqMeta(beadmeta.RoutedToMetadataKey) + `] | @tsv' 2>/dev/null; ` +
+		`jq -r --arg assignee ` + shellquote.Quote(a.QualifiedName()) + ` '.[] | select((.assignee // "") == $assignee) | [.id, ` + jqMeta(beadmeta.RunTargetMetadataKey) + `, ` + routeCol + `] | @tsv' 2>/dev/null; ` +
 		`else printf 'gc-recovery: on_death read failed: bd query (exit %s)\n' "$?" >&3; fi; `
 	return `exec 3>&1; { ` +
 		`if r=$(bd list --assignee=` + a.QualifiedName() + ` --status=in_progress --json 2>/dev/null); then printf '%s\n' "$r" | ` +
-		`jq -r '.[] | [.id, ` + jqMeta(beadmeta.RunTargetMetadataKey) + `, ` + jqMeta(beadmeta.RoutedToMetadataKey) + `] | @tsv' 2>/dev/null; ` +
+		`jq -r '.[] | [.id, ` + jqMeta(beadmeta.RunTargetMetadataKey) + `, ` + routeCol + `] | @tsv' 2>/dev/null; ` +
 		`else printf 'gc-recovery: on_death read failed: bd list (exit %s)\n' "$?" >&3; fi; ` +
 		ephemeralRead +
 		`} | ` +

@@ -1620,12 +1620,19 @@ func buildOnDeath(a *Agent, topo QueryTopology) string {
 		route = a.PoolName
 	}
 	_ = topo
+	// The third column is the bead's route; a bead a graph workflow took over
+	// (gc.execution_routed_to on a plain bead outside any workflow) reports
+	// that route there, so it reopens without the fallback gc.run_target: its
+	// workflow step is the job's demand unit, and a pool route on the bead
+	// makes one job two claimable items (gc-snsf.263).
+	routeCols := jqMeta(beadmeta.RunTargetMetadataKey) + `, (if ` + jqMeta(beadmeta.RoutedToMetadataKey) + ` != "" then ` + jqMeta(beadmeta.RoutedToMetadataKey) +
+		` elif ` + jqMeta(beadmeta.ExecutionRoutedToMetadataKey) + ` != "" and ` + jqMeta(beadmeta.RootBeadIDMetadataKey) + ` == "" and ` + jqMeta(beadmeta.KindMetadataKey) + ` == "" then "graph-takeover" else "" end)`
 	listRead := recoveryReadShell("on_death", "list",
 		`bd list --assignee=`+a.QualifiedName()+` --status=in_progress --json`,
-		`jq -r '.[] | [.id, `+jqMeta(beadmeta.RunTargetMetadataKey)+`, `+jqMeta(beadmeta.RoutedToMetadataKey)+`] | @tsv'`)
+		`jq -r '.[] | [.id, `+routeCols+`] | @tsv'`)
 	ephemeralRead := recoveryReadShell("on_death", "query",
 		bdQueryEphemeralStatusShell("in_progress"),
-		`jq -r --arg assignee `+shellquote.Quote(a.QualifiedName())+` '.[] | select((.assignee // "") == $assignee) | [.id, `+jqMeta(beadmeta.RunTargetMetadataKey)+`, `+jqMeta(beadmeta.RoutedToMetadataKey)+`] | @tsv'`)
+		`jq -r --arg assignee `+shellquote.Quote(a.QualifiedName())+` '.[] | select((.assignee // "") == $assignee) | [.id, `+routeCols+`] | @tsv'`)
 	// Reset both assignee and status: clearing assignee alone leaves the bead
 	// invisible to every work_query tier (Tier 1 needs assignee match, Tiers
 	// 2/3 only match "ready" status). The next worker re-claims via Tier 3.

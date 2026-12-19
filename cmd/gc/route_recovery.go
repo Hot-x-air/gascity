@@ -66,6 +66,13 @@ func carriedPoolRoute(b beads.Bead) string {
 	if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) != "" {
 		return ""
 	}
+	// A graph workflow took this bead over: its step is the job's demand unit,
+	// and a gc.run_target an earlier release left on it is not a route to
+	// restore. Restoring it makes the bead and its step two claimable items for
+	// one job (gc-snsf.263).
+	if graphWorkflowTookOver(b) {
+		return ""
+	}
 	return strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey])
 }
 
