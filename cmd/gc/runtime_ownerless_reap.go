@@ -30,9 +30,13 @@ import (
 // answers not found (ownerLookup) on two sightings at least a patrol apart,
 // which reads dead on a fresh read (a corpse, or a zombie by its own
 // published process names), is older than the age grace, and has no client
-// attached, under the name's runtime lease. Each reap records an event.
-// Anything short of that is left running, and gc doctor's
-// ownerless-runtimes finding names it.
+// attached, under the name's runtime lease. One live exception exists: when
+// an open configured named session row owns the name and sits in
+// drain-ack-stop-pending, the runtime itself carries GC_DRAIN_ACK=1, and it
+// meets the same city, age, attachment, owner-missing and confirmation gates,
+// the reap stops it so the named session can be recreated (gc-snsf.264).
+// Each reap records an event. Anything short of that is left running, and gc
+// doctor's ownerless-runtimes finding names it.
 
 // ownerlessReapConfirmAfter is the least time an owner must stay not found
 // between the two sightings a reap needs, and the patrol interval raises it
@@ -125,6 +129,18 @@ const (
 // is this city's, reads dead on a fresh read, is older than grace and has no
 // client attached.
 func classifyOwnerlessRuntime(sp runtime.Provider, cityPath, name, ownerID string, now time.Time, grace time.Duration) ownerlessVerdict {
+	return classifyOwnerlessRuntimeForStop(sp, cityPath, name, ownerID, now, grace, false)
+}
+
+// classifyOwnerlessRuntimeForStop is classifyOwnerlessRuntime with one
+// exception: allowAckedLive permits a running runtime when its name is held by
+// an open named replacement row parked at drain-ack-stop-pending and the
+// runtime itself carries GC_DRAIN_ACK=1. That is the deleted-row wedge: the
+// replacement row's token differs from the orphan runtime's token, so the
+// ordinary token-fenced stop skips it forever while the named session cannot
+// be recreated. The age grace and attachment check still gate the kill, and
+// the caller re-reads both under the runtime lease.
+func classifyOwnerlessRuntimeForStop(sp runtime.Provider, cityPath, name, ownerID string, now time.Time, grace time.Duration, allowAckedLive bool) ownerlessVerdict {
 	v := ownerlessVerdict{name: name, ownerID: ownerID}
 	city, err := sp.GetMeta(name, "GC_CITY_PATH")
 	switch {
@@ -144,9 +160,17 @@ func classifyOwnerlessRuntime(sp runtime.Provider, cityPath, name, ownerID strin
 		v.reason = ownerlessGone
 		return v
 	case !dead:
-		v.reason = ownerlessAlive
-		return v
-	case created.IsZero() || now.Sub(created) < grace:
+		if !allowAckedLive {
+			v.reason = ownerlessAlive
+			return v
+		}
+		ack, ackErr := sp.GetMeta(name, "GC_DRAIN_ACK")
+		if ackErr != nil || strings.TrimSpace(ack) != "1" {
+			v.reason = ownerlessAlive
+			return v
+		}
+	}
+	if created.IsZero() || now.Sub(created) < grace {
 		v.reason = ownerlessYoung
 		return v
 	}
@@ -281,6 +305,36 @@ func (l ownerLookup) notFound(ownerID string) bool {
 	return true
 }
 
+// find returns ownerID's row from the first store that holds it on a live read.
+func (l ownerLookup) find(ownerID string) (beads.Bead, bool) {
+	if l.err != nil || strings.TrimSpace(ownerID) == "" {
+		return beads.Bead{}, false
+	}
+	for _, store := range l.stores {
+		b, err := beads.HandlesFor(store).Live.Get(ownerID)
+		if err == nil {
+			return b, true
+		}
+		if !errors.Is(err, beads.ErrNotFound) {
+			return beads.Bead{}, false
+		}
+	}
+	return beads.Bead{}, false
+}
+
+// namedDrainAckStopOwner reports whether ownerID is an open configured named
+// session parked at drain-ack-stop-pending. Only that row may authorize the
+// live-ownerless reap exception, so an ordinary active named row still leaves
+// an ownerless runtime running for an operator.
+func (l ownerLookup) namedDrainAckStopOwner(ownerID string) bool {
+	b, ok := l.find(ownerID)
+	if !ok || b.Status == "closed" {
+		return false
+	}
+	info := sessionInfoFromBead(b)
+	return isNamedSessionInfo(info) && isDrainAckStopPendingInfo(info)
+}
+
 // sessionOwnerLookup is the lookup over cityPath's session plan: sessions
 // leads, then the work store and every rig store (suspended ones too: a row
 // in a suspended rig still owns its runtime). A configured rig whose store
@@ -309,7 +363,7 @@ func sessionOwnerLookup(cityPath string, cfg *config.City, sessions beads.Store,
 
 // reapOwnerlessRuntime reaps name, whose owner ownerID the sessions store
 // just answered not found, when every session store answers not found and
-// classifyOwnerlessRuntime finds it reapable on a confirmed sighting; under
+// classifyOwnerlessRuntimeForStop finds it reapable on a confirmed sighting; under
 // the name's runtime lease (with nameOwnerID's record, the open row that
 // owns the name now, if any) it reads the identity, the owner, the liveness
 // and the attachment again before the Stop, and records the reap. It
@@ -322,7 +376,8 @@ func reapOwnerlessRuntime(store beads.Store, cityPath, name, ownerID, nameOwnerI
 	if !o.owners.notFound(ownerID) {
 		return false
 	}
-	v := classifyOwnerlessRuntime(sp, cityPath, name, ownerID, now, o.grace)
+	allowAckedLive := o.owners.namedDrainAckStopOwner(nameOwnerID)
+	v := classifyOwnerlessRuntimeForStop(sp, cityPath, name, ownerID, now, o.grace, allowAckedLive)
 	switch v.reason {
 	case "":
 	case ownerlessAlive, ownerlessAttached:
@@ -351,7 +406,8 @@ func reapOwnerlessRuntime(store beads.Store, cityPath, name, ownerID, nameOwnerI
 	if again, err := sp.GetMeta(name, "GC_SESSION_ID"); err != nil || strings.TrimSpace(again) != ownerID {
 		return false
 	}
-	if !o.owners.notFound(ownerID) || classifyOwnerlessRuntime(sp, cityPath, name, ownerID, o.checkNow(), o.grace).reason != "" { // read as of now, under the lease
+	allowAckedLive = o.owners.namedDrainAckStopOwner(nameOwnerID)
+	if !o.owners.notFound(ownerID) || classifyOwnerlessRuntimeForStop(sp, cityPath, name, ownerID, o.checkNow(), o.grace, allowAckedLive).reason != "" { // read as of now, under the lease
 		return false
 	}
 	if err := sp.Stop(name); err != nil {
@@ -360,11 +416,11 @@ func reapOwnerlessRuntime(store beads.Store, cityPath, name, ownerID, nameOwnerI
 		}
 		return false
 	}
-	fmt.Fprintf(stderr, "session reconciler: reaped dead runtime %q bound to session bead %s, which no store holds\n", name, ownerID) //nolint:errcheck
+	fmt.Fprintf(stderr, "session reconciler: reaped runtime %q bound to session bead %s, which no store holds\n", name, ownerID) //nolint:errcheck
 	if o.rec != nil {
 		o.rec.Record(events.Event{
 			Type: events.SessionStopped, Actor: "gc", Subject: name, SessionID: ownerID,
-			Message: "reaped dead runtime whose owner row is missing",
+			Message: "reaped runtime whose owner row is missing",
 			Payload: api.SessionLifecyclePayloadJSON(ownerID, "", "ownerless-reap"),
 		})
 	}
