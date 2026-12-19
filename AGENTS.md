@@ -323,7 +323,7 @@ targets, and a green `go test` is not evidence a change passes CI.
 - **Go-native twins** (the `-go` make targets and the sharded runners of
   TESTING.md "Cross-category runners, timing, and resource isolation") are
   for humans working offline and for hosts Bazel does not serve: the macOS
-  CI jobs, and Linux hosts that cannot load the pinned ICU runtime
+  CI jobs and Linux hosts without a supported Bazel toolchain
   (TESTING.md). An agent runs them only on such a host.
 - **Never run `go clean -cache`** — it corrupts shared build caches.
   `go clean -testcache` is fine. Maintainers on the shared build hosts: read
