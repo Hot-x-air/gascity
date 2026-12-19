@@ -45,7 +45,11 @@ export async function listSupervisorMail(
   nowMs: number = Date.now(),
 ): Promise<SupervisorMailList> {
   const cityName = activeCityOrThrow('list supervisor mail');
-  const mailList = await supervisorApi().listMail(cityName, { limit });
+  const mailList = await supervisorApi().listMail(cityName, {
+    limit,
+    // Scope the inbox before paging so other agents' traffic cannot hide it.
+    ...(box === 'inbox' ? { agent: supervisorMailAlias(alias, operator) } : {}),
+  });
   const rawItems = mailList.items ?? [];
   const filtered = filterByClockWindow(filterByBox(rawItems, box, alias, operator), window, nowMs);
   filtered.sort(sortNewestFirst);
@@ -57,6 +61,10 @@ export async function listSupervisorMail(
     upstream_fetched: rawItems.length,
     fetch_limit: limit,
   };
+}
+
+export function fetchSupervisorMail(id: string, signal: AbortSignal): Promise<SupervisorMailItem> {
+  return supervisorApi().getMail(activeCityOrThrow('fetch supervisor mail'), id, signal);
 }
 
 export async function fetchSupervisorMailThread(

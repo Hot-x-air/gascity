@@ -539,6 +539,15 @@ describe('<CockpitHomePage>', () => {
     expect(screen.queryByRole('link', { name: 'active sessions: 99' })).toBeNull();
   });
 
+  it('separates city suspension and unread mail from skipped store counts', async () => {
+    const current = await mocks.cityStatus();
+    mocks.cityStatus.mockResolvedValue({ ...current, suspended: true, stores_not_read: true });
+    render(router(<CockpitHomePage />));
+
+    expect(await screen.findByText(/city suspended.*runs marked active/i)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'mail: unknown, not measured while suspended' })).toBeTruthy();
+  });
+
   it('reports failed store maintenance when the size ratio is within threshold', async () => {
     const current = await mocks.cityStatus();
     mocks.cityStatus.mockResolvedValue({

@@ -37,6 +37,7 @@ const baseApi: SupervisorApi = {
   closeBead: vi.fn(),
   sling: vi.fn(),
   formulaFeed: vi.fn(),
+  getMail: vi.fn(),
   listMail: vi.fn(),
   markMailRead: vi.fn(),
   markMailUnread: vi.fn(),
@@ -73,7 +74,7 @@ describe('supervisor mail reads', () => {
 
     const result = await listSupervisorMail('inbox', 'stephanie', operator);
 
-    expect(listMail).toHaveBeenCalledWith('test-city', { limit: 100 });
+    expect(listMail).toHaveBeenCalledWith('test-city', { limit: 100, agent: 'human' });
     expect(result.items.map((m) => m.id)).toEqual(['a']);
     expect(result.items[0]).toMatchObject({ to: 'human', subject: 'operator inbox' });
     expect(result.upstream_total).toBe(3);
@@ -88,7 +89,7 @@ describe('supervisor mail reads', () => {
 
     await listSupervisorMail('inbox', 'stephanie', operator, 1000);
 
-    expect(listMail).toHaveBeenCalledWith('test-city', { limit: 1000 });
+    expect(listMail).toHaveBeenCalledWith('test-city', { limit: 1000, agent: 'human' });
   });
 
   it('filters fetched supervisor mail by a typed clock window after mailbox projection', async () => {

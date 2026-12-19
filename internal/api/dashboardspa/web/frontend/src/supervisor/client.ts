@@ -11,6 +11,7 @@ import {
   getV0CityByCityNameFormulasFeed,
   getV0CityByCityNameHealth,
   getV0CityByCityNameMail,
+  getV0CityByCityNameMailById,
   getV0CityByCityNameMailThreadById,
   getV0CityByCityNameRigs,
   getV0CityByCityNameRunsCensus,
@@ -116,6 +117,7 @@ export interface SupervisorApi {
   updateBead(cityName: string, id: string, body: BeadUpdateBody): Promise<OkResponseBody>;
   closeBead(cityName: string, id: string): Promise<OkResponseBody>;
   sling(cityName: string, body: SlingInputBody): Promise<SlingResponse>;
+  getMail(cityName: string, id: string, signal?: AbortSignal): Promise<Message>;
   listMail(
     cityName: string,
     query?: NonNullable<GetV0CityByCityNameMailData['query']>,
@@ -349,6 +351,16 @@ export function createSupervisorApi(options: CreateSupervisorApiOptions = {}): S
           body,
         }) as Promise<SupervisorResult<SlingResponse>>,
         'gc supervisor sling response was empty',
+      );
+    },
+    getMail(cityName, id, signal) {
+      return unwrapSupervisorResult<Message>(
+        getV0CityByCityNameMailById({
+          client,
+          path: { cityName, id },
+          ...(signal === undefined ? {} : { signal }),
+        }) as Promise<SupervisorResult<Message>>,
+        'gc supervisor mail message was empty',
       );
     },
     listMail(cityName, query) {

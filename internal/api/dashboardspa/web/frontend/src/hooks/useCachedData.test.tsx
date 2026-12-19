@@ -236,6 +236,30 @@ describe('useCachedData', () => {
     expect(result.current.data).toBe('wide');
   });
 
+  it('coalesces repeated event refreshes while the first slow read is in progress', async () => {
+    const first = deferred<string>();
+    const second = deferred<string>();
+    const fetcher = vi.fn<(signal: AbortSignal) => Promise<string>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { result } = renderHook(() => useCachedData('slow-board', fetcher, { queueCheapRefresh: true }));
+
+    await act(async () => {
+      await result.current.cheapRefresh();
+      await result.current.cheapRefresh();
+      await result.current.cheapRefresh();
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]?.[0].aborted).toBe(false);
+
+    await act(async () => first.resolve('first page walk finished'));
+    expect(result.current.data).toBe('first page walk finished');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await act(async () => second.resolve('newer snapshot'));
+    expect(result.current.data).toBe('newer snapshot');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it('cheapRefresh falls back to refreshFetcher then the primary fetcher', async () => {
     const primary = vi.fn(() => Promise.resolve('primary'));
     const wide = vi.fn(() => Promise.resolve('wide'));

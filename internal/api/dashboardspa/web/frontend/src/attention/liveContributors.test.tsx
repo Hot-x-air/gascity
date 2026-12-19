@@ -62,6 +62,7 @@ const mockSupervisorApi = vi.hoisted(() => ({
   listAgents: vi.fn(),
   listBeads: vi.fn(),
   listEvents: vi.fn(),
+  getMail: vi.fn(),
   listMail: vi.fn(),
   listSessions: vi.fn(),
   sessionPending: vi.fn(),
@@ -331,7 +332,7 @@ describe('useLiveAttentionContributors', () => {
       limit: 100,
       since: '24h',
     });
-    expect(mockSupervisorApi.listMail).toHaveBeenCalledWith('test-city', { limit: 100 });
+    expect(mockSupervisorApi.listMail).toHaveBeenCalledWith('test-city', { limit: 100, agent: 'human' });
     expect(mockSupervisorApi.cityHealth).toHaveBeenCalledWith('test-city');
     expect(mockApi.listBuilds).toHaveBeenCalledTimes(1);
     expect(mockApi.systemHealth).toHaveBeenCalledTimes(1);

@@ -175,13 +175,13 @@ export function inProgressCardNote(
   if (bead.status !== 'in_progress') return null;
   const waiting = waitingHumanRow(bead, nowMs);
   if (waiting !== null) return waiting.summary;
+  const assignee = bead.assignee?.trim();
+  if (!assignee) return 'No assignee recorded';
   const stalled = stalledRow(bead, sessions, nowMs);
   if (stalled !== null) return stalled.summary;
-  const assignee = bead.assignee?.trim() ?? '';
   const activityMs = lastActivityElapsedMs(bead, resolveSession(bead, sessions), nowMs);
-  if (activityMs === null) return assignee.length > 0 ? assignee : null;
-  const phrase = `active ${formatElapsedFine(activityMs)} ago`;
-  return assignee.length > 0 ? `${assignee} · ${phrase}` : phrase;
+  if (activityMs === null) return assignee;
+  return `${assignee} · active ${formatElapsedFine(activityMs)} ago`;
 }
 
 // Escalated / help-requested: an open escalation bead is abnormal blocking —
@@ -228,11 +228,10 @@ function waitingHumanRow(bead: Bead, nowMs: number): BeadAttentionRow | null {
   const who = waitingOn(bead, holdText);
   const phrase =
     waitMs === null ? `waiting on ${who}` : `waiting on ${who} for ${formatElapsed(waitMs)}`;
-  // hold:external means the next actor or condition is outside this bd
-  // instance by definition — there is nobody here to nag, so it stays `watch`
-  // however long it waits. Escalating it would be pure operator noise.
+  // A label-only external hold is not a request for someone here to act.
   const escalates =
-    waitMs !== null && waitMs >= WAITING_ATTENTION_MS && !hasLabel(bead, HOLD_EXTERNAL_LABEL);
+    waitMs !== null && waitMs >= WAITING_ATTENTION_MS &&
+    (!hasLabel(bead, HOLD_EXTERNAL_LABEL) || explicitWaitingHoldText(bead) !== null);
   return {
     beadId: bead.id,
     reason: 'waiting-human',
@@ -336,13 +335,19 @@ function lastActivityElapsedMs(
   return Math.min(...candidates);
 }
 
-function waitingHoldText(bead: Bead): string | null {
+export function explicitWaitingHoldText(bead: Bead): string | null {
   for (const key of WAITING_META_KEYS) {
     const value = bead.metadata?.[key];
     if (value !== undefined && value.trim().length > 0) return value;
   }
   if (bead.metadata?.['gc.checkpoint'] === WAITING_CHECKPOINT_VALUE)
     return WAITING_CHECKPOINT_VALUE;
+  return null;
+}
+
+function waitingHoldText(bead: Bead): string | null {
+  const explicit = explicitWaitingHoldText(bead);
+  if (explicit !== null) return explicit;
   const holdLabel = (bead.labels ?? []).find((label) => label.startsWith(HOLD_LABEL_PREFIX));
   if (holdLabel !== undefined) return holdLabel.slice(HOLD_LABEL_PREFIX.length);
   return null;

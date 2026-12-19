@@ -28,6 +28,7 @@ import { formatRelative } from '../hooks/time';
 import {
   DEFAULT_MAIL_HISTORY_LIMIT,
   DEFAULT_MAIL_HISTORY_WINDOW,
+  fetchSupervisorMail,
   fetchSupervisorMailThread,
   listSupervisorMail,
   MAIL_HISTORY_LIMITS,
@@ -172,10 +173,27 @@ export function MailPage() {
     }
     if (openedMessageParam.current === selectedMessageParam) return;
     const selectedMessage = items.find((mail) => mail.id === selectedMessageParam);
-    if (selectedMessage === undefined) return;
-    openedMessageParam.current = selectedMessageParam;
-    void openThread(selectedMessage);
-  }, [items, openThread, selectedMessageParam]);
+    if (selectedMessage !== undefined) {
+      openedMessageParam.current = selectedMessageParam;
+      void openThread(selectedMessage);
+      return;
+    }
+    if (loading) return;
+    const controller = new AbortController();
+    void fetchSupervisorMail(selectedMessageParam, controller.signal).then(
+      (message) => {
+        if (controller.signal.aborted) return;
+        openedMessageParam.current = selectedMessageParam;
+        void openThread(message);
+      },
+      (err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Could not open the linked message');
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [items, loading, openThread, selectedMessageParam]);
 
   const runMailAction = useCallback(
     async (action: MailAction) => {

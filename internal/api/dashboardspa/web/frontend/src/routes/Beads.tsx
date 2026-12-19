@@ -94,19 +94,21 @@ export function BeadsPage() {
   const [newRig, setNewRig] = useState('');
   const [newAgent, setNewAgent] = useState('');
 
-  const { data, loading, error, refresh } = useCachedData(
+  const { data, loading, error, refresh, cheapRefresh } = useCachedData(
     `beads:board:${cityCacheKey}:${rigFilter}:${showClosed ? 'all' : 'open'}`,
-    () =>
+    (signal) =>
       listSupervisorBeads({
         includeClosed: showClosed,
+        paginateOpen: true,
+        signal,
         ...(rigFilter === RIG_FILTER_ALL ? {} : { rigFilter }),
       }),
+    { queueCheapRefresh: true },
   );
   const rows = useMemo(() => data?.items ?? [], [data]);
   const totalShown = data?.total ?? 0;
   const upstreamTotal = data?.upstream_total;
   const upstreamFetched = data?.upstream_fetched;
-  const fetchLimit = data?.fetch_limit;
   const hasLoadedBoard = data !== undefined;
 
   const sessions = useCachedData(`sessions:${cityCacheKey}`, listSupervisorSessions);
@@ -178,7 +180,7 @@ export function BeadsPage() {
     [toggleChip],
   );
 
-  useGcEventRefresh([GC_EVENT_PREFIX.bead], () => void refresh(), {
+  useGcEventRefresh([GC_EVENT_PREFIX.bead], () => void cheapRefresh(), {
     coalesceMs: BOARD_REFRESH_COALESCE_MS,
   });
 
@@ -349,15 +351,18 @@ export function BeadsPage() {
     [actionInFlight, readOnly],
   );
 
-  const synopsis = useMemo(
-    () => (hasLoadedBoard ? buildSynopsis(filteredRows, totalShown, rigFilter) : 'Loading beads.'),
-    [filteredRows, hasLoadedBoard, totalShown, rigFilter],
-  );
-
   const isTruncated =
     typeof upstreamTotal === 'number' &&
     typeof upstreamFetched === 'number' &&
     upstreamFetched < upstreamTotal;
+  const isIncomplete = data?.partial === true || isTruncated || error !== null;
+  const synopsis = useMemo(
+    () =>
+      hasLoadedBoard
+        ? `${isIncomplete ? 'Loaded work only: ' : ''}${buildSynopsis(filteredRows, totalShown, rigFilter)}`
+        : 'Loading beads.',
+    [filteredRows, hasLoadedBoard, isIncomplete, totalShown, rigFilter],
+  );
 
   return (
     <section>
@@ -407,14 +412,16 @@ export function BeadsPage() {
       />
 
       <div className="space-y-2 mb-6 text-body text-fg-muted max-w-prose">
-        {isTruncated && (
+        {data?.partial === true ? (
+          <p className="text-warn" role="status">The supervisor returned an incomplete bead list. Refresh to try again.</p>
+        ) : isTruncated ? (
           <p className="text-warn">
             <StatusBadge
               tone="warn"
-              label={`Fetch window covered ${upstreamFetched} of ${upstreamTotal} store beads. Raise the fetch limit (currently ${fetchLimit ?? '?'}) if engineering work sits past the window.`}
+              label={`Showing a recent window: ${upstreamFetched} of ${upstreamTotal} supervisor records, before filtering out bookkeeping.`}
             />
           </p>
-        )}
+        ) : null}
         {rigFilter !== RIG_FILTER_ALL && (
           <p>
             Filtering by rig <span className="text-accent">{rigFilter}</span>.{' '}
@@ -437,6 +444,9 @@ export function BeadsPage() {
         )}
       </div>
 
+      {attention.byDomain.beads.unavailable > 0 && (
+        <p className="mb-6 text-warn" role="status">Some operator requests could not be checked.</p>
+      )}
       <BeadAttentionPanel items={attention.byDomain.beads.items} onOpen={setSelectedId} />
 
       <div className="mb-6 space-y-3">

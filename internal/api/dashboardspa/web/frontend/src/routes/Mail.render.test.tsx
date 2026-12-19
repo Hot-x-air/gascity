@@ -61,9 +61,8 @@ function stubFetch() {
         body: await requestBody(input, init),
         gcRequest: requestHeader(input, init, 'X-GC-Request'),
       });
-      if (url === '/v0/city/test-city/mail?limit=100') {
-        return jsonResponse({
-          items: [
+      if (url === '/v0/city/test-city/mail?limit=100&agent=human' || url === '/v0/city/test-city/mail?limit=100') {
+        const items = [
             mail({
               id: 'mail-inbox',
               from: 'mayor',
@@ -104,13 +103,13 @@ function stubFetch() {
               created_at: '2026-06-01T10:02:00Z',
               thread_id: 'thread-other',
             }),
-          ].map(applyReadState),
-          total: 4,
-        });
+          ].map(applyReadState).filter((message) =>
+            url.endsWith('&agent=human') ? message.to === 'human' && !message.read : message.to !== 'human',
+          );
+        return jsonResponse({ items, total: items.length });
       }
-      if (url === '/v0/city/test-city/mail?limit=1000') {
-        return jsonResponse({
-          items: [
+      if (url === '/v0/city/test-city/mail?limit=1000&agent=human' || url === '/v0/city/test-city/mail?limit=1000') {
+        const items = [
             mail({
               id: 'mail-inbox',
               from: 'mayor',
@@ -146,12 +145,18 @@ function stubFetch() {
               subject: 'expanded history item',
               body: 'older preview',
               created_at: '2026-05-30T10:02:00Z',
-              read: true,
               thread_id: 'thread-older',
             }),
-          ],
-          total: 4,
-        });
+          ].map(applyReadState).filter((message) =>
+            url.endsWith('&agent=human') ? message.to === 'human' && !message.read : message.to !== 'human',
+          );
+        return jsonResponse({ items, total: items.length });
+      }
+      if (url === '/v0/city/test-city/mail/mail-inbox') {
+        return jsonResponse(mail({
+          id: 'mail-inbox', from: 'mayor', to: 'human', subject: 'direct supervisor inbox',
+          created_at: '2026-06-01T10:00:00Z', thread_id: 'thread-direct',
+        }));
       }
       if (url === '/v0/city/test-city/mail/thread/thread-direct') {
         return jsonResponse({
@@ -299,7 +304,7 @@ describe('MailPage supervisor reads', () => {
 
     await screen.findByText('direct supervisor inbox');
 
-    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=100');
+    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=100&agent=human');
     expect(fetchCalls.some((call) => call.url.startsWith('/api/city/test-city/mail'))).toBe(false);
     expect(screen.queryByText('operator sent only')).toBeNull();
     expect(screen.queryByText('other inbox')).toBeNull();
@@ -335,7 +340,7 @@ describe('MailPage supervisor reads', () => {
     });
 
     expect(await screen.findByText('expanded history item')).toBeTruthy();
-    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=1000');
+    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=1000&agent=human');
     expect((screen.getByLabelText('Mail history limit') as HTMLSelectElement).value).toBe('1000');
   });
 
@@ -350,7 +355,7 @@ describe('MailPage supervisor reads', () => {
     });
 
     expect((screen.getByLabelText('Mail time window') as HTMLSelectElement).value).toBe('7d');
-    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=100');
+    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=100&agent=human');
     expect(fetchCalls.some((call) => call.url.includes('since='))).toBe(false);
   });
 
@@ -369,13 +374,14 @@ describe('MailPage supervisor reads', () => {
     );
   });
 
-  it('opens a message thread from the message query parameter', async () => {
+  it('opens a linked inbox message missing from the unscoped history', async () => {
     renderMailPage('/mail?message=mail-inbox');
 
     await screen.findByText('oldest in thread');
 
     expect(screen.getByText('newest in thread')).toBeTruthy();
     expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail?limit=1000');
+    expect(fetchCalls.map((call) => call.url)).toContain('/v0/city/test-city/mail/mail-inbox');
     expect(fetchCalls.map((call) => call.url)).toContain(
       '/v0/city/test-city/mail/thread/thread-direct',
     );
@@ -410,9 +416,9 @@ describe('MailPage supervisor reads', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'All' }));
 
-    await screen.findByText('direct supervisor inbox');
-    expect(screen.getByText('operator sent only')).toBeTruthy();
+    await screen.findByText('operator sent only');
     expect(screen.getByText('other inbox')).toBeTruthy();
+    expect(screen.queryByText('direct supervisor inbox')).toBeNull();
   });
 
   it('marks unread inbox mail read through the supervisor API', async () => {
@@ -657,9 +663,9 @@ describe('MailPage bulk read-state selection (gascity-dashboard-mp3g)', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'select all mail' }));
     fireEvent.click(screen.getByRole('button', { name: 'Mark read' }));
 
-    // After both inbox rows are marked read, the re-fetched mailbox has no
-    // unread — the needs-you synopsis collapses to the all-read line.
-    expect(await screen.findByText(/all read/)).toBeTruthy();
+    // The default scoped inbox returns unread mail only.
+    expect(await screen.findAllByText('Inbox empty for user.')).not.toHaveLength(0);
+    expect(screen.queryByText(/1 need you of 2 unread/)).toBeNull();
   });
 
   it('offers no bulk selection in the sent box, which has no read-state concept', async () => {

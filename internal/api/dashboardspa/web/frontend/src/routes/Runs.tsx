@@ -179,7 +179,13 @@ function runSynopsis(data: SourceState<RunSummary> | undefined): string {
   if (data === undefined) return 'Loading formula run lanes.';
 
   if (data.status !== 'error') {
-    return `${data.data.totalActive} active runs across the supervisor's bead store. ${RUN_PHASE_GRAMMAR}`;
+    const { totalActive, census } = data.data;
+    if (census?.status !== 'available') {
+      return `${totalActive} runs marked active in the bead store. ${RUN_PHASE_GRAMMAR}`;
+    }
+    const { totalInFlight, unverifiable } = census.data;
+    const verification = unverifiable > 0 ? ` (${unverifiable} with unverified phase)` : '';
+    return `${totalInFlight} unfinished runs across the supervisor's bead store${verification}. ${RUN_PHASE_GRAMMAR}`;
   }
 
   return `Run counts unavailable: ${data.error}. ${RUN_PHASE_GRAMMAR}`;

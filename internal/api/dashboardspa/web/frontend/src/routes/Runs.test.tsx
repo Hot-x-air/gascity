@@ -347,7 +347,25 @@ describe('RunsPage — SSE wiring (gascity-dashboard-bqn)', () => {
     expect(
       await screen.findByText(/Run counts unavailable: run collector unavailable in test/i),
     ).toBeTruthy();
-    expect(screen.queryByText(/^0 active runs/i)).toBeNull();
+    expect(screen.queryByText(/^0 unfinished runs/i)).toBeNull();
+  });
+
+  it('counts blocked lanes in the same unfinished population as unverified phases', async () => {
+    const source = buildRunSource('fresh');
+    const runs = requireRunData(source);
+    runs.totalActive = 433;
+    runs.census = {
+      status: 'available',
+      data: {
+        byPhase: { intake: 0, implementation: 220, review: 0, approval: 0, finalization: 0, blocked: 2, complete: 0, active: 213 },
+        totalInFlight: 435, unverifiable: 435, knownDenominator: 0, thrashing: 0,
+      },
+    };
+    mockLoadRunSummary.mockResolvedValue(source);
+    mount();
+    await waitForMount();
+
+    expect(await screen.findByText(/435 unfinished runs.*435 with unverified phase/i)).toBeTruthy();
   });
 
   // yh5i: completed lanes now land in historicalLanes (toggle-visible),

@@ -411,6 +411,23 @@ describe('HealthPage', () => {
     expect(screen.queryAllByText(/showing the last sample/i)).toHaveLength(0);
   });
 
+  it('does not display skipped store reads as an empty or healthy store', async () => {
+    currentStatus = {
+      ...baseStatus(), suspended: true, stores_not_read: true,
+      work: { open: 0, ready: 0, in_progress: 0 },
+    };
+    currentRigStores = {
+      available: true,
+      sampledAt: '2026-12-11T14:00:00.000Z',
+      rigs: [{ rig: 'paused-rig', beadsPath: '/rig/.beads', reachable: true, rollup: 'ok',
+        doltEndpoint: null, doltConnected: null, problems: [], note: 'suspended: not pinged' }],
+    };
+    renderPage();
+
+    expect((await screen.findAllByText(/store checks were skipped while the city is suspended/i)).length).toBeGreaterThan(0);
+    expect(await screen.findByText(/0 OK · 0 WARN · 0 DOWN · 1 unverified/i)).toBeTruthy();
+  });
+
   it('shows cached status data plus a stale marker when the latest sample failed but a prior one exists', async () => {
     // gascity-dashboard-4bol: a degraded report (latest /status read failed on a
     // slow supervisor) still carries the last good snapshot, so the widgets must
