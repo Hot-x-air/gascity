@@ -789,6 +789,24 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// Session-bead destroy guard (gc-snsf.258, bd_session_bead_guard.go): a
+	// burn or delete never deletes a session's own row. It reuses the beads the
+	// exact-ID guard above already read, and reads the rest exactly.
+	if refusal := bdSessionBeadDestroyRefusal(bdArgs, func(id string) (beads.Bead, error) {
+		if bead, ok := guardBeads[id]; ok {
+			return bead, nil
+		}
+		if guardStore == nil {
+			guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+		}
+		return guardStore.Get(id)
+	}, func(msg string) {
+		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+	}); refusal != "" {
+		fmt.Fprintf(stderr, "%s\n", refusal) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+
 	// Work-record close gate (ADR-0009): a close routed through the SDK seam
 	// must satisfy the typed work-record contract (gc.work_outcome present;
 	// shipped ⇒ gc.work_commit reachable on gc.work_branch). Warn-only by default;
