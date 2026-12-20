@@ -48,9 +48,9 @@ type Bridge struct {
 	q *inputQueue
 
 	// forwarded, when set, observes how long each output chunk took from
-	// its read returning to its forward completing, in wall and thread CPU
-	// time (tests only).
-	forwarded func(wall, cpu time.Duration)
+	// its read returning to its forward completing: wall and thread CPU time,
+	// with cpuValid false when either thread-clock read failed (tests only).
+	forwarded func(wall, cpu time.Duration, cpuValid bool)
 }
 
 // NewBridge starts a bridge writing the program's input to programIn.
@@ -64,22 +64,47 @@ func NewBridge(programIn io.Writer) *Bridge {
 // dropped. It is safe to call more than once.
 func (b *Bridge) Close() { b.q.close() }
 
-// forward moves one chunk to the pane, answering probes first and reporting
-// wall and thread CPU time to forwarded. The goroutine stays on one OS thread
-// so the CPU clock is meaningful; CPU time excludes scheduler delay, so load
-// on a shared CI runner cannot fail the relay's budget on its own.
+// readThreadCPUTime is threadCPUTime, replaceable by tests to exercise clock
+// failures.
+var readThreadCPUTime = threadCPUTime
+
+// forward moves one chunk to the pane and reports its wall and thread CPU time
+// to forwarded. Only this test-hook path pins the OS thread and reads the CPU
+// clock; the normal path calls writeChunk directly. CPU time excludes scheduler
+// delay, so load on a shared CI runner cannot fail the relay's budget on its
+// own. Either failed clock read, or a negative difference, marks the CPU
+// sample unavailable instead of reporting zero.
 func (b *Bridge) forward(chunk []byte, m *programstatus.ProbeMatcher, termOut io.Writer) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	wallStart := time.Now()
-	cpuStart := threadCPUTime()
+	cpuStart, startErr := readThreadCPUTime()
+	if err := b.writeChunk(chunk, m, termOut); err != nil {
+		return err
+	}
+	cpuEnd, endErr := readThreadCPUTime()
+	var cpu time.Duration
+	cpuValid := startErr == nil && endErr == nil
+	if cpuValid {
+		cpu = cpuEnd - cpuStart
+		if cpu < 0 {
+			cpuValid = false
+		}
+	}
+	b.forwarded(time.Since(wallStart), cpu, cpuValid)
+	return nil
+}
+
+// writeChunk answers probes first, then writes the chunk to the terminal. Both
+// the hooked and unhooked output paths use it so forwarding semantics stay
+// identical.
+func (b *Bridge) writeChunk(chunk []byte, m *programstatus.ProbeMatcher, termOut io.Writer) error {
 	if probes := m.Feed(chunk); probes > 0 {
 		b.q.pushReplies(probes)
 	}
 	if _, werr := termOut.Write(chunk); werr != nil {
 		return fmt.Errorf("%w: %w", ErrTerminalGone, werr)
 	}
-	b.forwarded(time.Since(wallStart), threadCPUTime()-cpuStart)
 	return nil
 }
 
@@ -98,13 +123,8 @@ func (b *Bridge) Output(programOut io.Reader, termOut io.Writer) error {
 				if ferr := b.forward(buf[:n], &m, termOut); ferr != nil {
 					return ferr
 				}
-			} else {
-				if probes := m.Feed(buf[:n]); probes > 0 {
-					b.q.pushReplies(probes)
-				}
-				if _, werr := termOut.Write(buf[:n]); werr != nil {
-					return fmt.Errorf("%w: %w", ErrTerminalGone, werr)
-				}
+			} else if ferr := b.writeChunk(buf[:n], &m, termOut); ferr != nil {
+				return ferr
 			}
 		}
 		if err != nil {

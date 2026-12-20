@@ -57,7 +57,7 @@ type runResult struct {
 type harnessOptions struct {
 	size        unix.Winsize
 	answerDA1   bool // answer DA1 requests in the output, as tmux does
-	forwarded   func(wall, cpu time.Duration)
+	forwarded   func(wall, cpu time.Duration, cpuValid bool)
 	beforeStart func(h *harness)
 }
 
@@ -498,16 +498,26 @@ func TestRelayNoTTYReportsNotTerminal(t *testing.T) {
 // few microseconds of CPU. Wall p99 is still logged for diagnosis.
 const (
 	forwardP99Budget = time.Millisecond
-	probeP50Budget   = 250 * time.Microsecond
+	// Wall elapsed stays a distinct stall guard: a blocked terminal write can
+	// hold wall time far past scheduler delay while leaving thread CPU low.
+	// It is not the 1 ms work budget, which a loaded shared runner can miss
+	// from descheduling alone (observed p99 1.23 ms, max 19.6 ms).
+	forwardElapsedP99StallBudget = 100 * time.Millisecond
+	probeP50Budget               = 250 * time.Microsecond
 )
 
 func TestRelayLatencyBudget(t *testing.T) {
 	var mu sync.Mutex
 	var wallLat, cpuLat []time.Duration
-	h := startRelay(t, harnessOptions{forwarded: func(wall, cpu time.Duration) {
+	var invalidCPUSamples int
+	h := startRelay(t, harnessOptions{forwarded: func(wall, cpu time.Duration, cpuValid bool) {
 		mu.Lock()
 		wallLat = append(wallLat, wall)
-		cpuLat = append(cpuLat, cpu)
+		if cpuValid {
+			cpuLat = append(cpuLat, cpu)
+		} else {
+			invalidCPUSamples++
+		}
 		mu.Unlock()
 	}}, "echo")
 	h.waitFor("READY\n")
@@ -523,6 +533,12 @@ func TestRelayLatencyBudget(t *testing.T) {
 	h.status()
 	mu.Lock()
 	defer mu.Unlock()
+	if len(wallLat) == 0 {
+		t.Fatal("no forward samples")
+	}
+	if invalidCPUSamples != 0 {
+		t.Fatalf("thread CPU clock unavailable for %d of %d chunks", invalidCPUSamples, len(wallLat))
+	}
 	slices.Sort(wallLat)
 	slices.Sort(cpuLat)
 	wallP50, wallP99 := wallLat[len(wallLat)/2], wallLat[len(wallLat)*99/100]
@@ -531,6 +547,9 @@ func TestRelayLatencyBudget(t *testing.T) {
 		len(cpuLat), cpuP50, cpuP99, cpuLat[len(cpuLat)-1], wallP50, wallP99, wallLat[len(wallLat)-1])
 	if cpuP99 > forwardP99Budget {
 		t.Fatalf("forward CPU time p99 %v over the %v budget (wall p99 %v)", cpuP99, forwardP99Budget, wallP99)
+	}
+	if wallP99 > forwardElapsedP99StallBudget {
+		t.Fatalf("forward elapsed p99 %v over the %v blocked-write stall budget (CPU p99 %v)", wallP99, forwardElapsedP99StallBudget, cpuP99)
 	}
 }
 
