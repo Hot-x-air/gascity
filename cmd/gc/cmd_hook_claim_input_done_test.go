@@ -442,6 +442,98 @@ func TestDoHookClaimSkipsExistingAssignmentWhoseInputIsDone(t *testing.T) {
 	}
 }
 
+// TestDoHookClaimOwnDrainStepRetiredDrainsInsteadOfClaimingFreshWork pins
+// gc-snsf.204: when the session's own drain step is retired because its
+// workflow's input convoy work is already terminal, the hook drains. It must
+// not fall through to a routed bead the work query also returned, which handed
+// a draining session new work at the end of its burst window.
+func TestDoHookClaimOwnDrainStepRetiredDrainsInsteadOfClaimingFreshWork(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stepRef     string
+		wantClaimed string
+		wantDrained bool
+	}{
+		{name: "drain step drains", stepRef: "mol-do-work.drain", wantDrained: true},
+		{name: "other step still claims fresh work", stepRef: "mol-do-work.do-work", wantClaimed: "fresh-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidates := []beads.Bead{
+				{
+					ID:       "drain-1",
+					Status:   "open",
+					Assignee: "worker-1",
+					Metadata: map[string]string{
+						beadmeta.RootBeadIDMetadataKey: "root-1",
+						beadmeta.StepRefMetadataKey:    tc.stepRef,
+					},
+				},
+				{
+					ID:     "fresh-1",
+					Status: "open",
+					Metadata: map[string]string{
+						beadmeta.RoutedToMetadataKey: "worker",
+					},
+				},
+			}
+			output, err := json.Marshal(candidates)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			claimedID := ""
+			drained := false
+			ops := hookClaimOps{
+				Runner: func(string, string) (string, error) { return string(output), nil },
+				Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+					claimedID = beadID
+					return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil
+				},
+				InputVerdict: func(_ context.Context, _ string, _ []string, candidate beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
+					if candidate.ID == "drain-1" {
+						return workflowInputVerdict{RootID: "root-1", State: workflowInputComplete}, nil
+					}
+					return workflowInputVerdict{}, nil
+				},
+				RetireWorkflow: func(context.Context, string, []string, workflowInputVerdict) error { return nil },
+				DrainAck: func(io.Writer) error {
+					drained = true
+					return nil
+				},
+				ListContinuation: func(_ context.Context, _ string, _ []string, _, _ string) ([]beads.Bead, error) {
+					return nil, nil
+				},
+				AssignContinuation: func(_ context.Context, _ string, _ []string, _, _ string) error { return nil },
+				ResolveWorkBranch:  func(hookClaimWorkTree) string { return "" },
+				StampWorkMeta: func(_ context.Context, _ string, _ []string, _, _ string, _ map[string]string) error {
+					return nil
+				},
+				PublishRunMap: func(_, _ string, _ ...string) error { return nil },
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := doHookClaim("query", "/rig", hookClaimOptions{
+				Assignee:     "worker-1",
+				RouteTargets: []string{"worker"},
+				DrainAck:     true,
+				JSON:         true,
+			}, ops, &stdout, &stderr)
+
+			if code != 0 {
+				t.Fatalf("doHookClaim = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+			if claimedID != tc.wantClaimed {
+				t.Fatalf("claimed = %q, want %q (stdout=%q)", claimedID, tc.wantClaimed, stdout.String())
+			}
+			if drained != tc.wantDrained {
+				t.Fatalf("drain acknowledged = %v, want %v", drained, tc.wantDrained)
+			}
+			if tc.wantDrained && !strings.Contains(stdout.String(), `"reason":"no_work"`) {
+				t.Fatalf("stdout = %q, want no_work drain", stdout.String())
+			}
+		})
+	}
+}
+
 func TestDoHookClaimStillClaimsWhenInputNotDone(t *testing.T) {
 	candidates := []beads.Bead{{
 		ID:     "root-1",
