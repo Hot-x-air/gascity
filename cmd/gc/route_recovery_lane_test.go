@@ -85,6 +85,13 @@ func (s *countingRouteStore) GetExactBatch(ids []string) (map[string]beads.Bead,
 	return found, unresolved, nil
 }
 
+// GuardedBatcherHandle forwards guarded-batch discovery to the wrapped store,
+// as the production wrappers do, so callers testing guarded updates see the
+// leaf's capability instead of the counting wrapper hiding it.
+func (s *countingRouteStore) GuardedBatcherHandle() (beads.GuardedBatcher, bool) {
+	return beads.GuardedBatcherFor(s.Store)
+}
+
 func (s *countingRouteStore) reads() int { return s.lists + s.gets + s.batches }
 
 // unroutedWorkBead is the recoverable shape: open, unassigned, kind-less, a pool
