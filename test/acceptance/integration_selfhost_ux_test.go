@@ -87,9 +87,12 @@ func TestSelfhostUX_OpInitFastPath(t *testing.T) {
 
 	// Judge init by its own CPU work, not wall-clock time: a shared hosted
 	// runner can deschedule this process for seconds under load (gc-snsf.278).
-	usage := c.InitWithCPUUsage("claude")
-	if usage > budget {
-		t.Fatalf("gc init used %s of CPU, want <= %s", usage, budget)
+	// Elapsed (including proxy wait and retry) and retry count stay in the
+	// receipt, but only CPU is a hard gate.
+	usage := c.InitWithUsage("claude")
+	t.Logf("gc init: CPU %s, elapsed %s, retries %d", usage.CPU, usage.Elapsed, usage.Retries)
+	if usage.CPU > budget {
+		t.Fatalf("gc init used %s of CPU (elapsed %s, retries %d), want <= %s", usage.CPU, usage.Elapsed, usage.Retries, budget)
 	}
 }
 

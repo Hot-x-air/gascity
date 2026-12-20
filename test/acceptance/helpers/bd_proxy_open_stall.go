@@ -82,23 +82,52 @@ func (c *City) runInit(args ...string) (string, error) {
 	)
 }
 
-// runInitUsage is runInit and also returns the total CPU time consumed by the
-// init attempts. It keeps the same one-retry recovery for bd's proxy-open
-// stall so a fast-path budget measures init's own work rather than a stall.
-func (c *City) runInitUsage(args ...string) (string, time.Duration, error) {
-	c.t.Helper()
-	startedEmpty := dirIsEmpty(c.Dir)
-	out, usage, err := RunGCWithCPUUsage(c.Env, "", args...)
+// runInitWithUsage drives the same one-retry recovery as
+// initRecoveringBDProxyOpenStall for an init that reports CPU time, and also
+// measures total elapsed wall time (proxy wait, reset and retry included) and
+// the retry count. The caller can gate on CPU without hiding elapsed time or
+// retries from its receipt.
+func runInitWithUsage(
+	startedEmpty bool,
+	run func() (string, time.Duration, error),
+	reset func() error,
+	report func(out string),
+) (string, InitUsage, error) {
+	started := time.Now()
+	out, cpu, err := run()
+	usage := InitUsage{CPU: cpu}
 	if err == nil || !isBDProxyOpenStall(out) || !startedEmpty {
+		usage.Elapsed = time.Since(started)
 		return out, usage, err
 	}
-	c.t.Logf("gc %s hit bd v1.3.1's 15 s proxy open deadline (beads be-q6uduz, tracker ga-vkhfnj); retrying once from an empty city directory. First attempt:\n%s%s",
-		strings.Join(args, " "), out, bdScopeLogTails(c.Dir))
-	if resetErr := resetBDProxiedCity(c.Dir); resetErr != nil {
+	report(out)
+	if resetErr := reset(); resetErr != nil {
+		usage.Elapsed = time.Since(started)
 		return out, usage, fmt.Errorf("%w; resetting the city to retry the bd proxy-open stall: %w", err, resetErr)
 	}
-	retryOut, retryUsage, retryErr := RunGCWithCPUUsage(c.Env, "", args...)
-	return retryOut, usage + retryUsage, retryErr
+	retryOut, retryCPU, retryErr := run()
+	usage.CPU += retryCPU
+	usage.Elapsed = time.Since(started)
+	usage.Retries = 1
+	return retryOut, usage, retryErr
+}
+
+// runInitUsage is runInit and also returns the measured CPU, total elapsed
+// and retry count for the init attempts. It keeps the same one-retry recovery
+// for bd's proxy-open stall so a fast-path budget measures init's own work
+// rather than a stall.
+func (c *City) runInitUsage(args ...string) (string, InitUsage, error) {
+	c.t.Helper()
+	startedEmpty := dirIsEmpty(c.Dir)
+	return runInitWithUsage(
+		startedEmpty,
+		func() (string, time.Duration, error) { return RunGCWithCPUUsage(c.Env, "", args...) },
+		func() error { return resetBDProxiedCity(c.Dir) },
+		func(out string) {
+			c.t.Logf("gc %s hit bd v1.3.1's 15 s proxy open deadline (beads be-q6uduz, tracker ga-vkhfnj); retrying once from an empty city directory. First attempt:\n%s%s",
+				strings.Join(args, " "), out, bdScopeLogTails(c.Dir))
+		},
+	)
 }
 
 // dirIsEmpty reports whether dir exists and has no entries.

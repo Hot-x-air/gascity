@@ -88,11 +88,21 @@ func (c *City) Init(provider string) {
 	})
 }
 
-// InitWithCPUUsage is Init and returns the CPU time (user+system) consumed by
-// the gc init invocation, including a proxy-stall retry if one occurs. A
-// fast-path test judges this work instead of wall-clock time, which a loaded
-// shared runner inflates without any extra work.
-func (c *City) InitWithCPUUsage(provider string) time.Duration {
+// InitUsage is the measured cost of one City.Init invocation. CPU is the
+// user+system time of the gc process across attempts; Elapsed is total
+// wall-clock time including proxy-stall wait, reset and retry; Retries is the
+// number of proxy-stall retries performed (0 or 1).
+type InitUsage struct {
+	CPU     time.Duration
+	Elapsed time.Duration
+	Retries int
+}
+
+// InitWithUsage is Init and returns the init's measured cost. A fast-path
+// test gated on CPU judges work done, not scheduler delay; Elapsed (including
+// proxy wait and retry) and Retries stay visible alongside it without becoming
+// a hard gate on noisy shared-runner wall-clock time.
+func (c *City) InitWithUsage(provider string) InitUsage {
 	c.t.Helper()
 	args := []string{"init", "--skip-provider-readiness"}
 	if provider != "" {
