@@ -16,9 +16,6 @@ acknowledged for you: your session is done — exit. A `drain` with reason
 `deadline` is not done: the claim ran out of time, acknowledged nothing, and
 you run the same claim again in a new tool call.
 
-**Drain deadline:** action drain with reason deadline is not done and the seat
-retries the claim.
-
 **Never look for your work with `gc bd list --assignee=<your alias>` or
 `gc bd ready`.** Pool work is invisible to those queries twice over: an
 unclaimed routed item has NO assignee, and it is an ephemeral wisp, which

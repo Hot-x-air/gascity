@@ -427,15 +427,17 @@ func TestWorkflowInputVerdictsBatchLeavesCandidatesUncheckedOnceCtxEnds(t *testi
 	}
 }
 
-// scaleHookClaimBudgets shrinks the claim's read budget, write cap and scan
-// reserve for one test, keeping the production proportions (10 s, 5 s, 3 s),
-// so a test can run a claim to its deadlines in real time.
+// scaleHookClaimBudgets shrinks the claim's read budget, write cap, scan
+// budget and scan reserve for one test, keeping the production proportions
+// (10 s, 5 s, 5 s, 3 s), so a test can run a claim to its deadlines in real
+// time. The scan budget is derived from the write cap, as in production.
 func scaleHookClaimBudgets(t *testing.T) {
 	t.Helper()
-	prevRead, prevWrite, prevReserve := hookClaimReadBudget, hookClaimWriteCap, hookRetireScanReserve
+	prevRead, prevWrite, prevScan, prevReserve := hookClaimReadBudget, hookClaimWriteCap, hookRetireScanBudget, hookRetireScanReserve
 	hookClaimReadBudget, hookClaimWriteCap, hookRetireScanReserve = time.Second, 500*time.Millisecond, 300*time.Millisecond
+	hookRetireScanBudget = hookClaimWriteCap
 	t.Cleanup(func() {
-		hookClaimReadBudget, hookClaimWriteCap, hookRetireScanReserve = prevRead, prevWrite, prevReserve
+		hookClaimReadBudget, hookClaimWriteCap, hookRetireScanBudget, hookRetireScanReserve = prevRead, prevWrite, prevScan, prevReserve
 	})
 }
 
@@ -642,9 +644,9 @@ func TestDoHookClaimRetiresWhatItCheckedBeforeTheScanRanOut(t *testing.T) {
 // TestDoHookClaimRetirementSharesTheAnswerBudget is review finding F2: a
 // retirement that starts before the read deadline does not get a fresh
 // mutation timeout. Every retirement here hangs until its context ends. Each
-// gets at most the write cap, none starts past the read deadline, and the JSON
-// arrives inside the answer budget. A fresh 10 s each would hold the answer
-// for tens of seconds.
+// gets at most the write cap and only inside the total scan budget, none starts
+// past the read deadline, the retirements stop once the scan budget is spent
+// so the ready claim still runs, and the JSON arrives inside the answer budget.
 func TestDoHookClaimRetirementSharesTheAnswerBudget(t *testing.T) {
 	scaleHookClaimBudgets(t)
 	store := newInputBatchCountingStore()
@@ -680,8 +682,8 @@ func TestDoHookClaimRetirementSharesTheAnswerBudget(t *testing.T) {
 		t.Fatal("no retirement started")
 	}
 	result := hookClaimResultOf(t, &stdout, &stderr)
-	if result.Action != "drain" || result.Reason != hookClaimReasonDeadline {
-		t.Fatalf("result = %+v, want the deadline answer once the retirements spent the read budget (stderr=%q)", result, stderr.String())
+	if result.Action != "work" {
+		t.Fatalf("result = %+v, want the ready claim to run once the retirement scan budget is spent (stderr=%q)", result, stderr.String())
 	}
 	if answeredAfter >= hookClaimAnswerBudget() {
 		t.Fatalf("JSON arrived %s after the invocation began, want under %s", answeredAfter, hookClaimAnswerBudget())
@@ -889,13 +891,10 @@ func TestDoHookClaimRetirementBudgetBoundedByWriteCap(t *testing.T) {
 	doHookClaim("query", "/rig", slowStoreClaimOptions, ops, &stdout, &stderr)
 	answeredAfter := time.Since(ops.InvokedAt)
 
-	// The scan should have started at least one retirement but not all 6
-	// (it's bounded by hookClaimWriteCap = 5 s total).
-	if scanStarts.Load() == 0 {
-		t.Fatal("no retirement started")
-	}
-	if scanStarts.Load() == 6 {
-		t.Fatalf("all %d retirements ran; the scan budget should be capped at %s", scanStarts.Load(), hookClaimWriteCap)
+	// The first slow retirement spends the whole scan budget (capped at
+	// hookClaimWriteCap), so no second retirement starts on a spent budget.
+	if got := scanStarts.Load(); got != 1 {
+		t.Fatalf("retirements started = %d, want 1: the scan budget of %s bounds the whole scan and stops further retirements", got, hookClaimWriteCap)
 	}
 
 	// The claim query MUST run — it gets its share of the answer budget.

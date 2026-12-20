@@ -156,21 +156,24 @@ func TestRetireDoneWorkflowCandidatesChecksEachRootOnce(t *testing.T) {
 	}
 }
 
-// TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget: a verdict that
-// lands as the scan budget runs out still retires its workflow with a live
-// context, rather than half-closing it on an expired one.
-func TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget(t *testing.T) {
+// TestRetireDoneWorkflowCandidatesStopsWhenScanBudgetSpent: a verdict that
+// lands as the scan budget runs out is left for a later claim rather than
+// starting a retirement on a spent budget. Retirements share the total scan
+// budget with the reads that settled them (gc-snsf.268).
+func TestRetireDoneWorkflowCandidatesStopsWhenScanBudgetSpent(t *testing.T) {
 	const budget = 50 * time.Millisecond
 	prev := hookRetireScanBudget
 	hookRetireScanBudget = budget
 	t.Cleanup(func() { hookRetireScanBudget = prev })
 
+	retirements := 0
 	ops := hookClaimOps{
 		InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
 			<-ctx.Done() // the verdict arrives just as the scan budget ends
 			return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
 		},
 		RetireWorkflow: func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+			retirements++
 			return ctx.Err()
 		},
 	}
@@ -178,23 +181,28 @@ func TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget(t *testing.T) {
 
 	var stderr bytes.Buffer
 	kept := retireDoneWorkflowCandidates([]beads.Bead{retireScanStep("done-a", "root-done")}, opts, ops, "/work", &stderr)
-	if len(kept) != 0 {
-		t.Fatalf("kept = %v, want the settled workflow retired (stderr=%q)", kept, stderr.String())
+	if retirements != 0 {
+		t.Fatalf("retirements = %d, want none started once the scan budget is spent", retirements)
+	}
+	if len(kept) != 1 || kept[0].ID != "done-a" {
+		t.Fatalf("kept = %v, want done-a left for a later claim (stderr=%q)", kept, stderr.String())
 	}
 }
 
-// TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds is the
-// production shape of the test above (review finding F1): the invocation has
-// an InvokedAt, so the scan's reads end before the read deadline, and a
-// verdict that lands as they end is still retired, inside the write cap.
-func TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds(t *testing.T) {
+// TestRetireDoneWorkflowCandidatesLeavesAVerdictThatLandsAsTheScanEnds is the
+// production shape of the test above: the invocation has an InvokedAt, so the
+// scan's reads end before the read deadline, and a retirement that lands as
+// they end does not start a fresh write budget past the spent scan budget.
+func TestRetireDoneWorkflowCandidatesLeavesAVerdictThatLandsAsTheScanEnds(t *testing.T) {
 	scaleHookClaimBudgets(t)
+	retirements := 0
 	ops := hookClaimOps{
 		InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
 			<-ctx.Done() // the verdict arrives just as the scan's reads end
 			return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
 		},
 		RetireWorkflow: func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+			retirements++
 			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > hookClaimWriteCap {
 				t.Errorf("retirement deadline = %v, want inside the %s write cap", deadline, hookClaimWriteCap)
 			}
@@ -206,7 +214,10 @@ func TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds(t *te
 
 	var stderr bytes.Buffer
 	kept := retireDoneWorkflowCandidates([]beads.Bead{retireScanStep("done-a", "root-done")}, opts, ops, "/work", &stderr)
-	if len(kept) != 0 {
-		t.Fatalf("kept = %v, want the settled workflow retired (stderr=%q)", kept, stderr.String())
+	if retirements != 0 {
+		t.Fatalf("retirements = %d, want none started once the scan budget is spent", retirements)
+	}
+	if len(kept) != 1 || kept[0].ID != "done-a" {
+		t.Fatalf("kept = %v, want done-a left for a later claim (stderr=%q)", kept, stderr.String())
 	}
 }

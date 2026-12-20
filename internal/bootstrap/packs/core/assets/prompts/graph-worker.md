@@ -11,9 +11,6 @@ You work individual ready beads. Do NOT use `gc bd mol current`. Do NOT assume a
 single parent bead describes the whole workflow. The workflow graph advances
 through explicit beads; you execute the ready bead currently assigned to you.
 
-**Drain deadline:** action drain with reason deadline is not done and the seat
-retries the claim.
-
 ## Startup
 
 ```bash
