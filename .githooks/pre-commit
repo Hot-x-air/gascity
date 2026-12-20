@@ -40,7 +40,7 @@ if [ -n "$staged_go_files" ]; then
   # stage every generated artifact so commits do not leave the
   # worktree dirty.
   go run ./cmd/genschema
-  git add docs/reference/schema/city-schema.json docs/reference/schema/city-schema.txt docs/reference/config.md docs/reference/cli.md
+  git add docs/reference/schema/city-schema.json docs/reference/schema/city-schema.txt docs/reference/schema/pack-schema.json docs/reference/schema/pack-schema.txt docs/reference/config.md docs/reference/cli.md
 
   # Heavy `go test` fan-out runs in .githooks/pre-push, not here (#3628).
   # Invoking `make test-fast-parallel` on every commit fired an
@@ -50,8 +50,8 @@ if [ -n "$staged_go_files" ]; then
 fi
 
 # make check-docs gates on the same Bazel docsync target CI runs. Where this
-# host cannot run Bazel (no bazel, or a loader that cannot resolve the pinned
-# ICU runtime, lib/local-runtime.sh), auto runs the go twin behind a banner
+# host cannot run Bazel (no bazel, or unknown platform per
+# lib/local-runtime.sh), auto runs the go twin behind a banner
 # instead: it is not the Bazel gate, but a genuine docs failure still blocks
 # the commit. GC_PRECOMMIT_DOCS=auto|bazel|go picks the engine; the explicit
 # values are never replaced.

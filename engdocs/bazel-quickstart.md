@@ -45,9 +45,14 @@ and Ubuntu 24.04 sysroot that `MODULE.bazel` pins by sha256, so every Linux
 x86_64 machine computes the same action keys as CI (host toolchain detection
 is off). The first fetch downloads the 2GB LLVM release archive once and
 keeps ~700MB of it. Running the toolchain needs glibc 2.34+, `xz` (to unpack
-it), and the runtime libraries the official LLVM binaries load: libstdc++6,
-zlib1g and libxml2. Bazel-built binaries load glibc, libstdc++ and ICU 74
-(`libicu74`) at run time, as on the RBE workers.
+it), and the libstdc++6 and zlib1g that clang loads. lld also loads libxml2
+2.9 (`libxml2.so.2`), which newer hosts (Ubuntu 26.04, Arch, CachyOS) no
+longer ship, so the toolchain brings it, with its liblzma and ICU, from the
+same pinned Ubuntu 24.04 packages and runs lld with them
+(`third_party/cc_toolchain/llvm_dist.bzl`). Bazel-built binaries load glibc
+and libstdc++ from the host and link ICU 74 (`libicu74`) statically from the
+sysroot (`third_party/patches/go_icu_regex_static.patch`), so they start on
+hosts with a newer ICU too, from any directory they are copied to.
 
 Other hosts (macOS arm64, Linux arm64) build with toolchains_llvm's stock
 release of the same LLVM version, also pinned by sha256, but without a
@@ -90,16 +95,12 @@ certificate, so plain `bazel test` already executes remotely.
 The pre-push hook picks the mode automatically: remote execution when any rc
 file (`.bazelrc.local`, `~/.bazelrc`, `/etc/bazel.bazelrc`) names a remote
 executor and the checkout's `worker-env` pin is main's, the read-only cache
-otherwise. The cache mode runs misses on this machine, so it needs the
-runtime libraries above: on a Linux x86_64 host whose dynamic loader cannot
-resolve ICU 74 (`libicui18n.so.74`, `libicuuc.so.74`, `libicudata.so.74`),
-`auto` runs the plain-Go suite behind a banner instead, and pre-commit runs
-`make check-docs-go` instead of `make check-docs`. Neither is the Bazel suite
-CI gates on. A remote executor needs nothing from the host loader; otherwise
-make `libicu74` resolvable (a side-by-side install, or a private runtime with
-`bazel --batch`). `GC_PREPUSH_SUITE` and `GC_PRECOMMIT_DOCS` force an engine;
-TESTING.md "Hosts that cannot load the pinned ICU runtime" has the full
-matrix.
+otherwise. Linux x86_64 uses the pinned static ICU archives for local cache
+misses. Both hooks can run Bazel without a system libicu74 installation.
+If the platform cannot be identified, automatic mode falls back to the Go
+suite for pre-push and `make check-docs-go` for pre-commit docs.
+`GC_PREPUSH_SUITE` and `GC_PRECOMMIT_DOCS` select an explicit engine.
+See TESTING.md for the full matrix.
 
 ### 3. Verify
 

@@ -17,8 +17,8 @@
 # GC_PREPUSH_SUITE picks the mode (default auto):
 #   auto   remote-exec when bazel is installed and its effective options name
 #          a remote executor; fork-cache when bazel is installed without one,
-#          .bazelrc's pinned test PATH has `go`, and this host's loader can
-#          resolve the pinned ICU runtime (lib/local-runtime.sh); make
+#          .bazelrc's pinned test PATH has `go`, and the host platform
+#          is known (lib/local-runtime.sh); make
 #          test-fast-parallel otherwise.
 #   rbe    --config=remote-exec; fails when no rc names an executor (the suite
 #          would otherwise compile and run on this machine at --jobs=64).
@@ -26,8 +26,8 @@
 #   go     make test-fast-parallel (plain go test, the pre-Bazel suite), with a
 #          banner saying it is not what CI enforces. auto falls back to it
 #          (with the same banner and the reason) only when bazel cannot run
-#          locally, or when the loader probe says a local run would fail or
-#          cannot say. Only auto probes; the explicit modes are never replaced.
+#          locally or the platform cannot be identified. Explicit modes
+#          are never replaced.
 #
 # Remote execution also needs a current worker-env pin (worker_env_refusal
 # below): rbe-west's workers serve only main's pin. On a stale pin, or an open
