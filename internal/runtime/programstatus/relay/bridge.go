@@ -86,9 +86,10 @@ func (b *Bridge) forward(chunk []byte, m *programstatus.ProbeMatcher, termOut io
 	var cpu time.Duration
 	cpuValid := startErr == nil && endErr == nil
 	if cpuValid {
-		cpu = cpuEnd - cpuStart
-		if cpu < 0 {
+		if cpuEnd < cpuStart {
 			cpuValid = false
+		} else {
+			cpu = cpuEnd - cpuStart
 		}
 	}
 	b.forwarded(time.Since(wallStart), cpu, cpuValid)
