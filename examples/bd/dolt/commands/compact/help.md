@@ -62,12 +62,13 @@ author: every commit after the watermark is squashed, whichever city wrote it.
   `mol-dog-compactor` order, or disable the order. See "Shared and non-local
   databases" in `docs/troubleshooting/dolt-bloat-recovery.md` (#7896).
 
-- **Databases with a remote are never flattened.** Any configured Dolt remote
-  (a team remote, bd's `refs/dolt/data`, a federated city) means other clones
-  may share the history, and a flatten would have to be force-pushed over it.
-  Compact skips the flatten and the push, and runs a bare
-  `CALL DOLT_GC('--archive-level=0')` instead. `.no-sync`, `--skip-fetch`, and
-  `--dry-run` do not bypass this.
+- **Databases with a remote are never flattened** unless the remote is a
+  git-backed Dolt remote with no `refs/dolt/data` ref: that remote carries no
+  Dolt history to share, so compact flattens locally and skips the remote fetch
+  and push. Any configured Dolt remote that may share history (a team remote,
+  bd's `refs/dolt/data`, a federated city, or a remote whose emptiness cannot
+  be verified) still gets a bare `CALL DOLT_GC('--archive-level=0')` instead of
+  flatten. `.no-sync`, `--skip-fetch`, and `--dry-run` do not bypass this.
   - A pending-GC marker left by an earlier flatten still gets its local
     `DOLT_GC('--full', '--archive-level=0')`. The deferred push is dropped, and
     the log says so.
@@ -191,28 +192,34 @@ longer belongs offline: follow the Recovery Procedure in
 `DOLT_GC` also collects `dolt_ignore`d tables (mail, wisps) that no retention
 policy protects, so a GC that runs while a session is writing can lose that
 data. Before every `CALL DOLT_GC`, the full GC after a flatten, `--gc-only`,
-pending-GC retries, and bare GC, compact asks the server how many sessions are
-connected to the database
-(`SELECT COUNT(*) FROM information_schema.processlist WHERE db = '<db>'`; the
-probe's own connection is not counted) and acts on the answer:
+pending-GC retries, and bare GC, compact asks the server how many sessions
+connected to the database are actively executing a write or other non-read
+statement
+(`SELECT COUNT(*) FROM information_schema.processlist WHERE db = '<db>' AND command <> 'Sleep' AND NOT (LOWER(COALESCE(info, '')) REGEXP '^[[:space:]]*(select|show|describe|desc|explain)([[:space:]]|$)')`;
+the probe's own connection is not counted) and acts on the answer:
 
-- No sessions: the GC runs.
-- One or more sessions: the GC is skipped and the log says so. A bare GC skip
-  is routine and exits 0. A skipped full GC counts as a failed database (exit
-  non-zero), and after a flatten it leaves the pending-GC marker, so the next
-  run retries. The pending-GC marker it leaves keeps its usual reason
-  (`flatten succeeded but full GC failed`); the compactor log line naming the
-  live sessions says the GC was skipped, not failed.
+- No active writers: the GC runs. Idle connections and read-only
+  SELECT/SHOW/DESCRIBE/EXPLAIN queries are tolerated, so a server with the
+  controller's persistent sessions can still compact.
+- One or more active writers: compact retries the probe
+  `GC_DOLT_COMPACT_QUIESCE_ATTEMPTS` times (default `5`), waiting
+  `GC_DOLT_COMPACT_QUIESCE_DELAY_SECS` seconds (default `1`) between tries for
+  a short quiet window. If writers stay active, the GC is skipped and the log
+  says so. A bare GC skip is routine and exits 0. A skipped full GC counts as
+  a failed database (exit non-zero), and after a flatten it leaves the
+  pending-GC marker, so the next run retries. The pending-GC marker it leaves
+  keeps its usual reason (`flatten succeeded but full GC failed`); the
+  compactor log line naming the live sessions says the GC was skipped, not
+  failed.
 - The probe fails, times out, or returns a non-number: the GC is skipped,
-  because a database that cannot be confirmed quiescent is treated as busy.
+  because a database that cannot be confirmed quiet is treated as busy.
 
-Any connected session blocks the GC, not only one with a write in flight.
-`--force` overrides both skips.
+`--force` overrides both skips. Empty `GC_DOLT_COMPACT_QUIESCE_*` values mean
+their defaults; an invalid value exits 2 before compact takes its lock.
 
-The check is a point in time, not a lock: a session can connect between the
-probe and the GC that follows. Nothing closes that window. The 2-hour retry
-cadence only gives a busy database another chance to be seen idle; it does not
-shorten the gap between the probe and the GC.
+The check is a point in time, not a lock: a session can start writing between
+the probe and the GC that follows. Nothing closes that window. The retry poll
+lowers the odds; it does not eliminate the gap.
 
 ## Live-database gate
 

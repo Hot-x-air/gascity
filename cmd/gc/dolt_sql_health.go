@@ -66,6 +66,12 @@ const managedDoltProbeTable = "__gc_read_only_probe"
 
 var errManagedDoltNoUserDatabase = errors.New("no user database available for managed Dolt read-only probe")
 
+// managedDoltReadOnlyVariableQuery asks the server whether it is read-only
+// without writing. Dolt exposes the sql-server read_only behavior as
+// @@read_only; when the variable answers, health checks stay read-only instead
+// of rewriting the __gc_read_only_probe row on every 30s beads-health tick.
+const managedDoltReadOnlyVariableQuery = "SELECT @@read_only AS ro"
+
 var (
 	managedDoltQueryProbeDirectFn      = managedDoltQueryProbeDirect
 	managedDoltReadOnlyStateDirectFn   = managedDoltReadOnlyStateDirect
@@ -161,30 +167,65 @@ func managedDoltReadOnlyState(host, port, user string) (string, error) {
 // managedDoltReadOnlyStateFor runs the read-only write probe against database,
 // or against the first user database on the server when database is empty.
 func managedDoltReadOnlyStateFor(host, port, user, database string) (string, error) {
+	state, _, err := managedDoltReadOnlyStateForWithProbe(host, port, user, database)
+	return state, err
+}
+
+// managedDoltReadOnlyStateForWithProbe reports the read-only state and whether
+// it had to run the writing fallback probe. The @@read_only query is preferred
+// because it answers without mutating a user database; the write probe remains
+// the fallback for older servers and for the password/direct-helper path.
+func managedDoltReadOnlyStateForWithProbe(host, port, user, database string) (string, bool, error) {
 	database = strings.TrimSpace(database)
 	if managedDoltPassword() != "" {
-		return managedDoltReadOnlyStateDirectFn(host, port, user, database)
+		state, err := managedDoltReadOnlyStateDirectFn(host, port, user, database)
+		return state, true, err
+	}
+	if state, ok := managedDoltReadOnlyStateFromVariable(host, port, user); ok {
+		return state, false, nil
 	}
 	db := database
 	if db == "" {
 		var err error
 		db, err = managedDoltSelectUserDatabase(host, port, user)
 		if err != nil {
-			return "unknown", err
+			return "unknown", true, err
 		}
 	}
 	if db == "" {
-		return "unknown", errManagedDoltNoUserDatabase
+		return "unknown", true, errManagedDoltNoUserDatabase
 	}
 	_, err := runManagedDoltSQL(host, port, user, "-q", managedDoltReadOnlyProbeSQLFor(db))
 	if err == nil {
-		return "false", nil
+		return "false", true, nil
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "read only") || strings.Contains(msg, "read-only") {
-		return "true", nil
+		return "true", true, nil
 	}
-	return "unknown", err
+	return "unknown", true, err
+}
+
+// managedDoltReadOnlyStateFromVariable reads the server read_only flag without
+// writing. ok is false when the query fails or returns an unrecognized value,
+// so the caller falls back to the historical write probe.
+func managedDoltReadOnlyStateFromVariable(host, port, user string) (state string, ok bool) {
+	out, err := runManagedDoltSQL(host, port, user, "-r", "csv", "-q", managedDoltReadOnlyVariableQuery)
+	if err != nil {
+		return "", false
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 2 {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(lines[len(lines)-1])) {
+	case "0", "off", "false", "no":
+		return "false", true
+	case "1", "on", "true", "yes":
+		return "true", true
+	default:
+		return "", false
+	}
 }
 
 // managedDoltSelectUserDatabase returns the first database from SHOW DATABASES
@@ -315,7 +356,7 @@ func managedDoltHealthCheckFor(host, port, user string, checkReadOnly bool, targ
 		report.DatabaseReady = true
 	}
 	if checkReadOnly {
-		state, err := managedDoltReadOnlyStateFor(host, port, user, report.Database)
+		state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe(host, port, user, report.Database)
 		switch {
 		case err == nil:
 		case report.Database != "":
@@ -325,7 +366,7 @@ func managedDoltHealthCheckFor(host, port, user string, checkReadOnly bool, targ
 			return managedDoltSQLHealthReport{}, err
 		}
 		report.ReadOnly = state
-		if report.DatabaseReady && state == "false" {
+		if wroteProbe && report.DatabaseReady && state == "false" {
 			if err := managedDoltProbeReadBack(host, port, user, report.Database); err != nil {
 				report.DatabaseReady = false
 				report.DatabaseError = fmt.Sprintf("sample read from database %q failed: %v", report.Database, err)

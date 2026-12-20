@@ -407,6 +407,50 @@ func TestCloseRunsBatchVerify(t *testing.T) {
 	}
 }
 
+type reasonedCloseStore struct {
+	beads.Store
+	reasonCalls   int
+	closeAllCalls int
+}
+
+func (s *reasonedCloseStore) CloseAllWithReason(ids []string, reason string) (int, error) {
+	s.reasonCalls++
+	return s.Store.CloseAll(ids, map[string]string{"close_reason": reason})
+}
+
+func (s *reasonedCloseStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	s.closeAllCalls++
+	return s.Store.CloseAll(ids, metadata)
+}
+
+func TestCloseRunsUsesReasonedBatchCloser(t *testing.T) {
+	mem := beads.NewMemStore()
+	bead, err := mem.Create(beads.Bead{Title: "order:done", Labels: []string{"order-run:done", "order-tracking"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasoned := &reasonedCloseStore{Store: mem}
+	st := NewStore(beads.OrdersStore{Store: reasoned})
+
+	n, err := st.CloseRuns(context.Background(), []string{bead.ID}, "done")
+	if err != nil {
+		t.Fatalf("CloseRuns(): %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("CloseRuns() closed %d, want 1", n)
+	}
+	if reasoned.reasonCalls != 1 || reasoned.closeAllCalls != 0 {
+		t.Fatalf("reason calls = %d, CloseAll calls = %d; want 1 and 0", reasoned.reasonCalls, reasoned.closeAllCalls)
+	}
+	got, err := mem.Get(bead.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "closed" || got.Metadata["close_reason"] != "done" {
+		t.Fatalf("bead status=%q close_reason=%q, want closed/done", got.Status, got.Metadata["close_reason"])
+	}
+}
+
 // TestStaleOpenRunsCutoff proves StaleOpenRuns returns open tracking runs at or
 // before the cutoff and excludes fresher ones.
 func TestStaleOpenRunsCutoff(t *testing.T) {

@@ -271,6 +271,12 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		"GC_FAKE_DOLT_LIVE_FAULT_DIR",
 		"GC_FAKE_PENDING_GC_MARKER",
 		"GC_FAKE_DOLT_LIVE_SESSIONS",
+		"GC_FAKE_DOLT_IDLE_SESSIONS",
+		"GC_FAKE_DOLT_BUSY_SESSIONS",
+		"GC_FAKE_DOLT_REMOTE_URL",
+		"GC_FAKE_GIT_LS_REMOTE_MODE",
+		"GC_DOLT_COMPACT_QUIESCE_ATTEMPTS",
+		"GC_DOLT_COMPACT_QUIESCE_DELAY_SECS",
 		"GC_FAKE_DOLT_PROBE_FAIL",
 		"GC_PACK_STATE_DIR",
 		"GC_CITY_RUNTIME_DIR",
@@ -290,6 +296,7 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		fmt.Sprintf("GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS=%d", compactScriptPushTimeoutSecs),
 		// The fake dolt answers instantly, so live-probe retries need no delay.
 		"GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS=0",
+		"GC_DOLT_COMPACT_QUIESCE_DELAY_SECS=0",
 		"GC_FAKE_DOLT_COMPACT_MODE="+mode,
 		"GC_FAKE_DOLT_COUNT_FILE="+filepath.Join(f.binDir, "row-count-calls"),
 		"GC_FAKE_DOLT_STATE_FILE="+f.stateFile,
@@ -754,16 +761,26 @@ case "$query" in
     exit 0
     ;;
   *"information_schema.processlist"*)
-    # Live-session quiescence probe issued before every CALL DOLT_GC. The
-    # GC_FAKE_DOLT_LIVE_SESSIONS value is a space-separated db=count list (empty
-    # by default: the server is quiescent); GC_FAKE_DOLT_PROBE_FAIL makes the
-    # probe itself fail.
+    # Session-activity probe issued before every CALL DOLT_GC. The active-writer
+    # query counts sessions with command <> 'Sleep' and a non-read statement;
+    # GC_FAKE_DOLT_IDLE_SESSIONS names idle sessions that query tolerates while
+    # an older/simple count-all query would see them. GC_FAKE_DOLT_BUSY_SESSIONS
+    # (or the legacy GC_FAKE_DOLT_LIVE_SESSIONS list) are active writers.
+    # GC_FAKE_DOLT_PROBE_FAIL makes the probe itself fail.
     if [ -n "${GC_FAKE_DOLT_PROBE_FAIL:-}" ]; then
       printf 'processlist unavailable\n' >&2
       exit 59
     fi
     live_count=0
-    for entry in ${GC_FAKE_DOLT_LIVE_SESSIONS:-}; do
+    case "$query" in
+      *"command <> 'Sleep'"*)
+        session_list="${GC_FAKE_DOLT_BUSY_SESSIONS:-${GC_FAKE_DOLT_LIVE_SESSIONS:-}}"
+        ;;
+      *)
+        session_list="${GC_FAKE_DOLT_IDLE_SESSIONS:-} ${GC_FAKE_DOLT_LIVE_SESSIONS:-}"
+        ;;
+    esac
+    for entry in $session_list; do
       case "$query" in
         *"db = '${entry%%=*}'"*) live_count="${entry#*=}" ;;
       esac
@@ -940,6 +957,12 @@ case "$query" in
         print_cell ""
         ;;
     esac
+    exit 0
+    ;;
+  *"SELECT url FROM dolt_remotes WHERE name = 'origin'"*)
+    if [ -n "${GC_FAKE_DOLT_REMOTE_URL:-}" ]; then
+      print_cell "$GC_FAKE_DOLT_REMOTE_URL"
+    fi
     exit 0
     ;;
   *"SELECT name, url FROM dolt_remotes ORDER BY name"*)

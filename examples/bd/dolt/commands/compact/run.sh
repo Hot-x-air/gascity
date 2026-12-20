@@ -397,6 +397,8 @@ live_session_probe_timeout=2
 push_timeout="${GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS:-120}"
 live_probe_attempts="${GC_DOLT_COMPACT_LIVE_PROBE_ATTEMPTS:-3}"
 live_probe_delay="${GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS:-2}"
+live_quiesce_attempts="${GC_DOLT_COMPACT_QUIESCE_ATTEMPTS:-5}"
+live_quiesce_delay="${GC_DOLT_COMPACT_QUIESCE_DELAY_SECS:-1}"
 pending_push_max_age_secs="${GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS:-172800}"
 compact_renotify_backstop_secs="${GC_DOLT_COMPACT_RENOTIFY_BACKSTOP_SECS:-86400}"
 compact_remote="${GC_DOLT_COMPACT_REMOTE:-}"
@@ -505,6 +507,10 @@ live_probe_setting GC_DOLT_COMPACT_LIVE_PROBE_ATTEMPTS "$live_probe_attempts" 1 
 live_probe_attempts="$live_probe_setting_value"
 live_probe_setting GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS "$live_probe_delay" 0 "must be a non-negative integer"
 live_probe_delay="$live_probe_setting_value"
+live_probe_setting GC_DOLT_COMPACT_QUIESCE_ATTEMPTS "$live_quiesce_attempts" 1 "must be a positive integer"
+live_quiesce_attempts="$live_probe_setting_value"
+live_probe_setting GC_DOLT_COMPACT_QUIESCE_DELAY_SECS "$live_quiesce_delay" 0 "must be a non-negative integer"
+live_quiesce_delay="$live_probe_setting_value"
 
 # The live-database probe is a single cheap SELECT, so it gets at most 30s even
 # when the per-call ceiling is the GC-sized default. The comparison runs on the
@@ -1331,6 +1337,37 @@ single_remote_name() {
   db="$1"
   query_single_cell "$db" "remote probe failed" \
     "SELECT name FROM dolt_remotes ORDER BY name LIMIT 1"
+}
+
+remote_url_for() {
+  url_db="$1"
+  url_remote="$2"
+  valid_remote_name "$url_remote" || return 1
+  query_single_cell "$url_db" "remote url probe failed" \
+    "SELECT url FROM dolt_remotes WHERE name = '$url_remote'"
+}
+
+# git_remote_is_empty URL — true when URL names a git-backed Dolt remote whose
+# refs/dolt/data does not exist. A configured remote with no Dolt ref holds no
+# shared history to protect, so the compactor may flatten locally without
+# fetching or pushing to it. Any other transport, a failed/timed-out probe, or
+# a present ref fails closed (returns 1) so the shared-history guard stays.
+git_remote_is_empty() {
+  git_url="$1"
+  case "$git_url" in
+    git+https://*|git+http://*|git+ssh://*|git+git://*)
+      git_url=${git_url#git+}
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  case "$git_url" in
+    ''|-*) return 1 ;;
+  esac
+  command -v git >/dev/null 2>&1 || return 1
+  git_refs=$(run_bounded 10 env GIT_TERMINAL_PROMPT=0 git ls-remote "$git_url" refs/dolt/data 2>/dev/null) || return 1
+  [ -z "$git_refs" ]
 }
 
 # list_remotes emits one "name<TAB>url" line per configured remote, sorted by
@@ -2815,11 +2852,13 @@ live_gate_fail() {
   return 0
 }
 
-# live_session_count DB — prints how many sessions are connected to DB. The
-# probe selects no database (no --use-db), so its own connection is not counted
-# in information_schema.processlist. Reads the same information_schema.processlist
-# surface as ProbeLiveSessions in cmd/gc/dolt_cleanup_drop.go, filtered to one
-# database. Any error, timeout, or non-numeric answer returns non-zero.
+# live_session_count DB — prints how many sessions connected to DB are actively
+# executing a write or other non-read statement. The probe selects no database
+# (no --use-db), so its own connection is not counted. Idle connections
+# (command='Sleep') and read-only SELECT/SHOW/DESCRIBE/EXPLAIN queries are
+# tolerated: a managed server always has idle connections from the controller
+# and agents, so requiring zero sessions made scheduled GC never run. Any
+# error, timeout, or non-numeric answer returns non-zero.
 live_session_count() {
   probe_db="$1"
   valid_database_name "$probe_db" || return 1
@@ -2827,7 +2866,7 @@ live_session_count() {
   probe_out=$(run_bounded "$live_session_probe_timeout" \
     dolt --host "$host" --port "$GC_DOLT_PORT" \
     --user "$GC_DOLT_USER" --no-tls \
-    sql -r tabular -q "SELECT COUNT(*) FROM information_schema.processlist WHERE db = '$probe_db'") || return 1
+    sql -r tabular -q "SELECT COUNT(*) FROM information_schema.processlist WHERE db = '$probe_db' AND command <> 'Sleep' AND NOT (LOWER(COALESCE(info, '')) REGEXP '^[[:space:]]*(select|show|describe|desc|explain)([[:space:]]|$)')") || return 1
   probe_count=$(printf '%s\n' "$probe_out" | awk 'NR==4 {gsub(/[| ]/, ""); print; exit}')
   case "$probe_count" in
     ""|*[!0-9]*) return 1 ;;
@@ -2837,39 +2876,53 @@ live_session_count() {
 
 # gc_live_session_gate DB — run immediately before every CALL DOLT_GC. DOLT_GC
 # also collects dolt_ignore'd tables (mail, wisps) that no retention policy
-# protects, so GC only runs on a database no session is connected to. Returns
-# 0 to proceed, 1 when sessions are connected (a routine skip), 2 when the
-# probe failed (fail-closed: not confirmed quiescent is not quiescent).
-# --force logs and proceeds in both cases.
+# protects, so the gate waits for a short quiet window with no session actively
+# writing or running a non-read statement. Idle connections do not block: the
+# live-session count above only counts active non-read queries. The probe is
+# retried live_quiesce_attempts times, live_quiesce_delay seconds apart.
+# Returns 0 to proceed, 1 when writers stay active (a routine skip), 2 when the
+# probe failed (fail-closed: not confirmed quiet is not quiet). --force logs
+# and proceeds in both cases.
 #
-# This is a point-in-time check, not a lock: a session can connect between the
-# probe and the CALL DOLT_GC that follows, and nothing here fences it. The
-# conservative any-connection bar lowers the odds; retries give a busy database
-# another chance to be seen idle. Neither closes the window.
+# This is a point-in-time check, not a lock: a session can start writing
+# between the probe and the CALL DOLT_GC that follows, and nothing here fences
+# it. The quiet-window poll lowers the odds; it does not close the window.
 gc_live_session_gate() {
   gate_db="$1"
-  gate_rc=0
-  gate_err_tmp=$(mktemp)
-  gate_count=$(live_session_count "$gate_db" 2>"$gate_err_tmp") || gate_rc=$?
-  if [ "$gate_rc" -ne 0 ]; then
-    emit_error_file "$gate_db" "$gate_err_tmp"
+  gate_attempt=1
+  while :; do
+    gate_rc=0
+    gate_err_tmp=$(mktemp)
+    gate_count=$(live_session_count "$gate_db" 2>"$gate_err_tmp") || gate_rc=$?
+    if [ "$gate_rc" -ne 0 ]; then
+      emit_error_file "$gate_db" "$gate_err_tmp"
+      rm -f "$gate_err_tmp"
+      if [ "$force_gc" = "1" ]; then
+        printf 'compact: db=%s live-session probe failed rc=%s — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_rc" >&2
+        return 0
+      fi
+      printf 'compact: db=%s live-session probe failed rc=%s — cannot confirm the database is quiescent, skipping DOLT_GC; re-run with --force to override\n' \
+        "$gate_db" "$gate_rc" >&2
+      return 2
+    fi
     rm -f "$gate_err_tmp"
-    if [ "$force_gc" = "1" ]; then
-      printf 'compact: db=%s live-session probe failed rc=%s — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_rc" >&2
+    if [ "$gate_count" -eq 0 ]; then
+      if [ "$gate_attempt" -gt 1 ]; then
+        printf 'compact: db=%s quiet window reached after %s attempt(s) — proceeding with DOLT_GC\n' \
+          "$gate_db" "$gate_attempt" >&2
+      fi
       return 0
     fi
-    printf 'compact: db=%s live-session probe failed rc=%s — cannot confirm the database is quiescent, skipping DOLT_GC; re-run with --force to override\n' \
-      "$gate_db" "$gate_rc" >&2
-    return 2
-  fi
-  rm -f "$gate_err_tmp"
-  [ "$gate_count" -gt 0 ] || return 0
+    [ "$gate_attempt" -lt "$live_quiesce_attempts" ] || break
+    gate_attempt=$((gate_attempt + 1))
+    sleep "$live_quiesce_delay"
+  done
   if [ "$force_gc" = "1" ]; then
-    printf 'compact: db=%s %s live session(s) connected — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_count" >&2
+    printf 'compact: db=%s %s live session(s) connected and active — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_count" >&2
     return 0
   fi
-  printf 'compact: db=%s %s live session(s) connected — skipping DOLT_GC to protect dolt_ignore'"'"'d tables; re-run with --force to override\n' \
-    "$gate_db" "$gate_count" >&2
+  printf 'compact: db=%s %s live session(s) connected and active after %s attempt(s) — skipping DOLT_GC to protect dolt_ignore'"'"'d tables; re-run with --force to override\n' \
+    "$gate_db" "$gate_count" "$gate_attempt" >&2
   return 1
 }
 
@@ -3547,6 +3600,7 @@ flatten_database() {
   writer_race_detected=0
   preflight_excluded_tables=""
   integrity_defer_blocked_by=""
+  remote_has_no_dolt_history=""
 
   if [ -n "$only_dbs" ]; then
     case ",$only_dbs," in
@@ -3635,8 +3689,15 @@ flatten_database() {
         printf 'compact: db=%s remote probe returned empty name — refusing flatten\n' "$db" >&2
         return 1
       fi
-      compact_shared_history_database "$db" "$guard_remote_count" "$guard_remote"
-      return $?
+      guard_remote_url=$(remote_url_for "$db" "$guard_remote" 2>/dev/null || true)
+      if [ -n "$guard_remote_url" ] && git_remote_is_empty "$guard_remote_url"; then
+        remote_has_no_dolt_history="$guard_remote"
+        printf 'compact: db=%s remote=%s remotes=%s — remote has no Dolt history (refs/dolt/data absent); flattening locally without fetch or push\n' \
+          "$db" "$guard_remote" "$guard_remote_count"
+      else
+        compact_shared_history_database "$db" "$guard_remote_count" "$guard_remote"
+        return $?
+      fi
     fi
   fi
 
@@ -3915,6 +3976,9 @@ flatten_database() {
   expected_remote_head_verified=0
   if no_sync_database "$db"; then
     printf 'compact: db=%s remote sync disabled (.no-sync) — compacting locally only\n' "$db"
+  elif [ -n "$remote_has_no_dolt_history" ]; then
+    printf 'compact: db=%s remote=%s has no Dolt history — compacting locally only\n' \
+      "$db" "$remote_has_no_dolt_history"
   elif probed_remote=$(select_remote "$db"); then
     remote="$probed_remote"
   else

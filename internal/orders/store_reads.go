@@ -313,6 +313,10 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 // deliberate twin of cmd/gc/order_dispatch.go closeAndVerifyOrderTrackingBeads,
 // which survives for the stale sweep's richer sweep-vocabulary metadata close.
 // Any change to the retry policy MUST land in both.
+type reasonedBatchCloser interface {
+	CloseAllWithReason(ids []string, reason string) (int, error)
+}
+
 func (s *Store) CloseRuns(ctx context.Context, ids []string, reason string) (int, error) {
 	ids = uniqueNonEmptyIDs(ids)
 	if len(ids) == 0 {
@@ -325,11 +329,19 @@ func (s *Store) CloseRuns(ctx context.Context, ids []string, reason string) (int
 		return 0, fmt.Errorf("order-tracking close: nil store")
 	}
 	metadata := map[string]string{"close_reason": reason}
+	closeAll := func() (int, error) {
+		return s.store.CloseAll(ids, metadata)
+	}
+	if closer, ok := beads.As[reasonedBatchCloser](s.store.Store); ok {
+		closeAll = func() (int, error) {
+			return closer.CloseAllWithReason(ids, reason)
+		}
+	}
 
 	closed := 0
 	var lastErr error
 	for attempt := 1; attempt <= closeVerifyAttempts; attempt++ {
-		n, err := s.store.CloseAll(ids, metadata)
+		n, err := closeAll()
 		closed += n
 		if closed > len(ids) {
 			closed = len(ids)

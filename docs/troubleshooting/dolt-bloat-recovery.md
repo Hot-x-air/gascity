@@ -103,7 +103,7 @@ the underlying reason (see **Compact Quarantine Reasons** below) before
 reclaiming. Like the offline `dolt gc --archive-level=0` procedure above,
 it writes classic table files. Unlike that procedure,
 `--gc-only` runs against the live managed server and does not require stopping
-the city, but it skips any database with a connected session (see the live-session
+the city, but it waits for a short quiet window and skips a database with an active writer session (see the live-session
 gate in `gc dolt compact --help`), so quiesce writers first; `--force` overrides
 the skip.
 
@@ -380,7 +380,7 @@ connects.
 | Its own Gas City–managed server, written only by this city | Flattens commits after the watermark, then runs a full GC |
 | Its own managed server or a loopback external endpoint, and other cities write to the same database (shared host, SSH tunnel, port forward) | Flattens **every** city's commits after the watermark into one commit |
 | An external endpoint on a non-loopback host (a remote or cloud-hosted Dolt server) | Nothing: no flatten, no GC, no watermark |
-| Either flattening row above, when the database has any Dolt remote | Bare `CALL DOLT_GC('--archive-level=0')` only, unless `GC_DOLT_COMPACT_ALLOW_FEDERATED=1`. A `compact-pending-gc/<database>` marker left by an earlier run still gets its local full GC (see [Databases with remotes](#databases-with-remotes)) |
+| Either flattening row above, when the database has a Dolt remote that may share history | Bare `CALL DOLT_GC('--archive-level=0')` only, unless `GC_DOLT_COMPACT_ALLOW_FEDERATED=1`. A git-backed remote with no `refs/dolt/data` carries no Dolt history, so compact flattens locally without fetching or pushing to it. A `compact-pending-gc/<database>` marker left by an earlier run still gets its local full GC (see [Databases with remotes](#databases-with-remotes)) |
 
 Both flattening rows wait for the commit-count threshold. A run flattens only
 once at least `GC_DOLT_COMPACT_THRESHOLD_COMMITS` (default 2000) commits
@@ -539,7 +539,7 @@ If GC finishes but the size barely moves, the chunks are nearly all live
   It ships embedded in the dolt pack and runs `gc dolt compact` every two
   hours. A database without remotes is flattened once the commits after its
   `gc-compact-base` watermark cross the threshold, and then gets
-  `CALL DOLT_GC('--full', '--archive-level=0')`. A database with remotes gets a
+  `CALL DOLT_GC('--full', '--archive-level=0')`. A database with shared remotes gets a
   bare `CALL DOLT_GC('--archive-level=0')` and is never flattened (see **History protection** above).
   Under the `GC_DOLT_COMPACT_ALLOW_FEDERATED=1` opt-in, compaction fetches the
   remote, flattens, and force-pushes the rewritten branch. Dolt does not
@@ -682,9 +682,10 @@ may clear on its own after proving content preservation. The refusal output
 repeats the marker path, reason, key evidence fields, and the clear/retry
 command so operators have the next action without opening this runbook first.
 
-Separately, `gc dolt compact` skips `CALL DOLT_GC` on a database that has live
-sessions connected, or whose session probe fails. The log names the database and
-the next run retries; `--force` runs the GC anyway.
+Separately, `gc dolt compact` waits for a short quiet window and skips
+`CALL DOLT_GC` on a database that has active writer sessions connected, or whose
+session probe fails. Idle connections and read-only queries do not block. The
+log names the database and the next run retries; `--force` runs the GC anyway.
 
 ## When to Escalate
 
