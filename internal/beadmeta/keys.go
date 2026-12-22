@@ -260,6 +260,10 @@ const (
 	// member whose metadata[key] equals value has left the workflow's lane.
 	InputSettleKeyMetadataKey   = "gc.input_settle_key"
 	InputSettleValueMetadataKey = "gc.input_settle_value"
+	// InputHoldMetadataKey is "true" on a workflow step the input sweep put
+	// hold:external on because the workflow's tracked input is on a hold, so
+	// the sweep removes only the holds it added (gc-snsf.365).
+	InputHoldMetadataKey = "gc.input_hold"
 	// InputSweepTouchMetadataKey carries a fresh guard value written to a
 	// non-terminal input member by the workflow input sweep's revision-guarded
 	// close batch. It advances the member revision on every store while leaving
@@ -754,6 +758,7 @@ var KnownMetadataKeys = []string{
 	InputConvoyIDMetadataKey,
 	InputSettleKeyMetadataKey,
 	InputSettleValueMetadataKey,
+	InputHoldMetadataKey,
 	InputSweepTouchMetadataKey,
 	InstantiatingMetadataKey,
 	IterationMetadataKey,

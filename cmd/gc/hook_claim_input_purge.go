@@ -20,7 +20,8 @@ type workflowInputState int
 
 const (
 	// workflowInputPending is input still to wait on, or input the check
-	// could not settle: the candidate stays claimable.
+	// could not settle: the candidate stays claimable, unless the check
+	// failed (retireDoneWorkflowCandidates).
 	workflowInputPending workflowInputState = iota
 	// workflowInputComplete is input whose tracked work is terminal, left the
 	// lane declared by the root's settlement metadata (an unassigned settled
@@ -30,6 +31,9 @@ const (
 	// workflowInputPurged is input proven to exist in no store of the city:
 	// the workflow is retired as a hard failure.
 	workflowInputPurged
+	// workflowInputHeld is input with a tracked bead on a hold: the workflow
+	// stays as it is and no new seat picks up its steps (gc-snsf.365).
+	workflowInputHeld
 )
 
 // workflowInputVerdict is the claim-time input check's answer for one

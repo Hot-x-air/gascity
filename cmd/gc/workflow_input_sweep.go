@@ -175,6 +175,20 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 	members := func(convoyID string) ([]beads.Bead, error) {
 		return convoy.MembersVia(workLive, convoyID, true)
 	}
+	// Steps carrying a hold this sweep mirrored, by workflow root. A failed
+	// read leaves them held until a later pass.
+	mirrored := map[string][]beads.Bead{}
+	rows, err := graphLive.List(beads.ListQuery{Metadata: map[string]string{beadmeta.InputHoldMetadataKey: "true"}, TierMode: beads.TierBoth})
+	if err != nil {
+		report.Failed++
+		if cr.stderr != nil {
+			fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): listing held steps: %v\n", cr.logPrefix, scope.name, err) //nolint:errcheck // best-effort stderr
+		}
+	}
+	for _, step := range rows {
+		rootID := step.Metadata[beadmeta.RootBeadIDMetadataKey]
+		mirrored[rootID] = append(mirrored[rootID], step)
+	}
 	presentRoots := make(map[string]bool, len(roots))
 	for _, root := range roots {
 		presentRoots[root.ID] = true
@@ -202,6 +216,14 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 				fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): checking %s: %v\n", cr.logPrefix, scope.name, root.ID, err) //nolint:errcheck // best-effort stderr
 			}
 			continue
+		}
+		// Only a successful check moves a hold: a failed one leaves the steps
+		// as they are.
+		if err := mirrorWorkflowInputHold(scope.graph, graphLive, root.ID, verdict.State == workflowInputHeld, mirrored[root.ID]); err != nil {
+			report.Failed++
+			if cr.stderr != nil {
+				fmt.Fprintf(cr.stderr, "%s: workflow input sweep (%s): holding steps of %s: %v\n", cr.logPrefix, scope.name, root.ID, err) //nolint:errcheck // best-effort stderr
+			}
 		}
 		if verdict.State != workflowInputComplete {
 			continue
@@ -269,6 +291,42 @@ func (cr *CityRuntime) retireSettledInputWorkflowsInScopeAfter(ctx context.Conte
 		}
 	}
 	return true
+}
+
+// mirrorWorkflowInputHold carries a hold on rootID's tracked input onto its
+// open steps, and takes it off again when the input's hold lifts (gc-snsf.365).
+// The claim-time check already refuses such a step; the label is what also
+// takes it out of the ready queue's claim window and the controller's demand,
+// so held steps neither starve the work queued behind them nor wake seats. A
+// step already on a hold is left alone, and only mirrored holds are removed.
+func mirrorWorkflowInputHold(graph beads.GraphStore, live beads.LiveReader, rootID string, held bool, mirrored []beads.Bead) error {
+	if !held {
+		for _, step := range mirrored {
+			if err := graph.Update(step.ID, beads.UpdateOpts{
+				RemoveLabels: []string{beadmeta.HoldExternalLabel},
+				Metadata:     map[string]string{beadmeta.InputHoldMetadataKey: ""},
+			}); err != nil {
+				return fmt.Errorf("releasing step %s: %w", step.ID, err)
+			}
+		}
+		return nil
+	}
+	steps, err := live.List(beads.ListQuery{Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID}, TierMode: beads.TierBoth})
+	if err != nil {
+		return fmt.Errorf("listing steps: %w", err)
+	}
+	for _, step := range steps {
+		if step.Status != "open" || beadmeta.HasHoldLabel(step.Labels) {
+			continue
+		}
+		if err := graph.Update(step.ID, beads.UpdateOpts{
+			Labels:   []string{beadmeta.HoldExternalLabel},
+			Metadata: map[string]string{beadmeta.InputHoldMetadataKey: "true"},
+		}); err != nil {
+			return fmt.Errorf("holding step %s: %w", step.ID, err)
+		}
+	}
+	return nil
 }
 
 // listWorkflowInputSweepRoots returns live workflow roots in graphLive that

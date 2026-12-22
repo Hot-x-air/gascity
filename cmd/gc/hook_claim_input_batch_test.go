@@ -550,7 +550,7 @@ func TestDoHookClaimAnswersInsideTheCallerTimeoutWithASlowInputStore(t *testing.
 		spent      time.Duration
 		wantAction string
 	}{
-		{0, "work"},
+		{0, "drain"},
 		{hookClaimReadBudget + 100*time.Millisecond, "drain"},
 	} {
 		t.Run(tc.spent.String(), func(t *testing.T) {
@@ -585,9 +585,9 @@ func TestDoHookClaimAnswersInsideTheCallerTimeoutWithASlowInputStore(t *testing.
 			if len(retired) != 0 {
 				t.Fatalf("retired %v with every input read hanging", retired)
 			}
-			if tc.wantAction == "work" {
-				if !claimed || !strings.Contains(stderr.String(), "20 left unchecked") {
-					t.Fatalf("claimed=%t stderr=%q, want a claim and the 20 deferred candidates reported", claimed, stderr.String())
+			if tc.spent == 0 {
+				if claimed || !strings.Contains(stderr.String(), "20 left unchecked") {
+					t.Fatalf("claimed=%t stderr=%q, want no claim and the 20 deferred candidates reported", claimed, stderr.String())
 				}
 				return
 			}

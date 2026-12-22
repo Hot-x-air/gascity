@@ -64,3 +64,25 @@ func TestHasHumanLabel(t *testing.T) {
 		}
 	}
 }
+
+// gc-snsf.73: every hold:* label parks a bead from being served, not only the
+// canonical dispatch holds. hold:cleared records a release.
+func TestHasHoldLabel(t *testing.T) {
+	cases := []struct {
+		labels []string
+		want   bool
+	}{
+		{nil, false},
+		{[]string{"needs-mayor", "mpr-human-hold", "hold"}, false},
+		{[]string{HoldClearedLabel}, false},
+		{[]string{HoldMayorLabel}, true},
+		{[]string{"  Hold:External "}, true},
+		{[]string{"hold:claude-weekly-reset"}, true},
+		{[]string{HoldClearedLabel, "hold:polecat"}, true},
+	}
+	for _, tc := range cases {
+		if got := HasHoldLabel(tc.labels); got != tc.want {
+			t.Errorf("HasHoldLabel(%q) = %v, want %v", tc.labels, got, tc.want)
+		}
+	}
+}

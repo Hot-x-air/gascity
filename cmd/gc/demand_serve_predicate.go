@@ -132,6 +132,9 @@ func demandRowServable(b beads.Bead) bool {
 	// case-insensitive: the hook re-applies them with EqualFold
 	// (isHeldHookCandidate), so a "Hold:Mayor" bead is stripped even if the
 	// reader serves it. The worker never sees it, so it is not capacity demand.
+	if beadmeta.HasHoldLabel(b.Labels) {
+		return false
+	}
 	for _, label := range b.Labels {
 		label = strings.TrimSpace(label)
 		for _, excluded := range rules.ExcludeLabels {
@@ -173,7 +176,7 @@ const (
 	// is proof that no worker could have claimed the row.
 	demandRowDeferred demandRowClaimability = "deferred"
 	// demandRowHeld: the row carries a canonical dispatch hold
-	// (beadmeta.HasDispatchHold). The hook never serves a held row to anyone
+	// (beadmeta.HasHoldLabel). The hook never serves a held row to anyone
 	// (isHeldHookCandidate), so this is PROOF of non-claimability, read off a
 	// fresh bead-local field exactly like a deferral. A seat that drained past
 	// held assigned work drained correctly; reporting it as a strand is what
@@ -237,7 +240,7 @@ func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimab
 	if beads.IsDeferred(b, now) {
 		return demandRowDeferred
 	}
-	if beadmeta.HasDispatchHold(b.Labels) {
+	if beadmeta.HasHoldLabel(b.Labels) {
 		return demandRowHeld
 	}
 	// Ahead of the is_blocked clause: the status is bead-local and fresh, so an

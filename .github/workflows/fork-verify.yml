@@ -49,3 +49,7 @@ jobs:
         run: go test ./internal/orders/ -run 'TestParseScope|TestValidateRejectsUnknownScope|TestValidateAcceptsCityAndRigScope|TestParseEnv' -count=1 -v
       - name: Unit tests — scale from zero (#2819)
         run: go test ./cmd/gc/ -run 'TestBuildDesiredState_ScaleFromZero' -count=1 -v
+      - name: Unit tests — hook claim, holds and workflow input (gc-snsf.365)
+        run: |
+          go test ./internal/beadmeta/ -count=1
+          go test ./cmd/gc/ -run 'HookClaim|HeldHook|WorkflowInput|RetireDoneWorkflow|SkipDoneWorkflow|Hold|Held|Demand' -count=1

@@ -206,6 +206,8 @@ func TestHeldHookCandidateAgreesWithDispatchHoldPredicate(t *testing.T) {
 		{beadmeta.HoldExternalLabel},
 		{"x", beadmeta.HoldMayorLabel},
 		{" Hold:External "},
+		{"hold:claude-weekly-reset"},
+		{beadmeta.HoldClearedLabel},
 	}
 	for _, labels := range cases {
 		raw := make([]any, len(labels))
@@ -215,8 +217,8 @@ func TestHeldHookCandidateAgreesWithDispatchHoldPredicate(t *testing.T) {
 		item := map[string]any{"labels": raw}
 		bead := beads.Bead{Status: "open", Assignee: "olivia", Labels: labels}
 		hook := isHeldHookCandidate(item)
-		if want := beadmeta.HasDispatchHold(labels); hook != want {
-			t.Errorf("labels %q: isHeldHookCandidate = %v, beadmeta.HasDispatchHold = %v", labels, hook, want)
+		if want := beadmeta.HasHoldLabel(labels); hook != want {
+			t.Errorf("labels %q: isHeldHookCandidate = %v, beadmeta.HasHoldLabel = %v", labels, hook, want)
 		}
 		if wakes := !assignedOpenWorkHeld(bead); wakes == hook {
 			t.Errorf("labels %q: hook serves=%v but controller wake gate counts=%v; they must agree", labels, !hook, wakes)
