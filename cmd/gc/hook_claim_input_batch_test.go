@@ -631,8 +631,8 @@ func TestDoHookClaimRetiresWhatItCheckedBeforeTheScanRanOut(t *testing.T) {
 		t.Fatalf("retired %q, want the five settled roots %q (stderr=%q)", got, strings.Join(settledRoots, ","), stderr.String())
 	}
 	result := hookClaimResultOf(t, &stdout, &stderr)
-	if result.Action != "work" || result.BeadID != hanging.ID {
-		t.Fatalf("result = %+v, want the unchecked candidate %s claimed (stderr=%q)", result, hanging.ID, stderr.String())
+	if result.Action != "drain" || result.BeadID != "" {
+		t.Fatalf("result = %+v, want the unchecked candidate %s left queued (stderr=%q)", result, hanging.ID, stderr.String())
 	}
 	if answeredAfter >= hookClaimAnswerBudget() {
 		t.Fatalf("JSON arrived %s after the invocation began, want under %s", answeredAfter, hookClaimAnswerBudget())

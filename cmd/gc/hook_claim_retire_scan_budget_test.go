@@ -87,8 +87,9 @@ func TestDoHookClaimBoundsInputConvoyScanAcrossCandidates(t *testing.T) {
 	}, ops, &stdout, &stderr)
 	elapsed := time.Since(start)
 
-	if code != 0 {
-		t.Fatalf("doHookClaim = %d, want 0 (stderr=%q)", code, stderr.String())
+	// No work and no --drain-ack is exit 1.
+	if code != 1 {
+		t.Fatalf("doHookClaim = %d, want 1 (stderr=%q)", code, stderr.String())
 	}
 	if claimedID != "" {
 		t.Fatalf("claimed = %q with its input unread, want no claim (stderr=%q)", claimedID, stderr.String())

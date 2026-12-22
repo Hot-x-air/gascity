@@ -2609,13 +2609,15 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 	// budget did not reach it) has no entry.
 	retiredRoot := map[string]bool{}
 	// unheldRoot records each root whose input was read and is on no hold. A
-	// root or input that no store here has (ErrNotFound) holds nothing.
+	// root or input that no store here has (ErrNotFound, or an absence proof
+	// that could not finish) holds nothing this claim can read.
 	unheldRoot := map[string]bool{}
 	checked := 0
 	settle := func(i int, check hookInputCheck) {
 		checked++
+		var unproven workflowInputUnprovenError
 		switch {
-		case errors.Is(check.Err, beads.ErrNotFound) || (check.Err == nil && check.Verdict.State != workflowInputHeld):
+		case errors.Is(check.Err, beads.ErrNotFound) || errors.As(check.Err, &unproven) || (check.Err == nil && check.Verdict.State != workflowInputHeld):
 			unheldRoot[workflowRootIDForInputCheck(toCheck[i])] = true
 		case check.Err == nil:
 			fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input is on a hold; left queued\n", toCheck[i].ID, check.Verdict.RootID) //nolint:errcheck

@@ -14,6 +14,12 @@ import (
 	"github.com/gastownhall/gascity/internal/convoy"
 )
 
+// unheldInputVerdict is the input check of a claim test whose workflow input is
+// open and on no hold.
+func unheldInputVerdict(context.Context, string, []string, beads.Bead, []string, workflowInputAbsenceProver) (workflowInputVerdict, error) {
+	return workflowInputVerdict{}, nil
+}
+
 func heldInputWork(t *testing.T, store beads.Store, root beads.Bead) string {
 	t.Helper()
 	members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, root.Metadata[beadmeta.InputConvoyIDMetadataKey], true)
