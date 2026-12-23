@@ -500,7 +500,10 @@ jobs:
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
     # has no Blacksmith: ubuntu-latest.
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    # A fork repository's own unit lane builds and tests //... cold, two
+    # actions at a time (the test step), on one ubuntu-latest: 300 minutes
+    # there (GitHub-hosted jobs stop at 360), 90 everywhere else.
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && matrix.lane == 'unit' && 300 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -737,11 +740,27 @@ jobs:
           read -r -a args <<<"$CMD"
           rc=0
           start=$(date +%s)
-          bazel "${args[@]}" \
+          # Mode local (a fork repository's own CI) runs every unit action on
+          # one 4 vCPU, 16 GB ubuntu-latest. At four at a time, compiling and
+          # linting cmd/gc's tests beside three other actions starved it until
+          # GitHub lost the runner, so run two. A hosted runner leaves no
+          # journal: log memory once a minute so a loss shows its cause.
+          jobs=()
+          mon=
+          if [ "$MODE" = local ] && [ "$LANE" = unit ]; then
+            jobs=(--jobs=2)
+            ( while sleep 60; do
+                free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
+                ps -eo rss=,comm= --sort=-rss | head -3 | awk '{printf "  %dM %s\n", $1/1024, $2}'
+              done ) &
+            mon=$!
+          fi
+          bazel "${args[@]}" "${jobs[@]}" \
             --profile="$RUNNER_TEMP/bazel-profile.json" \
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
             --experimental_build_event_upload_strategy=local || rc=$?
+          [ -z "$mon" ] || kill "$mon" 2>/dev/null || true
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
             echo "::warning title=$LANE is evidence-only::bazel exited $rc; not gating (integration until G3)"
