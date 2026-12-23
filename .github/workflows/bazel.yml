@@ -391,15 +391,21 @@ jobs:
           # A fork repository's own CI has only standard hosted runners (4
           # vCPU, 16 GB), and one of them does not get through //...: the unit
           # lane is shards there, a runner each. cmd/gc (gc_test, the heaviest
-          # compile) has its own. "rest" and "internal" are complements, so a
+          # compile) has its own, at one Bazel job: with two, nogo type-checks
+          # that package beside its compile (integration-packages compiles it
+          # without nogo, --norun_validations, and passes). scripts, and test
+          # with tools, stand apart from the other packages, so that a lost
+          # runner can be placed. "rest" and "internal" are complements, so a
           # new target lands in a shard unlisted; the lane job's "Unit shards
           # cover //..." step fails closed if one does not.
           if [ "${FORK_REPO:-false}" = true ]; then
             shard() { printf '{"lane":"unit-%s","suite":"unit","cmd":"test --config=ci --keep_going%s -- %s"%s}' "$1" "$fresh" "$2" "${3:-}"; }
-            unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test"')
+            unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test","jobs":1')
             unit+=",$(shard internal-core '//internal/api/... //internal/beads/... //internal/runtime/...')"
             unit+=",$(shard internal '//internal/... -//internal/api/... -//internal/beads/... -//internal/runtime/...')"
-            unit+=",$(shard rest '//... -//cmd/gc/... -//internal/...')"
+            unit+=",$(shard scripts '//scripts/...')"
+            unit+=",$(shard test-tools '//test/... //tools/...')"
+            unit+=",$(shard rest '//... -//cmd/gc/... -//internal/... -//scripts/... -//test/... -//tools/...')"
             lanes="$unit,$acceptance,$packages,$smoke"
           fi
           # Dispatches and the nightly schedule only (rbe-ci-cost-latency-
@@ -760,28 +766,67 @@ jobs:
           fi
           echo "unit shards cover //..."
 
-      # Job logs are lost with a lost runner; an artifact uploaded before that
-      # is not. So the shard with the heaviest compile builds it first, by
-      # itself, sampling memory, and uploads the samples before any test runs.
-      # A failure here is the test step's to report.
+      # A hosted runner leaves no journal, and one that is lost uploads
+      # nothing. So every memory sample goes to the job log as well as to a
+      # file, with the compiles, nogo runs and tests running at that moment.
+      # Extra swap on the throwaway runner gives a peak somewhere to go.
+      - name: Unit memory sampler and swap
+        if: matrix.suite == 'unit'
+        run: |
+          mkdir -p "$RUNNER_TEMP/unit-memory"
+          cat > "$RUNNER_TEMP/unit-memory/sample.sh" <<'SAMPLE'
+          date -u +%T
+          free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
+          ps -eo rss=,comm= --sort=-rss | awk 'NR<=3{printf "  %dM %s\n", $1/1024, $2}'
+          # Processes come and go while this reads them.
+          exec 2>/dev/null
+          for d in /proc/[0-9]*; do
+            a=()
+            mapfile -d '' -t a < "$d/cmdline"
+            [ "${#a[@]}" -gt 0 ] || continue
+            tool=${a[0]##*/}
+            for ((i = 1; i < ${#a[@]}; i++)); do
+              case "$tool ${a[i]}" in
+                "compile -p" | "link -o") echo "  running: $tool ${a[i+1]}" ;;
+                *" -param="*nogo.param)
+                  echo "  running: nogo $(cd "$d/cwd" && sed -n '/^-p$/{n;p;q}' "${a[i]#-param=}")" ;;
+              esac
+            done
+            tr '\0' '\n' < "$d/environ" | sed -n 's/^TEST_TARGET=/  running: test /p'
+          done | sort -u
+          SAMPLE
+          # The disk with the most room, and only if 12 GB stay free on it.
+          dir=$(df --output=avail,target / /mnt | awk 'NR>1' | sort -rn | awk 'NR==1{print $2}')
+          swap="${dir%/}/unit.swap"
+          if [ "$(df --output=avail "$dir" | tail -n 1)" -ge $((20 * 1024 * 1024)) ] &&
+            sudo fallocate -l 8G "$swap" && sudo chmod 600 "$swap" &&
+            sudo mkswap "$swap" && sudo swapon "$swap"; then
+            echo "8 GB of swap added at $swap"
+          else
+            echo "::warning title=no extra swap::this unit shard runs with the runner's own swap"
+          fi
+          free -m
+          df -h / /mnt
+
+      # The shard with the heaviest compile builds it first, by itself and
+      # without nogo (as integration-packages does), and uploads the samples
+      # before any test runs. The test step then runs nogo, over the finished
+      # compile. A failure here is the test step's to report.
       - name: Measure the heaviest compile alone
         if: matrix.measure != ''
         continue-on-error: true
         env:
           TARGET: ${{ matrix.measure }}
+          SHARD_JOBS: ${{ matrix.jobs }}
         run: |
           log="$RUNNER_TEMP/unit-memory/compile.log"
-          mkdir -p "${log%/*}"
           ( while sleep 10; do
-              { date -u +%T
-                free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
-                ps -eo rss=,comm= --sort=-rss | awk 'NR<=3{printf "  %dM %s\n", $1/1024, $2}'
-              } >>"$log"
+              bash "$RUNNER_TEMP/unit-memory/sample.sh" | tee -a "$log"
             done ) &
           mon=$!
           rc=0
           start=$(date +%s)
-          bazel build --jobs=2 "$TARGET" || rc=$?
+          bazel build --jobs="${SHARD_JOBS:-2}" --norun_validations "$TARGET" || rc=$?
           kill "$mon" 2>/dev/null || true
           lowest=$(sed -n 's/.* \([0-9]*\)M available.*/\1/p' "$log" 2>/dev/null | sort -n | sed -n 1p)
           echo "compile $TARGET: exit $rc, $(( $(date +%s) - start ))s, lowest available memory ${lowest:-unsampled}M" |
@@ -811,6 +856,7 @@ jobs:
           MODE: ${{ needs.rbe.outputs.mode }}
           LANE: ${{ matrix.lane }}
           SUITE: ${{ matrix.suite }}
+          SHARD_JOBS: ${{ matrix.jobs }}
           EVIDENCE_ONLY: ${{ matrix.evidence-only == true }}
         run: |
           set -o pipefail
@@ -823,21 +869,19 @@ jobs:
           done
           rc=0
           start=$(date +%s)
-          # Mode local (a fork repository's own CI) runs every unit action on
-          # 4 vCPU, 16 GB ubuntu-latest runners. At four at a time, compiling
-          # and linting cmd/gc's tests beside three other actions starved one
-          # until GitHub lost it, so run two. A hosted runner leaves no
-          # journal: log memory once a minute, and keep it as an artifact
-          # (uploaded below, if the runner lasts that long).
+          # A unit shard (mode local, a fork repository's own CI) runs every
+          # action on a 4 vCPU, 16 GB ubuntu-latest runner. At four at a
+          # time, compiling and linting cmd/gc's tests beside three other
+          # actions starved one until GitHub lost it, so run two, and one
+          # where the shard says so. Memory is sampled all along (the sampler
+          # step), and the file kept as an artifact (uploaded below, if the
+          # runner lasts that long).
           jobs=()
           mon=
-          if [ "$MODE" = local ] && { [ "$LANE" = unit ] || [ "$SUITE" = unit ]; }; then
-            jobs=(--jobs=2)
-            mkdir -p "$RUNNER_TEMP/unit-memory"
-            ( while sleep 60; do
-                { free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
-                  ps -eo rss=,comm= --sort=-rss | awk 'NR<=3{printf "  %dM %s\n", $1/1024, $2}'
-                } | tee -a "$RUNNER_TEMP/unit-memory/test.log"
+          if [ "$SUITE" = unit ]; then
+            jobs=(--jobs="${SHARD_JOBS:-2}")
+            ( while sleep 30; do
+                bash "$RUNNER_TEMP/unit-memory/sample.sh" | tee -a "$RUNNER_TEMP/unit-memory/test.log"
               done ) &
             mon=$!
           fi
