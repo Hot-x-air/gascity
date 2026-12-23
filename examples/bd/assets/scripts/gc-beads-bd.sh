@@ -3765,7 +3765,7 @@ jsonl_archive_dir() {
 # bead store, which it files under the database's SQL name (Dolt serves
 # directory my-db as my_db).
 print_manual_journal_recovery_steps() {
-    local manual_db="$1" manual_ts="$2" manual_url="$3" manual_state manual_dir manual_name manual_backup manual_siblings="" manual_jsonl
+    local manual_db="$1" manual_ts="$2" manual_url="$3" manual_state manual_dir manual_name manual_backup manual_siblings="" manual_jsonl manual_guide
     local manual_staging="$DATA_DIR.restore.$manual_ts" manual_aside="$PACK_STATE_DIR/corrupt-aside/$manual_db.$manual_ts" manual_store="$DATA_DIR/$manual_db"
     for manual_dir in "$DATA_DIR"/*/; do
         [ -d "$manual_dir/.dolt" ] || continue
@@ -3775,6 +3775,9 @@ print_manual_journal_recovery_steps() {
     done
     manual_state="$manual_store/.dolt/repo_state.json"
     manual_jsonl="$(jsonl_archive_dir)/$(printf '%s' "$manual_db" | tr '-' '_')/issues.jsonl"
+    # The guide ships in the bd pack beside this script; name it by absolute
+    # path, so an operator can open it from any directory.
+    manual_guide="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)/dolt/docs/journal-corruption-recovery.md"
     if [ -n "$manual_siblings" ]; then
         journal_recovery_note "$DATA_DIR is shared; leave these databases in place:$manual_siblings"
     fi
@@ -3796,7 +3799,7 @@ print_manual_journal_recovery_steps() {
     journal_recovery_note "  [ -e \"$manual_store\" ] || mv \"$manual_aside\" \"$manual_store\""
     journal_recovery_note "  [ -d \"$manual_store\" ] && gc start"
     if [ -f "$manual_jsonl" ]; then
-        journal_recovery_note "with no backup, rebuild '$manual_db' from its last JSONL export, $manual_jsonl (the dolt pack's docs/journal-corruption-recovery.md, Step 4b)"
+        journal_recovery_note "with no backup, rebuild '$manual_db' from its last JSONL export, $manual_jsonl (Step 4b of $manual_guide)"
     else
         journal_recovery_note "'$manual_db' has no JSONL export at $manual_jsonl"
     fi
