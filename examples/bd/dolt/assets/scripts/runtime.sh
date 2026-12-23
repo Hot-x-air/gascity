@@ -24,6 +24,19 @@ else
   DOLT_DATA_DIR="$DOLT_STATE_DIR/dolt-data"
 fi
 
+# dolt_default_backup_dir <db> — the local directory the database's "default"
+# backup is registered at, which is where `bd backup sync` writes. It can differ
+# from <artifact-dir>/<db> when the destination was moved. Prints nothing when
+# no default is registered, it is not a file:// URL, or jq is missing.
+dolt_default_backup_dir() {
+  _bk_state="$DOLT_DATA_DIR/$1/.dolt/repo_state.json"
+  [ -f "$_bk_state" ] || return 0
+  _bk_url=$(jq -r '.backups.default.url // empty' "$_bk_state" 2>/dev/null) || return 0
+  case "$_bk_url" in
+    file://*) printf '%s' "${_bk_url#file://}" ;;
+  esac
+}
+
 DOLT_LOG_FILE="${GC_DOLT_LOG_FILE:-$DOLT_STATE_DIR/dolt.log}"
 DOLT_PID_FILE="${GC_DOLT_PID_FILE:-$DOLT_STATE_DIR/dolt.pid}"
 if [ -n "${GC_DOLT_STATE_FILE:-}" ]; then

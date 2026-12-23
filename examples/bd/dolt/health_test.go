@@ -2652,6 +2652,92 @@ func TestHealthReportsFreshnessForABackupWrittenThisSecond(t *testing.T) {
 	}
 }
 
+// TestHealthDatesAMovedBackupAtItsRegisteredDestination runs real syncs. The
+// destination of the "default" backup was moved, so <artifact-dir>/hq is a
+// leftover that ages forever. Health must follow the registration: fresh after
+// a good sync, and still ageing when a later sync fails (the backup order
+// exits 0 on failure, so the destination is the only witness).
+func TestHealthDatesAMovedBackupAtItsRegisteredDestination(t *testing.T) {
+	doltPath, err := exec.LookPath("dolt")
+	if err != nil {
+		t.Skip("dolt not installed")
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+
+	cityPath := t.TempDir()
+	dbDir := filepath.Join(cityPath, ".beads", "dolt", "hq")
+	oldDir := filepath.Join(cityPath, ".dolt-backup", "hq")
+	newDir := filepath.Join(cityPath, ".dolt-backup", "hq-moved")
+	for _, dir := range []string{dbDir, oldDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	writeBackupRemoteFile(t, filepath.Join(oldDir, "manifest"), time.Now().Add(-6*24*time.Hour))
+
+	doltRoot := t.TempDir()
+	dolt := func(args ...string) ([]byte, error) {
+		cmd := exec.Command(doltPath, args...)
+		cmd.Dir = dbDir
+		cmd.Env = append(filteredEnv("DOLT_ROOT_PATH"), "DOLT_ROOT_PATH="+doltRoot)
+		return cmd.CombinedOutput()
+	}
+	mustDolt := func(args ...string) {
+		t.Helper()
+		if out, err := dolt(args...); err != nil {
+			t.Fatalf("dolt %v: %v\n%s", args, err, out)
+		}
+	}
+	mustDolt("config", "--global", "--add", "user.name", "test")
+	mustDolt("config", "--global", "--add", "user.email", "test@example.invalid")
+	mustDolt("init")
+	mustDolt("backup", "add", "default", "file://"+newDir)
+
+	check := func(when string, wantStale bool) {
+		t.Helper()
+		backups, out := runHealthBackupsJSON(t, cityPath)
+		if len(backups.Databases) != 1 || backups.Databases[0].Name != "hq" {
+			t.Fatalf("%s: dolt_databases = %v, want only hq\n%s", when, backups.Databases, out)
+		}
+		if backups.DoltStale == nil || *backups.DoltStale != wantStale {
+			t.Fatalf("%s: dolt_stale = %v, want %v\n%s", when, backups.DoltStale, wantStale, out)
+		}
+		if old := backups.DoltAgeSec >= 13*3600; old != wantStale || backups.DoltAgeSec >= 24*3600 {
+			t.Fatalf("%s: dolt_age_sec = %d does not date the registered destination\n%s", when, backups.DoltAgeSec, out)
+		}
+	}
+
+	mustDolt("backup", "sync", "default")
+	check("after a good sync", false)
+
+	// Thirteen hours pass, then a sync fails. A directory where dolt wants its
+	// lock file fails the sync even for root.
+	then := time.Now().Add(-13 * time.Hour)
+	if err := os.Chtimes(filepath.Join(newDir, "manifest"), then, then); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	lock := filepath.Join(newDir, "LOCK")
+	if err := os.RemoveAll(lock); err != nil {
+		t.Fatalf("remove lock: %v", err)
+	}
+	if err := os.Mkdir(lock, 0o755); err != nil {
+		t.Fatalf("block lock: %v", err)
+	}
+	mustDolt("commit", "--allow-empty", "-m", "unsynced")
+	if out, err := dolt("backup", "sync", "default"); err == nil {
+		t.Fatalf("sync succeeded with a blocked destination\n%s", out)
+	}
+	check("after a failed sync", true)
+
+	if err := os.Remove(lock); err != nil {
+		t.Fatalf("unblock lock: %v", err)
+	}
+	mustDolt("backup", "sync", "default")
+	check("after the next good sync", false)
+}
+
 // TestHealthAgesABackupRemoteByItsManifestNotItsNewestChunk pins which file
 // in a backup remote carries the freshness reading.
 //

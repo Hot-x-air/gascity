@@ -6212,6 +6212,56 @@ func TestDoctorReportsBackupRemoteWithNoManifestAsMissing(t *testing.T) {
 	}
 }
 
+// A moved "default" destination leaves <artifact-dir>/<db> behind. The doctor
+// must date the database where the sync writes, as `gc dolt health` does.
+func TestDoctorDatesABackupAtItsRegisteredDestination(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	old := time.Now().Add(-6 * 24 * time.Hour)
+	for _, tc := range []struct {
+		name              string
+		leftover, current time.Time
+		wantStale         bool
+	}{
+		{name: "current fresh, leftover old", leftover: old, current: time.Now()},
+		{name: "current old, leftover fresh", leftover: time.Now(), current: old, wantStale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			dataDir := filepath.Join(cityPath, "dolt-data")
+			leftover := filepath.Join(cityPath, ".dolt-backup", "prod")
+			current := filepath.Join(cityPath, ".dolt-backup", "prod-moved")
+			for _, dir := range []string{filepath.Join(dataDir, "prod", ".dolt"), leftover, current} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", dir, err)
+				}
+			}
+			writeBackupRemoteFile(t, filepath.Join(leftover, "manifest"), tc.leftover)
+			writeBackupRemoteFile(t, filepath.Join(current, "manifest"), tc.current)
+			writeTestFile(t, filepath.Join(dataDir, "prod", ".dolt", "repo_state.json"),
+				`{"backups":{"default":{"name":"default","url":"file://`+current+`"}}}`)
+
+			binDir := t.TempDir()
+			gcLogPath := writeDogFakeGC(t, binDir)
+			writeDoctorFakeDoltWithBackupRemotes(t, binDir, "prod")
+
+			out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir, doctorBackupStaleEnv)
+			if !strings.Contains(out, "server: ok") {
+				t.Fatalf("unexpected doctor output:\n%s", out)
+			}
+			// A healthy run may never call gc, so there may be no log.
+			gcLog, err := os.ReadFile(gcLogPath)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatalf("read gc log: %v", err)
+			}
+			if got := strings.Contains(string(gcLog), "prod backup is"); got != tc.wantStale {
+				t.Fatalf("stale warning = %v, want %v, log:\n%s", got, tc.wantStale, gcLog)
+			}
+		})
+	}
+}
+
 // writeBackupRemoteFile creates one file inside a fake Dolt backup remote and
 // stamps it, so a fixture can order a manifest against the chunks around it.
 func writeBackupRemoteFile(t *testing.T, path string, mtime time.Time) {

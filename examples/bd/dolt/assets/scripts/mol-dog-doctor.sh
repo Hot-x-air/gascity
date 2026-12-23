@@ -96,14 +96,15 @@ backup_path_matches_db() {
 # manifest did not reference that chunk. Reading file mtimes there reports a
 # six-hour-old backup as nine minutes old.
 #
-# A db-named directory is the remote the backup order configures
-# (file://$BACKUP_ARTIFACT_DIR/<db>), so it is dated only by its own root
-# manifest, the same file `gc dolt health` reads. With no manifest it is a
-# remote whose first sync never completed: it holds nothing restorable and
-# reports 0. Nothing else is read for it, because the prefix arms of
-# backup_path_matches_db also accept a sibling such as <db>-dev/manifest or a
-# moved-aside <db>.old/manifest, and either would date this database by a
-# backup that is not its own.
+# A registered "default" backup directory is what `bd backup sync` writes, so it
+# alone dates the database, wherever it is. Without one, a db-named directory is
+# the remote the backup order configures (file://$BACKUP_ARTIFACT_DIR/<db>).
+# Either is dated only by its own root manifest, the same file `gc dolt health`
+# reads. With no manifest it is a remote whose first sync never completed: it
+# holds nothing restorable and reports 0. Nothing else is read for it, because
+# the prefix arms of backup_path_matches_db also accept a sibling such as
+# <db>-dev/manifest or a moved-aside <db>.old/manifest, and either would date
+# this database by a backup that is not its own.
 #
 # Only layouts without that directory fall back to the prefix-matched files,
 # because BACKUP_ARTIFACT_DIR may point at something that is not a Dolt remote
@@ -112,8 +113,9 @@ backup_path_matches_db() {
 # credit a sibling's files on that path.
 backup_commit_mtime_for_db() {
     db_name="$1"
-    db_remote_dir="$BACKUP_ARTIFACT_DIR/$db_name"
-    if [ -d "$db_remote_dir" ]; then
+    registered_dir=$(dolt_default_backup_dir "$db_name")
+    db_remote_dir="${registered_dir:-$BACKUP_ARTIFACT_DIR/$db_name}"
+    if [ -n "$registered_dir" ] || [ -d "$db_remote_dir" ]; then
         if [ -f "$db_remote_dir/manifest" ]; then
             file_mtime "$db_remote_dir/manifest"
         else

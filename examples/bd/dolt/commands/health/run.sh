@@ -349,71 +349,115 @@ backup_age_sec=0
 backup_db_list=""
 now=$(date +%s)
 
-# A database is backup-eligible when the artifact directory holds a
-# same-named subdirectory, which is where the backup order points every remote
-# it configures (file://$BACKUP_ARTIFACT_DIR/<db>). This costs no dolt call, so
-# it stays inside the patrol's fork budget. An eligible database whose
-# directory holds no manifest yet is measured and reported stale: never
-# having been backed up is a known-bad state, not an unknown one.
+# A database is dated at the destination its "default" backup is registered
+# to, because that is what `bd backup sync` writes; a moved destination leaves
+# the old <artifact-dir>/<db> folder behind, ageing forever. With no local
+# registration to read (external server, non-file URL), a database is
+# backup-eligible when the artifact directory holds a same-named subdirectory,
+# which is where the backup order points every remote it configures
+# (file://$BACKUP_ARTIFACT_DIR/<db>). Neither costs a dolt call, so this stays
+# inside the patrol's fork budget. An eligible database whose directory holds
+# no manifest yet is measured and reported stale: never having been backed up
+# is a known-bad state, not an unknown one.
 #
 # The manifest's mtime is the age of the newest restorable backup. `dolt backup
 # sync` writes chunk data first and adopts it by rewriting the manifest last,
 # so a sync cut off in between leaves chunks newer than anything the manifest
 # references, and the newest file of any kind would date a backup that does
-# not exist.
+# not exist. A failed sync leaves the manifest alone, so the age keeps growing
+# even though the backup order exits 0.
+
+# measure_backup <name> <dir> — add one database's backup age to the report.
+measure_backup() {
+  backup_measured=true
+  db_newest=0
+  [ -f "${2%/}/manifest" ] && db_newest=$(path_mtime "${2%/}/manifest")
+  if [ "$db_newest" -le 0 ]; then
+    db_age=-1
+    db_stale=true
+    db_fresh=""
+  else
+    db_age=$((now - db_newest))
+    [ "$db_age" -lt 0 ] && db_age=0
+    db_fresh=$(format_age "$db_age")
+    db_stale=false
+    [ "$db_age" -gt "$backup_stale_after" ] && db_stale=true
+  fi
+  backup_db_list="$backup_db_list$1|$db_age|$db_fresh|$db_stale
+"
+  # The aggregate reports the WORST eligible database, so a single stale
+  # database can never be averaged away by a healthy sibling.
+  if [ "$db_stale" = true ]; then
+    backup_stale=true
+  elif [ "$backup_stale" = null ]; then
+    backup_stale=false
+  fi
+  # The age follows the same worst-first rule, which a plain `-gt` against a
+  # zero seed gets wrong in two directions. A database that has never
+  # produced a backup carries -1, and that is the worst state there is rather
+  # than the smallest number, so it has to win outright or the aggregate
+  # reports 0 for a city with no backup at all — the same confident zero from
+  # an unmeasured probe that this block exists to stop emitting. A genuine
+  # age of 0 also has to be able to seed the aggregate, or a database synced
+  # in the second the check runs reports the empty freshness of one that was
+  # never measured.
+  if [ "$backup_worst_seen" != true ]; then
+    backup_worst_seen=true
+    backup_age_sec="$db_age"
+    backup_freshness="$db_fresh"
+  elif [ "$backup_age_sec" -ge 0 ]; then
+    if [ "$db_age" -lt 0 ] || [ "$db_age" -gt "$backup_age_sec" ]; then
+      backup_age_sec="$db_age"
+      backup_freshness="$db_fresh"
+    fi
+  fi
+}
+
+backup_name_is_reportable() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in information_schema|mysql|dolt_cluster|performance_schema|sys|__gc_probe) return 1 ;; esac
+  case "$1" in
+    [A-Za-z0-9_]*)
+      case "$1" in *[!A-Za-z0-9_-]*) return 1 ;; esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+registered_names=""
+registered_dirs=""
+if [ "$is_external" != true ] && [ -d "$data_dir" ]; then
+  for d in "$data_dir"/*/; do
+    [ -d "${d}.dolt" ] || continue
+    bname="$(basename "$d")"
+    backup_name_is_reportable "$bname" || continue
+    dest=$(dolt_default_backup_dir "$bname")
+    [ -n "$dest" ] || continue
+    measure_backup "$bname" "$dest"
+    registered_names="$registered_names $bname"
+    registered_dirs="$registered_dirs
+${dest%/}"
+  done
+fi
+
 if [ -d "$backup_artifact_dir" ]; then
   for bdir in "$backup_artifact_dir"/*/; do
     [ -d "$bdir" ] || continue
     bname="$(basename "$bdir")"
-    case "$(printf '%s' "$bname" | tr '[:upper:]' '[:lower:]')" in information_schema|mysql|dolt_cluster|performance_schema|sys|__gc_probe) continue ;; esac
-    case "$bname" in
-      [A-Za-z0-9_]*)
-        case "$bname" in *[!A-Za-z0-9_-]*) continue ;; esac
-        ;;
-      *) continue ;;
-    esac
-    backup_measured=true
-    db_newest=0
-    [ -f "${bdir}manifest" ] && db_newest=$(path_mtime "${bdir}manifest")
-    if [ "$db_newest" -le 0 ]; then
-      db_age=-1
-      db_stale=true
-      db_fresh=""
-    else
-      db_age=$((now - db_newest))
-      [ "$db_age" -lt 0 ] && db_age=0
-      db_fresh=$(format_age "$db_age")
-      db_stale=false
-      [ "$db_age" -gt "$backup_stale_after" ] && db_stale=true
+    backup_name_is_reportable "$bname" || continue
+    # Already measured at its registered destination, under the database name.
+    case " $registered_names " in *" $bname "*) continue ;; esac
+    if printf '%s\n' "$registered_dirs" | grep -qxF -- "${bdir%/}"; then
+      continue
     fi
-    backup_db_list="$backup_db_list$bname|$db_age|$db_fresh|$db_stale
-"
-    # The aggregate reports the WORST eligible database, so a single stale
-    # database can never be averaged away by a healthy sibling.
-    if [ "$db_stale" = true ]; then
-      backup_stale=true
-    elif [ "$backup_stale" = null ]; then
-      backup_stale=false
+    # <db>-<suffix> that is no database is an earlier destination of <db>.
+    superseded=false
+    if [ ! -d "$data_dir/$bname/.dolt" ]; then
+      for reg in $registered_names; do
+        case "$bname" in "$reg"-*) superseded=true ;; esac
+      done
     fi
-    # The age follows the same worst-first rule, which a plain `-gt` against a
-    # zero seed gets wrong in two directions. A database that has never
-    # produced a backup carries -1, and that is the worst state there is rather
-    # than the smallest number, so it has to win outright or the aggregate
-    # reports 0 for a city with no backup at all — the same confident zero from
-    # an unmeasured probe that this block exists to stop emitting. A genuine
-    # age of 0 also has to be able to seed the aggregate, or a database synced
-    # in the second the check runs reports the empty freshness of one that was
-    # never measured.
-    if [ "$backup_worst_seen" != true ]; then
-      backup_worst_seen=true
-      backup_age_sec="$db_age"
-      backup_freshness="$db_fresh"
-    elif [ "$backup_age_sec" -ge 0 ]; then
-      if [ "$db_age" -lt 0 ] || [ "$db_age" -gt "$backup_age_sec" ]; then
-        backup_age_sec="$db_age"
-        backup_freshness="$db_fresh"
-      fi
-    fi
+    [ "$superseded" = true ] && continue
+    measure_backup "$bname" "$bdir"
   done
 fi
 if [ "$backup_measured" != true ]; then
