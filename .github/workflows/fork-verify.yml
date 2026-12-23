@@ -49,8 +49,7 @@ jobs:
         run: go test ./internal/orders/ -run 'TestParseScope|TestValidateRejectsUnknownScope|TestValidateAcceptsCityAndRigScope|TestParseEnv' -count=1 -v
       - name: Unit tests — scale from zero (#2819)
         run: go test ./cmd/gc/ -run 'TestBuildDesiredState_ScaleFromZero' -count=1 -v
-      # The -skip names two tests that fail on live without gc-snsf.365.
       - name: Unit tests — hook claim, holds and workflow input (gc-snsf.365)
         run: |
           go test ./internal/beadmeta/ -count=1
-          go test ./cmd/gc/ -run 'Hook|Claim|Workflow|Hold|Held|Demand|Wake|Sweep|Orphan|Drain|Ready|BuildDesiredState|Pool' -count=1 -timeout 20m -skip 'TestWorkflowInputSweepRetiresBuiltInputAcrossSplitStores|TestWorkflowInputSweepScopesKeepRigWorkPairingOnSharedGraph'
+          go test ./cmd/gc/ -run 'Hook|Claim|Workflow|Hold|Held|Demand|Wake|Sweep|Orphan|Drain|Ready|BuildDesiredState|Pool' -count=1 -timeout 20m
