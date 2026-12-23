@@ -685,9 +685,32 @@ func (s *StrictStore) ConditionalWriterHandle() (beads.ConditionalWriter, bool) 
 // GuardedBatcherHandle forwards the leaf's guarded-batch capability the same
 // way ConditionalWriterHandle forwards conditional writes, so a store wrapper
 // above this strict leaf still sees the batch capability production wrappers
-// expose.
+// expose. A fenced leaf keeps its fence on the batch's creates.
 func (s *StrictStore) GuardedBatcherHandle() (beads.GuardedBatcher, bool) {
-	return beads.GuardedBatcherFor(s.Store)
+	batcher, ok := beads.GuardedBatcherFor(s.Store)
+	if !ok || len(s.namespaces) == 0 {
+		return batcher, ok
+	}
+	return fencedBatcher{batcher: batcher, namespaces: s.namespaces}, true
+}
+
+// fencedBatcher applies the pinned-id fence to every create in a guarded batch
+// before the leaf reads or writes anything, as production's fenced stores do.
+type fencedBatcher struct {
+	batcher    beads.GuardedBatcher
+	namespaces []string
+}
+
+func (f fencedBatcher) ApplyGuarded(ctx context.Context, b beads.GuardedBatch) (beads.GuardedResult, error) {
+	for i, it := range b.Items {
+		if it.Create == nil {
+			continue
+		}
+		if err := fencedPinnedID(it.Create.ID, f.namespaces); err != nil {
+			return beads.GuardedResult{}, fmt.Errorf("guarded batch item %d: %w: %w", i, beads.ErrInvalidGuardedBatch, err)
+		}
+	}
+	return f.batcher.ApplyGuarded(ctx, b)
 }
 
 // ConditionalWritesResolveTarget declares the wrapped leaf as the
