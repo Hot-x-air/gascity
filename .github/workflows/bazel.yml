@@ -391,16 +391,18 @@ jobs:
           # A fork repository's own CI has only standard hosted runners (4
           # vCPU, 16 GB), and one of them does not get through //...: the unit
           # lane is shards there, a runner each. cmd/gc (gc_test, the heaviest
-          # compile) has its own, at one Bazel job: with two, nogo type-checks
-          # that package beside its compile (integration-packages compiles it
-          # without nogo, --norun_validations, and passes). scripts, and test
-          # with tools, stand apart from the other packages, so that a lost
-          # runner can be placed. "rest" and "internal" are complements, so a
-          # new target lands in a shard unlisted; the lane job's "Unit shards
-          # cover //..." step fails closed if one does not.
+          # compile) has two. Its compile (11.5 GB) and its nogo (12 GB, the
+          # darwin build's figure) do not fit side by side, so nogo alone runs
+          # on one runner (only the validation outputs, at one Bazel job) and
+          # the tests, without nogo, on another. scripts, and test with tools,
+          # stand apart from the other packages, so that a lost runner can be
+          # placed. "rest" and "internal" are complements, so a new target
+          # lands in a shard unlisted; the lane job's "Unit shards cover //..."
+          # step fails closed if one does not.
           if [ "${FORK_REPO:-false}" = true ]; then
-            shard() { printf '{"lane":"unit-%s","suite":"unit","cmd":"test --config=ci --keep_going%s -- %s"%s}' "$1" "$fresh" "$2" "${3:-}"; }
-            unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test","jobs":1')
+            shard() { printf '{"lane":"unit-%s","suite":"unit","cmd":"test --config=ci --keep_going%s -- %s"%s}' "$1" "$fresh${4:-}" "$2" "${3:-}"; }
+            unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test //cmd/gc:gc_productmetrics_testhook_test","jobs":1' ' --norun_validations')
+            unit+=',{"lane":"unit-cmd-gc-nogo","suite":"unit","cmd":"build --keep_going --output_groups=_validation --show_result=20 -- //cmd/gc/...","jobs":1}'
             unit+=",$(shard internal-core '//internal/api/... //internal/beads/... //internal/runtime/...')"
             unit+=",$(shard internal '//internal/... -//internal/api/... -//internal/beads/... -//internal/runtime/...')"
             unit+=",$(shard scripts '//scripts/...')"
@@ -754,7 +756,7 @@ jobs:
           LANE_LIST: ${{ needs.rbe.outputs.lanes }}
         run: |
           set -euo pipefail
-          union=$(jq -r '[.[] | select(.suite == "unit") | .cmd | split(" -- ")[1] | split(" ")
+          union=$(jq -r '[.[] | select(.suite == "unit") | .cmd | select(startswith("test ")) | split(" -- ")[1] | split(" ")
             | "(set(" + (map(select(startswith("-") | not)) | join(" ")) + ") - set(" + (map(select(startswith("-")) | ltrimstr("-")) | join(" ")) + "))"]
             | join(" + ")' <<<"$LANE_LIST")
           [ -n "$union" ] || { echo "::error::no unit shard in the lane list"; exit 1; }
@@ -808,10 +810,10 @@ jobs:
           free -m
           df -h / /mnt
 
-      # The shard with the heaviest compile builds it first, by itself and
-      # without nogo (as integration-packages does), and uploads the samples
-      # before any test runs. The test step then runs nogo, over the finished
-      # compile. A failure here is the test step's to report.
+      # The shard with the heaviest compiles (gc_test, and its testhook-tagged
+      # build) builds them first, by themselves and without nogo, and uploads
+      # the samples before any test runs. A failure here is the test step's to
+      # report.
       - name: Measure the heaviest compile alone
         if: matrix.measure != ''
         continue-on-error: true
@@ -826,7 +828,8 @@ jobs:
           mon=$!
           rc=0
           start=$(date +%s)
-          bazel build --jobs="${SHARD_JOBS:-2}" --norun_validations "$TARGET" || rc=$?
+          read -r -a targets <<<"$TARGET"
+          bazel build --jobs="${SHARD_JOBS:-2}" --norun_validations "${targets[@]}" || rc=$?
           kill "$mon" 2>/dev/null || true
           lowest=$(sed -n 's/.* \([0-9]*\)M available.*/\1/p' "$log" 2>/dev/null | sort -n | sed -n 1p)
           echo "compile $TARGET: exit $rc, $(( $(date +%s) - start ))s, lowest available memory ${lowest:-unsampled}M" |
@@ -1195,7 +1198,7 @@ jobs:
 
   # The one result of a fork repository's own unit shards (the Lanes step):
   # red if any shard is red, lost, cancelled or skipped. It says
-  # "bazel / unit: exit N" only when every shard's bazel test step ended.
+  # "bazel / unit: exit N" only when every shard's bazel step ended.
   # Upstream never runs it: its unit lane is one leg of the lane job.
   unit-result:
     name: bazel / unit
@@ -1224,11 +1227,11 @@ jobs:
           for shard in $shards; do
             state=$(jq -r --arg name "bazel / $shard" '[.[] | select(.name | endswith($name))]
               | if length != 1 then "missing none"
-                else .[0] | (.conclusion // "none") + " " + ([.steps[]? | select(.name | startswith("bazel test ")) | .conclusion // "none"] | first // "none")
+                else .[0] | (.conclusion // "none") + " " + ([.steps[]? | select(.name | startswith("bazel test ") or startswith("bazel build ")) | .conclusion // "none"] | first // "none")
                 end' <<<"$jobs")
-            read -r conclusion tests <<<"$state"
-            echo "$shard: job $conclusion, bazel test step $tests" | tee -a "$GITHUB_STEP_SUMMARY"
-            case "$tests" in success|failure) ;; *) lost=$((lost + 1)); continue ;; esac
+            read -r conclusion step <<<"$state"
+            echo "$shard: job $conclusion, bazel step $step" | tee -a "$GITHUB_STEP_SUMMARY"
+            case "$step" in success|failure) ;; *) lost=$((lost + 1)); continue ;; esac
             [ "$conclusion" = success ] || red=$((red + 1))
           done
           [ "$lost" -eq 0 ] || { verdict "no verdict ($lost shard(s) lost, cancelled or skipped, $red red)"; exit 1; }
