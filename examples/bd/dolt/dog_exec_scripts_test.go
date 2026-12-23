@@ -6839,6 +6839,11 @@ func TestDoctorScriptAdvisorySweepPrecedesFreshSend(t *testing.T) {
 		t.Fatalf("doctor should report server ok when probe succeeds, output:\n%s", out)
 	}
 	gcLog := readDogGCLog(t, gcLogPath)
+	if gcLog == "" {
+		// Failed once in CI with nothing to say why (gc-snsf.396). The exit code
+		// is 0 here: runDogScript already fails on any other.
+		t.Fatalf("fake gc log is empty; script exit code 0, output:\n%s", out)
+	}
 	sweepAt := strings.Index(gcLog, dogAdvisorySweepInvocation)
 	sendAt := strings.Index(gcLog, "mail send human -s Dolt health advisory [MEDIUM]")
 	if sweepAt < 0 {
