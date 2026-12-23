@@ -89,7 +89,10 @@
 #     since recommendation 5, same reasoning as integration above;
 #   - bep-summary reports cached vs executed test targets per lane from the
 #     lanes' BEP files and gates nothing; it also runs the shard-balance
-#     budget (recommendation 4) over the same BEP files, warning-only.
+#     budget (recommendation 4) over the same BEP files, warning-only;
+#   - a fork repository's own CI splits the unit lane into unit-* shards, one
+#     runner each (the Lanes step), and unit-result ("bazel / unit") is their
+#     one result.
 name: bazel
 
 on:
@@ -329,6 +332,7 @@ jobs:
           MODE: ${{ steps.decide.outputs.mode }}
           FRESH: ${{ inputs.fresh-test-results }}
           SPLIT_STRICT_PATHS: ${{ steps.splitpaths.outputs.touched }}
+          FORK_REPO: ${{ github.repository_owner_id != '255961667' }}
         run: |
           set -euo pipefail
           case "$MODE" in remote|fork-ro|fork-rw|cache|local) ;; *) echo "::error::mode '$MODE'"; exit 1 ;; esac
@@ -384,6 +388,20 @@ jobs:
           # `gc init` no longer clones gascity-packs (#7005), and no
           # integration_packages target needs the network.
           lanes="$unit,$acceptance,$packages,$smoke"
+          # A fork repository's own CI has only standard hosted runners (4
+          # vCPU, 16 GB), and one of them does not get through //...: the unit
+          # lane is shards there, a runner each. cmd/gc (gc_test, the heaviest
+          # compile) has its own. "rest" and "internal" are complements, so a
+          # new target lands in a shard unlisted; the lane job's "Unit shards
+          # cover //..." step fails closed if one does not.
+          if [ "${FORK_REPO:-false}" = true ]; then
+            shard() { printf '{"lane":"unit-%s","suite":"unit","cmd":"test --config=ci --keep_going%s -- %s"%s}' "$1" "$fresh" "$2" "${3:-}"; }
+            unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test"')
+            unit+=",$(shard internal-core '//internal/api/... //internal/beads/... //internal/runtime/...')"
+            unit+=",$(shard internal '//internal/... -//internal/api/... -//internal/beads/... -//internal/runtime/...')"
+            unit+=",$(shard rest '//... -//cmd/gc/... -//internal/...')"
+            lanes="$unit,$acceptance,$packages,$smoke"
+          fi
           # Dispatches and the nightly schedule only (rbe-ci-cost-latency-
           # study.md recommendation 5): evidence-only until G3, so paying its
           # wall time on every push to main bought nothing; bazel-nightly.yml
@@ -500,10 +518,10 @@ jobs:
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
     # has no Blacksmith: ubuntu-latest.
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    # A fork repository's own unit lane builds and tests //... cold, two
-    # actions at a time (the test step), on one ubuntu-latest: 300 minutes
-    # there (GitHub-hosted jobs stop at 360), 90 everywhere else.
-    timeout-minutes: ${{ github.repository_owner_id != '255961667' && matrix.lane == 'unit' && 300 || 90 }}
+    # A fork repository's own unit shards build and test cold, two actions at
+    # a time (the test step), each on one ubuntu-latest: 300 minutes there
+    # (GitHub-hosted jobs stop at 360), 90 everywhere else.
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && (matrix.lane == 'unit' || matrix.suite == 'unit') && 300 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -710,7 +728,7 @@ jobs:
       # other action key changes. Other events have no base; the spec
       # compares with itself.
       - name: OpenAPI breaking-change base spec
-        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.lane == 'unit'
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (matrix.lane == 'unit' || matrix.suite == 'unit')
         env:
           BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || needs.rbe.outputs.base-sha }}
         run: |
@@ -720,6 +738,64 @@ jobs:
           git show "$BASE_SHA:internal/api/openapi.json" > "$spec"
           echo "GC_OPENAPI_BREAKING_BASE_SPEC=$spec" >> "$GITHUB_ENV"
           echo "OpenAPI breaking-change base: \`$BASE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # A unit shard (the Lanes step): together the shards must hold every
+      # target of //..., so one that no shard names fails them all, and with
+      # them the gate. The query is built from the shards' own commands.
+      - name: Unit shards cover //...
+        if: matrix.suite == 'unit'
+        env:
+          LANE_LIST: ${{ needs.rbe.outputs.lanes }}
+        run: |
+          set -euo pipefail
+          union=$(jq -r '[.[] | select(.suite == "unit") | .cmd | split(" -- ")[1] | split(" ")
+            | "(set(" + (map(select(startswith("-") | not)) | join(" ")) + ") - set(" + (map(select(startswith("-")) | ltrimstr("-")) | join(" ")) + "))"]
+            | join(" + ")' <<<"$LANE_LIST")
+          [ -n "$union" ] || { echo "::error::no unit shard in the lane list"; exit 1; }
+          missing=$(bazel query "//... - ($union)")
+          if [ -n "$missing" ]; then
+            echo "::error title=unit shards miss targets::$(wc -l <<<"$missing") target(s) of //... are in no unit shard"
+            echo "$missing"
+            exit 1
+          fi
+          echo "unit shards cover //..."
+
+      # Job logs are lost with a lost runner; an artifact uploaded before that
+      # is not. So the shard with the heaviest compile builds it first, by
+      # itself, sampling memory, and uploads the samples before any test runs.
+      # A failure here is the test step's to report.
+      - name: Measure the heaviest compile alone
+        if: matrix.measure != ''
+        continue-on-error: true
+        env:
+          TARGET: ${{ matrix.measure }}
+        run: |
+          log="$RUNNER_TEMP/unit-memory/compile.log"
+          mkdir -p "${log%/*}"
+          ( while sleep 10; do
+              { date -u +%T
+                free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
+                ps -eo rss=,comm= --sort=-rss | awk 'NR<=3{printf "  %dM %s\n", $1/1024, $2}'
+              } >>"$log"
+            done ) &
+          mon=$!
+          rc=0
+          start=$(date +%s)
+          bazel build --jobs=2 "$TARGET" || rc=$?
+          kill "$mon" 2>/dev/null || true
+          lowest=$(sed -n 's/.* \([0-9]*\)M available.*/\1/p' "$log" 2>/dev/null | sort -n | sed -n 1p)
+          echo "compile $TARGET: exit $rc, $(( $(date +%s) - start ))s, lowest available memory ${lowest:-unsampled}M" |
+            tee -a "$log" "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Upload compile memory
+        if: always() && matrix.measure != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unit-memory-compile-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unit-memory/compile.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # --profile, --build_event_json_file, --execution_log_compact_file and
       # --experimental_build_event_upload_strategy are command options, so
@@ -734,24 +810,34 @@ jobs:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
           LANE: ${{ matrix.lane }}
+          SUITE: ${{ matrix.suite }}
           EVIDENCE_ONLY: ${{ matrix.evidence-only == true }}
         run: |
           set -o pipefail
           read -r -a args <<<"$CMD"
+          # A unit shard's targets follow "--" (an exclusion, -//pkg/..., would
+          # parse as a flag before it), so the flags below go ahead of them.
+          targets=()
+          for i in "${!args[@]}"; do
+            if [ "${args[i]}" = -- ]; then targets=("${args[@]:i}"); args=("${args[@]:0:i}"); break; fi
+          done
           rc=0
           start=$(date +%s)
           # Mode local (a fork repository's own CI) runs every unit action on
-          # one 4 vCPU, 16 GB ubuntu-latest. At four at a time, compiling and
-          # linting cmd/gc's tests beside three other actions starved it until
-          # GitHub lost the runner, so run two. A hosted runner leaves no
-          # journal: log memory once a minute so a loss shows its cause.
+          # 4 vCPU, 16 GB ubuntu-latest runners. At four at a time, compiling
+          # and linting cmd/gc's tests beside three other actions starved one
+          # until GitHub lost it, so run two. A hosted runner leaves no
+          # journal: log memory once a minute, and keep it as an artifact
+          # (uploaded below, if the runner lasts that long).
           jobs=()
           mon=
-          if [ "$MODE" = local ] && [ "$LANE" = unit ]; then
+          if [ "$MODE" = local ] && { [ "$LANE" = unit ] || [ "$SUITE" = unit ]; }; then
             jobs=(--jobs=2)
+            mkdir -p "$RUNNER_TEMP/unit-memory"
             ( while sleep 60; do
-                free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
-                ps -eo rss=,comm= --sort=-rss | head -3 | awk '{printf "  %dM %s\n", $1/1024, $2}'
+                { free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
+                  ps -eo rss=,comm= --sort=-rss | awk 'NR<=3{printf "  %dM %s\n", $1/1024, $2}'
+                } | tee -a "$RUNNER_TEMP/unit-memory/test.log"
               done ) &
             mon=$!
           fi
@@ -759,7 +845,7 @@ jobs:
             --profile="$RUNNER_TEMP/bazel-profile.json" \
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
-            --experimental_build_event_upload_strategy=local || rc=$?
+            --experimental_build_event_upload_strategy=local "${targets[@]}" || rc=$?
           [ -z "$mon" ] || kill "$mon" 2>/dev/null || true
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
@@ -767,6 +853,15 @@ jobs:
             exit 0
           fi
           exit "$rc"
+      - name: Upload test memory
+        if: always() && matrix.suite == 'unit'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unit-memory-test-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unit-memory/test.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # The split-strict lane's own verdicts, kept apart from its test
       # failures: every shard's test.log ends with a RATCHET and a TESTS line
@@ -997,12 +1092,12 @@ jobs:
       # patch in its test.outputs when the reference docs are stale; the Docs
       # Autofix workflow (docs-autofix.yml) applies this artifact to the PR.
       - name: Collect generated-docs freshness patch
-        if: failure() && steps.test.outcome == 'failure' && matrix.lane == 'unit'
+        if: failure() && steps.test.outcome == 'failure' && (matrix.lane == 'unit' || matrix.suite == 'unit')
         run: |
           patch=bazel-testlogs/cmd/genschema/genschema_in_sync_test/test.outputs/generated-docs-freshness.patch
           if [ -s "$patch" ]; then cp -f "$patch" generated-docs-freshness.patch; fi
       - name: Upload generated-docs freshness patch
-        if: failure() && steps.test.outcome == 'failure' && matrix.lane == 'unit' && hashFiles('generated-docs-freshness.patch') != ''
+        if: failure() && steps.test.outcome == 'failure' && (matrix.lane == 'unit' || matrix.suite == 'unit') && hashFiles('generated-docs-freshness.patch') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: generated-docs-freshness-patch
@@ -1024,7 +1119,7 @@ jobs:
           [ -f "$LLVM_ARCHIVE_DIR/file" ] && fetched=true
           echo "fetched=$fetched" >> "$GITHUB_OUTPUT"
       - name: Save LLVM archive cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
+        if: always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.llvm.outputs.path }}
@@ -1038,7 +1133,7 @@ jobs:
       # Only a push to main that missed the exact key writes the runner cache
       # (--repository_cache only, never the rc or credentials), from one lane.
       - name: Save Bazel runner cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
+        if: always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-ci-cache
@@ -1048,11 +1143,53 @@ jobs:
       # Bazelisk and Bazel"), from the same lane on the same pushes, so the
       # other lanes download neither.
       - name: Save Bazelisk and Bazel
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
+        if: always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-bin
           key: ${{ steps.bazel.outputs.bin-cache-key }}
+
+  # The one result of a fork repository's own unit shards (the Lanes step):
+  # red if any shard is red, lost, cancelled or skipped. It says
+  # "bazel / unit: exit N" only when every shard's bazel test step ended.
+  # Upstream never runs it: its unit lane is one leg of the lane job.
+  unit-result:
+    name: bazel / unit
+    needs: [rbe, lane]
+    if: ${{ always() && github.repository_owner_id != '255961667' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read # this run's jobs, for each shard's conclusion
+    steps:
+      - name: Unit verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RBE: ${{ needs.rbe.result }}
+          LANE_LIST: ${{ needs.rbe.outputs.lanes }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          verdict() { echo "bazel / unit: $*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          [ "$RBE" = success ] || { verdict "no verdict (execution mode job: $RBE)"; exit 1; }
+          shards=$(jq -r '.[] | select(.suite == "unit") | .lane' <<<"$LANE_LIST")
+          [ -n "$shards" ] || { verdict "no verdict (no unit shard in the lane list)"; exit 1; }
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --jq '.jobs[]' | jq -s .)
+          red=0 lost=0
+          for shard in $shards; do
+            state=$(jq -r --arg name "bazel / $shard" '[.[] | select(.name | endswith($name))]
+              | if length != 1 then "missing none"
+                else .[0] | (.conclusion // "none") + " " + ([.steps[]? | select(.name | startswith("bazel test ")) | .conclusion // "none"] | first // "none")
+                end' <<<"$jobs")
+            read -r conclusion tests <<<"$state"
+            echo "$shard: job $conclusion, bazel test step $tests" | tee -a "$GITHUB_STEP_SUMMARY"
+            case "$tests" in success|failure) ;; *) lost=$((lost + 1)); continue ;; esac
+            [ "$conclusion" = success ] || red=$((red + 1))
+          done
+          [ "$lost" -eq 0 ] || { verdict "no verdict ($lost shard(s) lost, cancelled or skipped, $red red)"; exit 1; }
+          [ "$red" -eq 0 ] || { verdict "exit 1 ($red shard(s) red)"; exit 1; }
+          verdict "exit 0 (every shard green)"
 
   # The remote repo contents cache's only writer (ga-vnycm2.25). On a push to
   # main, with the rbe job's rrc not off, run every lane's command with
@@ -1391,9 +1528,16 @@ jobs:
           esac
           dir="$RUNNER_TEMP/bazel-bep"
           mkdir -p "$dir"
+          # A fork repository's own unit shards, a phase each.
+          shards=()
+          for f in "$dir"/bazel-bep-unit-*-"$ATTEMPT"/bazel-bep.json; do
+            [ -f "$f" ] || continue
+            n=${f%-"$ATTEMPT"/bazel-bep.json}
+            shards+=("${n##*/bazel-bep-}=$f")
+          done
           go run ./scripts/bazel-bep-summary.go --context "$context/$MODE" --allow-missing \
             --json-out "$dir/summary.json" \
-            unit="$dir/bazel-bep-unit-$ATTEMPT/bazel-bep.json" \
+            unit="$dir/bazel-bep-unit-$ATTEMPT/bazel-bep.json" "${shards[@]}" \
             acceptance="$dir/bazel-bep-acceptance-$ATTEMPT/bazel-bep.json" \
             integration-packages="$dir/bazel-bep-integration-packages-$ATTEMPT/bazel-bep.json" \
             integration-smoke="$dir/bazel-bep-integration-smoke-$ATTEMPT/bazel-bep.json" \
