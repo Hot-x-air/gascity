@@ -3329,10 +3329,15 @@ backup_has_room() {
 # that head.
 verify_backup() {
   verify_tmp=$(mktemp -d "$compact_backup_root/$1/.verify.XXXXXX") || return 1
+  # dolt backup restore refuses to run without an author name, which this host
+  # may not have configured. The check gets its own throwaway config.
+  mkdir -p "$verify_tmp/config/.dolt" || return 1
+  printf '{"user.name":"gc-dolt-compact","user.email":"gc-dolt-compact@localhost"}\n' \
+    > "$verify_tmp/config/.dolt/config_global.json" || return 1
   verify_head=""
-  if (cd "$verify_tmp" && run_bounded "$call_timeout" env -u DOLT_CLI_PASSWORD dolt backup restore "file://$2" restored) >/dev/null; then
+  if (cd "$verify_tmp" && run_bounded "$call_timeout" env -u DOLT_CLI_PASSWORD DOLT_ROOT_PATH="$verify_tmp/config" dolt backup restore "file://$2" restored) >/dev/null; then
     verify_head=$(cd "$verify_tmp/restored" &&
-      run_bounded "$call_timeout" env -u DOLT_CLI_PASSWORD dolt sql -r csv -q "SELECT HASHOF('$3')" | awk 'NR==2 {print; exit}')
+      run_bounded "$call_timeout" env -u DOLT_CLI_PASSWORD DOLT_ROOT_PATH="$verify_tmp/config" dolt sql -r csv -q "SELECT HASHOF('$3')" | awk 'NR==2 {print; exit}')
   fi
   rm -rf "$verify_tmp"
   case "$verify_head" in

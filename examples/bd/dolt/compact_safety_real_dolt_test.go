@@ -68,7 +68,8 @@ func (c safetyCity) compact(extraEnv ...string) (string, error) {
 func TestCompactRealDoltBacksUpThenFlattens(t *testing.T) {
 	city := startSafetyCity(t)
 	before := doltServerHeadForCompactTest(t, city.doltPath, city.port)
-	out, err := city.compact()
+	// No Dolt identity on the host: the restore check must not need one.
+	out, err := city.compact("DOLT_ROOT_PATH=" + t.TempDir())
 	if err != nil {
 		t.Fatalf("compact failed: %v\n%s", err, out)
 	}
@@ -80,6 +81,14 @@ func TestCompactRealDoltBacksUpThenFlattens(t *testing.T) {
 		t.Fatalf("backups = %v, %v\n%s", backups, err, out)
 	}
 	scratch := t.TempDir()
+	identity := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(identity, ".dolt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(identity, ".dolt", "config_global.json"), []byte(`{"user.name":"t","user.email":"t@example.invalid"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOLT_ROOT_PATH", identity)
 	runDoltForCompactTest(t, city.doltPath, scratch, "backup", "restore", "file://"+backups[0], "restored")
 	restored := runDoltForCompactTest(t, city.doltPath, filepath.Join(scratch, "restored"), "sql", "-r", "csv", "-q", "SELECT HASHOF('main')")
 	if !strings.Contains(restored, before) {
