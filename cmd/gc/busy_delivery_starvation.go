@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -38,7 +39,8 @@ const (
 // name, one its activity clock calls busy (queuedNudgeStarvedForTarget),
 // decided by one look at the turn of the backend serving it
 // (runtime.ResolveBackend). hold reports that a turn runs. A look that fails
-// is never an idle reading: it holds too, and err says why.
+// is never an idle reading: it holds too, and err says why. An indeterminate
+// one (runtime.ErrIdleIndeterminate) is no failed look but no reading at all.
 //
 //   - A leaf that reads its turn on the screen (runtime.TurnRunningProvider)
 //     and sees none delivers immediately: the idle question the default path
@@ -49,13 +51,19 @@ const (
 //     busy wait (nudge_busy_timeout), and t3bridge's would start a second
 //     turn.
 //   - A leaf with neither reading takes the default path unread, as the open
-//     gate would send it: holding it would leave the starvation in place.
+//     gate would send it: holding it would leave the starvation in place. So
+//     does a screen whose busy reading the runtime does not trust (Pi, Gemini
+//     and every family but claude and codex: runtime.ErrIdleIndeterminate),
+//     which would answer the same on every look and hold the queue forever.
 //
 // The gate and admit ask through starvedQueuedNudgeBypass, which adds the
 // program record's veto on the screen's bypass.
 func starvedQueuedNudgeDelivery(sp runtime.Provider, name string) (delivery worker.NudgeDelivery, hold bool, err error) {
 	if tr, ok := runtime.TurnRunningFor(sp, name); ok {
 		running, err := tr.TurnRunning(name)
+		if errors.Is(err, runtime.ErrIdleIndeterminate) {
+			return worker.NudgeDeliveryDefault, false, nil
+		}
 		if err != nil {
 			return "", true, fmt.Errorf("reading the turn of %q: %w", name, err)
 		}

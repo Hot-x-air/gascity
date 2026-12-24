@@ -3699,6 +3699,9 @@
             "$ref": "#/components/schemas/SessionMessageSucceededPayload"
           },
           {
+            "$ref": "#/components/schemas/SessionNudgeQueueStarvedPayload"
+          },
+          {
             "$ref": "#/components/schemas/SessionPendingClearedPayload"
           },
           {
@@ -9447,6 +9450,44 @@
           "request_id",
           "session_id",
           "queued"
+        ],
+        "type": "object"
+      },
+      "SessionNudgeQueueStarvedPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "description": "The failed look's error, for turn_unreadable.",
+            "type": "string"
+          },
+          "oldest_age_seconds": {
+            "description": "Seconds since the oldest of them was queued.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "queue_length": {
+            "description": "Queued nudges due for the session.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why the queue is held.",
+            "enum": [
+              "turn_running",
+              "turn_unreadable"
+            ],
+            "type": "string"
+          },
+          "session_name": {
+            "description": "Runtime name of the session whose queue is held.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_name",
+          "queue_length",
+          "oldest_age_seconds",
+          "reason"
         ],
         "type": "object"
       },
@@ -15279,6 +15320,7 @@
             "session.draining": "#/components/schemas/TypedEventStreamEnvelopeSessionDraining",
             "session.idle_killed": "#/components/schemas/TypedEventStreamEnvelopeSessionIdleKilled",
             "session.max_age_killed": "#/components/schemas/TypedEventStreamEnvelopeSessionMaxAgeKilled",
+            "session.nudge_queue_starved": "#/components/schemas/TypedEventStreamEnvelopeSessionNudgeQueueStarved",
             "session.pending": "#/components/schemas/TypedEventStreamEnvelopeSessionPending",
             "session.pending_cleared": "#/components/schemas/TypedEventStreamEnvelopeSessionPendingCleared",
             "session.pool_slot_retired_at_drain_deadline": "#/components/schemas/TypedEventStreamEnvelopeSessionPoolSlotRetiredAtDrainDeadline",
@@ -15609,6 +15651,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeSessionMaxAgeKilled"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeSessionNudgeQueueStarved"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeSessionPending"
@@ -17507,6 +17552,7 @@
                 "session.stranded",
                 "session.pool_slot_retired_at_drain_deadline",
                 "session.stranded_claims",
+                "session.nudge_queue_starved",
                 "session.unknown_state",
                 "session.config_drift_deferred",
                 "session.wake_refused",
@@ -21352,6 +21398,63 @@
         "title": "TypedEventStreamEnvelope session.max_age_killed",
         "type": "object"
       },
+      "TypedEventStreamEnvelopeSessionNudgeQueueStarved": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SessionNudgeQueueStarvedPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.nudge_queue_starved",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope session.nudge_queue_starved",
+        "type": "object"
+      },
       "TypedEventStreamEnvelopeSessionPending": {
         "additionalProperties": false,
         "properties": {
@@ -23845,6 +23948,7 @@
             "session.draining": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDraining",
             "session.idle_killed": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionIdleKilled",
             "session.max_age_killed": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionMaxAgeKilled",
+            "session.nudge_queue_starved": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved",
             "session.pending": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionPending",
             "session.pending_cleared": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionPendingCleared",
             "session.pool_slot_retired_at_drain_deadline": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionPoolSlotRetiredAtDrainDeadline",
@@ -24175,6 +24279,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionMaxAgeKilled"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionPending"
@@ -26196,6 +26303,7 @@
                 "session.stranded",
                 "session.pool_slot_retired_at_drain_deadline",
                 "session.stranded_claims",
+                "session.nudge_queue_starved",
                 "session.unknown_state",
                 "session.config_drift_deferred",
                 "session.wake_refused",
@@ -30300,6 +30408,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope session.max_age_killed",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SessionNudgeQueueStarvedPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.nudge_queue_starved",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope session.nudge_queue_starved",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeSessionPending": {

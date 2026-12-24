@@ -589,11 +589,11 @@ func TestLaneStarvedBoundaryReprobeKeepsThePassesContentAge(t *testing.T) {
 	}
 }
 
-// TestLaneStarvedBoundaryHoldsAnIndeterminateTurn: a family whose busy
-// reading the runtime does not trust (runtime.ErrIdleIndeterminate) cannot
-// show that no turn runs, so its starved content holds, as the legacy
-// poller's does, and the host is not told of a failure on every look.
-func TestLaneStarvedBoundaryHoldsAnIndeterminateTurn(t *testing.T) {
+// TestLaneStarvedBoundaryDeliversOnAnIndeterminateTurn: a family whose busy
+// reading the runtime does not trust (runtime.ErrIdleIndeterminate) answers so
+// on every look, which is no sign of a running turn, so its starved content
+// goes, as the legacy poller's does (gc-snsf.123), and nothing is noted.
+func TestLaneStarvedBoundaryDeliversOnAnIndeterminateTurn(t *testing.T) {
 	s := newStarvedLane(t, "gemini")
 	s.f.sp.ScreenReadErrors = map[string]error{s.f.name: runtime.ErrIdleIndeterminate}
 	var noted []error
@@ -604,10 +604,8 @@ func TestLaneStarvedBoundaryHoldsAnIndeterminateTurn(t *testing.T) {
 	}
 	op := s.prompt(t, "k-indeterminate", "starved on an unreadable turn")
 	s.f.clk.Advance(10 * time.Minute)
-	if got := s.pass(t, op); got.Status == opjournal.StatusClosed {
-		t.Fatalf("op closed %+v with the turn indeterminate; want it held", got.Outcome)
-	}
-	if typed := s.f.nudges(); len(typed) != 0 || s.looks == 0 || len(noted) != 0 {
-		t.Fatalf("typed %+v, looks %d, noted %v; want nothing typed after a look, nothing noted", typed, s.looks, noted)
+	s.pass(t, op)
+	if typed := s.f.nudges(); len(typed) != 1 || s.looks == 0 || len(noted) != 0 {
+		t.Fatalf("typed %+v, looks %d, noted %v; want it typed once after a look, nothing noted", typed, s.looks, noted)
 	}
 }

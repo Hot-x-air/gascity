@@ -3031,10 +3031,10 @@ func (g queuedNudgeGate) admit(target nudgeTarget, sp runtime.Provider, delivery
 // (starvedQueuedNudgeBypass): a turn running, on the screen or, for a
 // provider declaring hold_mid_turn under the switch on, in the program's
 // own record, holds the pass before it claims, and admit asks again before
-// it sends. A claim that would deliver nothing and only dead-letter a stale
-// startup turn types nothing, so the gate opens for it (dropOnly): left
-// undone, that turn would read as due work on every tick until the session
-// idled.
+// it sends. A hold that lasts is reported (reportStarvedNudgeQueue). A claim
+// that would deliver nothing and only dead-letter a stale startup turn types
+// nothing, so the gate opens for it (dropOnly): left undone, that turn would
+// read as due work on every tick until the session idled.
 func queuedNudgeGateFor(target nudgeTarget, sp runtime.Provider, quiescence time.Duration, obs worker.LiveObservation, now time.Time) (queuedNudgeGate, error) {
 	if pollerSessionIdleEnough(target, sp, quiescence, obs) {
 		return queuedNudgeGate{open: true}, nil
@@ -3059,6 +3059,9 @@ func queuedNudgeGateFor(target nudgeTarget, sp runtime.Provider, quiescence time
 		return queuedNudgeGate{}, nil
 	}
 	_, hold, err := starvedQueuedNudgeBypass(target, sp, now)
+	if hold {
+		reportStarvedNudgeQueue(target, batch, err, now)
+	}
 	if err != nil {
 		return queuedNudgeGate{}, fmt.Errorf("holding the starved queue for %s: %w", target.agentKey(), err)
 	}
