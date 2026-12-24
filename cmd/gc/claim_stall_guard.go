@@ -10,7 +10,7 @@ package main
 // 1,400 seats in ten hours, none claimed, 48 runs waited a median 412 minutes,
 // and nothing told a person (formula-overhead-audit-6 §6.1).
 //
-// The guard is the mechanical backstop for that class, whatever the cause:
+// The guard reports that condition without changing what the controller runs:
 //
 //   - Input, off the city's event journal (the delta lanes' feed). A seat is a
 //     session bead of a template that names a trigger (gc.trigger_bead_id, the
@@ -19,13 +19,13 @@ package main
 //   - its session bead closes failed-create;
 //   - the work ladder escalates its trigger (work.escalated
 //     trigger_unanswered: a nudge about it went unanswered a base later);
-//   - it has been awake claimStallDeadline without claiming; or
+//   - it has been awake claimStallAlertAfter without claiming; or
 //   - its session bead closes unclaimed after being awake that long.
 //     A seat CLAIMED each time its session bead's work_started cell names a
 //     newer claim, and each time a work bead it was waiting on moves to
 //     in_progress under its session id. A claim answers the failures dated at
 //     or before it: they leave the streak, and one counted later (an overdue
-//     seat's is dated at its deadline) never enters it.
+//     seat's is dated at its alert threshold) never enters it.
 //     Which work waits is the template's default routed demand at the last
 //     pass, less every bead the journal has since shown leave the open state.
 //   - Scope: a template, on the provider its seats run on now. A config change
@@ -36,25 +36,16 @@ package main
 //     within claimStallWindow, the first and the last at least
 //     claimStallMinSpan apart: one tick's burst of failed creates cannot trip
 //     a stall by itself, only failures that go on.
-//   - Hold: the template's default routed-work demand stops counting, so no
-//     seat is spawned for it, and agent.claims_stalled names the template, its
-//     provider and the hold's end for the operator (the core pack mails it).
-//     When the hold runs out, one probe seat is admitted: its bead counts,
-//     pass after pass, until a seat created since wakes, and the claim
-//     deadline then measures it. A probe that fails, or that has not woken
-//     within claimStallProbeGrace, doubles the hold, up to claimStallHoldMax,
-//     and raises the alert again in the same episode.
-//   - Resume: a claim by any counted seat of the template ends the episode,
-//     lifts the hold and records agent.claims_resumed.
+//   - Alert: agent.claims_stalled names the template and its provider. Further
+//     failures count toward the same episode, but do not raise another alert.
+//   - Resume: a claim by a counted seat ends the episode and records
+//     agent.claims_resumed.
 //
-// It holds no judgment: the thresholds are constants, the comparisons are
-// counts and times, and it never touches a bead; only the controller's spawn
-// count changes. It draws no conclusion about a provider: a pack that
-// classifies provider errors says so through provider-health.json. Its state is
-// in memory: a controller restart forgets it, and the guard re-learns after
-// claimStallTrip more seats fail. Like the claim-loop guard, it withholds only
-// default routed-work demand: a custom scale_check is a number with no beads
-// behind it. Named sessions and seats no demand spawned are never counted.
+// It never edits a bead, changes demand or drains a seat. Its state is in
+// memory: a controller restart forgets it, and the guard re-learns after
+// claimStallTrip more seats fail. It observes default routed demand only:
+// a custom scale_check is a number with no beads behind it. Named sessions and
+// seats no demand spawned are never counted.
 
 import (
 	"bytes"
@@ -91,19 +82,9 @@ const (
 	// of it. Three seats spawned one after another for a single waiting bead
 	// fail within about 25 minutes.
 	claimStallWindow = 30 * time.Minute
-	// claimStallDeadline is how long a seat may be awake without claiming
-	// before it counts as failed. A healthy seat claims within seconds of
-	// waking (p99 under two minutes across every provider in the replay).
-	claimStallDeadline = 3 * time.Minute
-	// claimStallHoldBase is the first hold; each failed probe doubles it, up
-	// to claimStallHoldMax.
-	claimStallHoldBase = 5 * time.Minute
-	claimStallHoldMax  = 30 * time.Minute
-	// claimStallProbeGrace is how long a probe has to wake and report: its
-	// spawn, its wake and the claim deadline, with room. One that has not
-	// woken by then failed; one that woke and never reported (its work went
-	// away) is replaced by a fresh probe.
-	claimStallProbeGrace = 10 * time.Minute
+	// claimStallAlertAfter is how long an awake seat can go without claiming
+	// before it counts as failed for alerting only.
+	claimStallAlertAfter = 3 * time.Minute
 	// claimStallForgetAfter drops a seat the journal has said nothing about
 	// for this long.
 	claimStallForgetAfter = 6 * time.Hour
@@ -147,14 +128,10 @@ type claimStallEpisode struct {
 	provider string
 	since    time.Time // the first failure of the streak that tripped it
 	failures int       // seats failed in all
-	holds    int
-	until    time.Time // withheld until this time
-	probing  bool      // a probe was admitted and has not reported
-	probeAt  time.Time // when; only seats created since are its outcome
 }
 
 // claimStallGuard is one city's guard. Its methods are safe for concurrent
-// use: observe runs on the journal feed's goroutine, withhold on the demand
+// use: observe runs on the journal feed's goroutine, observeDemand on the demand
 // pass's and configure on the reload's.
 type claimStallGuard struct {
 	mu        sync.Mutex
@@ -361,7 +338,7 @@ func (g *claimStallGuard) observeSeat(b beads.Bead, closed bool, at time.Time) [
 	if closed && !seat.closed {
 		seat.closed = true
 		failedCreate := strings.TrimSpace(b.Metadata["state"]) == "failed-create"
-		awakeLongEnough := !seat.awake.IsZero() && at.Sub(seat.awake) >= claimStallDeadline
+		awakeLongEnough := !seat.awake.IsZero() && at.Sub(seat.awake) >= claimStallAlertAfter
 		if !seat.claimed && (failedCreate || awakeLongEnough) && g.templateFor(template).waits(seat.trigger) {
 			alerts = append(alerts, g.failedLocked(seat, at)...)
 		}
@@ -464,8 +441,7 @@ func (g *claimStallGuard) seatFor(id, template string) *claimStallSeat {
 // failedLocked counts seat's failure, dated at, once, and trips its
 // template's stall on the claimStallTrip-th in a row. A failure dated at or
 // before the template's newest claim is answered by it and counts for nothing.
-// Inside an episode a failure trips nothing: it is the probe's report when the
-// probe seat failed. Caller holds g.mu.
+// Inside an episode a failure adds to its total. Caller holds g.mu.
 func (g *claimStallGuard) failedLocked(seat *claimStallSeat, at time.Time) []events.Event {
 	if seat.settled {
 		return nil
@@ -480,13 +456,10 @@ func (g *claimStallGuard) failedLocked(seat *claimStallSeat, at time.Time) []eve
 	}
 	if ep := t.stalled(); ep != nil {
 		ep.failures++
-		if !ep.probes(seat) {
-			return nil // a seat already running when the hold began; it neither lengthens the hold nor ends it
-		}
-		return g.probeFailedLocked(seat.template, ep, "failed to claim too", at)
+		return nil
 	}
-	// An overdue seat's failure is dated at its deadline, so failures arrive
-	// out of order: the window is the newest failure's.
+	// Failures can arrive out of order because overdue seats are dated at
+	// their alert threshold. The window is the newest failure's.
 	newest := at
 	for _, f := range t.streak {
 		newest = claimStallLater(newest, f)
@@ -502,8 +475,7 @@ func (g *claimStallGuard) failedLocked(seat *claimStallSeat, at time.Time) []eve
 	if n < claimStallTrip {
 		return nil
 	}
-	// The failures arrive about in time order, not exactly (an overdue
-	// seat's is dated at its deadline): the span is the streak's range.
+	// Use the streak's full range, not the order that failures arrived.
 	first, last := t.streak[0], t.streak[0]
 	for _, f := range t.streak {
 		first, last = claimStallEarlier(first, f), claimStallLater(last, f)
@@ -529,51 +501,27 @@ func claimStallLater(a, b time.Time) time.Time {
 	return a
 }
 
-// tripLocked opens template's episode on its current provider and holds its
-// routed demand. Caller holds g.mu.
+// tripLocked opens an alert episode on the current provider. Caller holds g.mu.
 func (g *claimStallGuard) tripLocked(template string, t *claimStallTemplate, seats int, since, at time.Time) []events.Event {
 	ep := &claimStallEpisode{
 		id:       claimStallEpisodeID(template, t.provider, since),
 		provider: t.provider,
 		since:    since,
 		failures: seats,
-		holds:    1,
-		until:    claimStallLater(at, g.now()).Add(claimStallHold(1)),
 	}
 	if t.episodes == nil {
 		t.episodes = map[string]*claimStallEpisode{}
 	}
 	t.episodes[t.provider] = ep
-	fmt.Fprintf(g.stderr, "claims-stall guard: %s on %s: %d seats in a row failed to claim the work routed to them since %s; holding its routed demand until %s\n", //nolint:errcheck // best-effort stderr
-		template, claimStallProviderLabel(t.provider), seats, since.UTC().Format(time.RFC3339), ep.until.UTC().Format(time.RFC3339))
-	what := fmt.Sprintf("%d of its seats in a row failed to claim the work routed to them while it waited", seats)
-	return []events.Event{g.stalledEvent(template, ep, events.AgentClaimsCauseSeats, what, seats, at)}
-}
-
-// probeFailedLocked ends ep's probe as failed (what says how): the hold
-// doubles, up to claimStallHoldMax, and the alert is raised again. Caller
-// holds g.mu.
-func (g *claimStallGuard) probeFailedLocked(template string, ep *claimStallEpisode, what string, at time.Time) []events.Event {
-	ep.probing = false
-	ep.holds++
-	ep.until = claimStallLater(at, g.now()).Add(claimStallHold(ep.holds))
-	fmt.Fprintf(g.stderr, "claims-stall guard: the probe seat of %s on %s %s (%d seats in all); holding its routed demand until %s\n", //nolint:errcheck // best-effort stderr
-		template, claimStallProviderLabel(ep.provider), what, ep.failures, ep.until.UTC().Format(time.RFC3339))
-	what = fmt.Sprintf("its probe seat %s (%d seats in all)", what, ep.failures)
-	return []events.Event{g.stalledEvent(template, ep, events.AgentClaimsCauseProbe, what, ep.failures, at)}
-}
-
-// probes reports whether seat is the probe ep admitted: spawned for routed
-// work, and created since the admission. A store may keep a creation time to
-// the second only, so the admission's is compared to the second too.
-func (ep *claimStallEpisode) probes(seat *claimStallSeat) bool {
-	return ep.probing && seat.trigger != "" && !seat.created.IsZero() && !seat.created.Before(ep.probeAt.Truncate(time.Second))
+	fmt.Fprintf(g.stderr, "claims-stall guard: %s on %s: %d seats in a row failed to claim the work routed to them since %s\n", //nolint:errcheck // best-effort stderr
+		template, claimStallProviderLabel(t.provider), seats, since.UTC().Format(time.RFC3339))
+	return []events.Event{g.stalledEvent(template, ep, at)}
 }
 
 // claimedLocked counts seat's claim, made at claimedAt. It answers every
 // failure dated at or before it: those leave the streak, and the template's
 // watermark keeps one counted later out of it (an overdue seat's failure is
-// dated at its deadline but counted at the next demand pass). A failure newer
+// dated at its alert threshold but counted at the next demand pass). A failure newer
 // than the claim stays: a claim reported late answers only what preceded it.
 // One newer than the stall's start ends the stall on the provider that
 // stalled; an older claim (a seat first seen after a controller restart,
@@ -597,17 +545,8 @@ func (g *claimStallGuard) claimedLocked(seat *claimStallSeat, claimedAt time.Tim
 		return nil
 	}
 	delete(t.episodes, t.provider)
-	fmt.Fprintf(g.stderr, "claims-stall guard: %s claims its work again on %s; its routed demand counts again\n", seat.template, claimStallProviderLabel(ep.provider)) //nolint:errcheck // best-effort stderr
+	fmt.Fprintf(g.stderr, "claims-stall guard: %s claims its work again on %s\n", seat.template, claimStallProviderLabel(ep.provider)) //nolint:errcheck // best-effort stderr
 	return []events.Event{g.resumedEvent(seat.template, ep, events.AgentClaimsCauseClaimed, claimedAt)}
-}
-
-// claimStallHold is how long the holds-th hold of an episode lasts.
-func claimStallHold(holds int) time.Duration {
-	hold := claimStallHoldBase
-	for i := 1; i < holds && hold < claimStallHoldMax; i++ {
-		hold *= 2
-	}
-	return min(hold, claimStallHoldMax)
 }
 
 // claimStallEpisodeID names an episode stably: its template, its provider and
@@ -623,27 +562,24 @@ func claimStallProviderLabel(provider string) string {
 	return provider
 }
 
-// stalledEvent is the agent.claims_stalled alert for ep; what says what the
-// seats did.
-func (g *claimStallGuard) stalledEvent(template string, ep *claimStallEpisode, cause, what string, seats int, at time.Time) events.Event {
-	until := ep.until.UTC()
+// stalledEvent is the agent.claims_stalled alert for ep.
+func (g *claimStallGuard) stalledEvent(template string, ep *claimStallEpisode, at time.Time) events.Event {
 	payload, _ := json.Marshal(events.AgentClaimsPayload{ //nolint:errchkjson // a struct of strings, ints and times always marshals
 		Template: template,
 		Provider: ep.provider,
 		Episode:  ep.id,
-		Action:   events.AgentClaimsHeld,
-		Cause:    cause,
-		Seats:    seats,
+		Action:   events.AgentClaimsAlerted,
+		Cause:    events.AgentClaimsCauseSeats,
+		Seats:    ep.failures,
 		Since:    ep.since.UTC(),
-		Until:    &until,
 	})
 	return events.Event{
 		Type:    events.AgentClaimsStalled,
 		Ts:      claimStallLater(at, g.now()).UTC(),
 		Actor:   "controller",
 		Subject: template,
-		Message: fmt.Sprintf("Agent %s stopped claiming its work on %s: %s (since %s). No new seats are spawned for its routed work until %s, then one probe seat; a claim ends the stall (a custom scale_check count is not withheld).",
-			template, claimStallProviderLabel(ep.provider), what, ep.since.UTC().Format(time.RFC3339), until.Format(time.RFC3339)),
+		Message: fmt.Sprintf("Agent %s on %s: %d seats in a row did not claim their routed work while it waited (since %s). Check the lane; this alert does not change demand or drain seats.",
+			template, claimStallProviderLabel(ep.provider), ep.failures, ep.since.UTC().Format(time.RFC3339)),
 		Payload: payload,
 	}
 }
@@ -668,7 +604,7 @@ func (g *claimStallGuard) resumedEvent(template string, ep *claimStallEpisode, c
 		Ts:      claimStallLater(at, g.now()).UTC(),
 		Actor:   "controller",
 		Subject: template,
-		Message: fmt.Sprintf("Agent %s %s; the stall that began %s (%d seats failed) is over and its routed work counts as demand again.",
+		Message: fmt.Sprintf("Agent %s %s; the stall that began %s (%d seats failed) is over.",
 			template, how, ep.since.UTC().Format(time.RFC3339), ep.failures),
 		Payload: payload,
 	}
@@ -689,60 +625,19 @@ func (g *claimStallGuard) sweep(now time.Time) {
 	}
 }
 
-// withhold records each template's default routed demand, counts the seats
-// that have been awake past the claim deadline without claiming it, and
-// removes the demand of every held template from one pass: all of it while
-// the hold stands, all but one bead (the probe's) from when it runs out until
-// the probe wakes. It never edits its arguments; with nothing held it returns
-// them unchanged.
-func (g *claimStallGuard) withhold(counts map[string]int, demand map[string]scaleCheckDemand) (map[string]int, map[string]scaleCheckDemand) {
+// observeDemand records each template's default routed demand and counts
+// overdue seats while their triggers still wait. It does not change demand.
+func (g *claimStallGuard) observeDemand(counts map[string]int, demand map[string]scaleCheckDemand) {
 	if g == nil {
-		return counts, demand
+		return
 	}
 	now := g.now()
 	g.mu.Lock()
 	g.sweep(now)
 	g.recordDemandLocked(counts, demand)
 	alerts := g.overdueLocked(now)
-	var outCounts map[string]int
-	var outDemand map[string]scaleCheckDemand
-	for _, name := range sortedDemandTemplates(demand) {
-		t := g.templates[name]
-		if t == nil {
-			continue
-		}
-		ep := t.stalled()
-		if ep == nil {
-			continue
-		}
-		entry := demand[name]
-		if len(entry.WorkBeadIDs) == 0 {
-			continue // nothing to spawn for: a probe admitted now would be spent on nothing
-		}
-		keep, probe := g.admittedLocked(name, ep, now)
-		alerts = append(alerts, probe...)
-		if keep >= len(entry.WorkBeadIDs) {
-			continue
-		}
-		if outDemand == nil {
-			outDemand = cloneScaleCheckDemandMap(demand)
-			outCounts = make(map[string]int, len(counts))
-			for k, v := range counts {
-				outCounts[k] = v
-			}
-		}
-		withheld := len(entry.WorkBeadIDs) - keep
-		entry.WorkBeadIDs = append([]string(nil), entry.WorkBeadIDs[:keep]...)
-		entry.Count = max(entry.Count-withheld, 0)
-		outDemand[name] = entry
-		outCounts[name] = max(outCounts[name]-withheld, 0)
-	}
 	g.mu.Unlock()
 	g.emit(alerts)
-	if outDemand == nil {
-		return counts, demand
-	}
-	return outCounts, outDemand
 }
 
 // recordDemandLocked replaces the waiting work of every template this pass
@@ -783,23 +678,12 @@ func (g *claimStallGuard) recordDemandLocked(counts map[string]int, demand map[s
 	}
 }
 
-// sortedDemandTemplates is demand's templates in a stable order, so a pass's
-// probe admissions do not depend on map order.
-func sortedDemandTemplates(demand map[string]scaleCheckDemand) []string {
-	names := make([]string, 0, len(demand))
-	for name := range demand {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// overdueLocked counts every live, unclaimed seat awake for the claim
-// deadline whose trigger still waits. Caller holds g.mu.
+// overdueLocked counts every live, unclaimed seat awake past the alert
+// threshold whose trigger still waits. Caller holds g.mu.
 func (g *claimStallGuard) overdueLocked(now time.Time) []events.Event {
 	ids := make([]string, 0, len(g.seats))
 	for id, seat := range g.seats {
-		if seat.settled || seat.closed || seat.claimed || seat.awake.IsZero() || now.Sub(seat.awake) < claimStallDeadline {
+		if seat.settled || seat.closed || seat.claimed || seat.awake.IsZero() || now.Sub(seat.awake) < claimStallAlertAfter {
 			continue
 		}
 		ids = append(ids, id)
@@ -811,51 +695,9 @@ func (g *claimStallGuard) overdueLocked(now time.Time) []events.Event {
 		if !g.templateFor(seat.template).waits(seat.trigger) {
 			continue
 		}
-		alerts = append(alerts, g.failedLocked(seat, seat.awake.Add(claimStallDeadline))...)
+		alerts = append(alerts, g.failedLocked(seat, seat.awake.Add(claimStallAlertAfter))...)
 	}
 	return alerts
-}
-
-// admittedLocked is how many of the held template's beads this pass counts,
-// and the alert a probe that never woke raises. None while the hold stands.
-// When it runs out, one: the probe's bead counts pass after pass until a seat
-// created since is seen awake, because the v2 allocator writes the probe's row
-// in one pass and starts it only in a later one that still wants it. Then
-// none again, while the claim deadline measures the probe: counting its bead
-// on would spawn a second seat once the probe's post-create protection
-// lapses. A probe that has not woken within claimStallProbeGrace failed (its
-// row never started); one that woke and never reported (its work went away)
-// is replaced by a fresh probe. Caller holds g.mu.
-func (g *claimStallGuard) admittedLocked(template string, ep *claimStallEpisode, now time.Time) (int, []events.Event) {
-	if ep.probing {
-		woke := g.probeWokeLocked(template, ep)
-		switch {
-		case now.Before(ep.until) && woke:
-			return 0, nil
-		case now.Before(ep.until):
-			return 1, nil
-		case !woke:
-			return 0, g.probeFailedLocked(template, ep, fmt.Sprintf("did not start within %s", claimStallProbeGrace), now)
-		}
-	} else if now.Before(ep.until) {
-		return 0, nil
-	}
-	ep.probing = true
-	ep.probeAt = now
-	ep.until = now.Add(claimStallProbeGrace)
-	fmt.Fprintf(g.stderr, "claims-stall guard: admitting one probe seat for %s on %s\n", template, claimStallProviderLabel(ep.provider)) //nolint:errcheck // best-effort stderr
-	return 1, nil
-}
-
-// probeWokeLocked reports whether ep's probe has woken: a seat of template it
-// admitted carries its wake. Caller holds g.mu.
-func (g *claimStallGuard) probeWokeLocked(template string, ep *claimStallEpisode) bool {
-	for _, seat := range g.seats {
-		if seat.template == template && !seat.awake.IsZero() && ep.probes(seat) {
-			return true
-		}
-	}
-	return false
 }
 
 // claimStallGuards maps a normalized city path to its controller's guard, as
