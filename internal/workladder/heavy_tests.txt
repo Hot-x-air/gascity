@@ -4,11 +4,14 @@
 # goroutines, so it is CPU-bound and a loaded worker stretches it: the slowest
 # runs seen are 269 s (TestPropertyProgressNeedsService) and 253 s
 # (TestPropertyNoNudgeWhileMarked). rules_go shards a go_test round-robin over
-# its tests in source order, so two of these in one shard can pass the medium
-# timeout (300 s): with two sims in one shard the 6-shard split timed out at
-# 300.2 s and 300.3 s (ga-9yad1bw0). The guard
-# scripts/workladder_shards_test.go fails when shard_count in BUILD.bazel
-# would put two of them in the same shard, and prints the counts that do not.
+# its tests in source order, so two of these in one shard can pass the timeout:
+# with two sims in one shard the 6-shard split timed out at 300.2 s and 300.3 s
+# (ga-9yad1bw0), and on a loaded fork CI runner three 9-shard shards with one
+# sim each still hit the medium 300 s timeout (run 48591266304, gc-snsf.282).
+# workladder_test is size = "large" (900 s) and nine shards keep one sim per
+# shard. The guard scripts/workladder_shards_test.go fails when shard_count in
+# BUILD.bazel would put two of them in the same shard or the rule is smaller
+# than large, and prints the counts that do not share a shard.
 # Add a test here when it takes more than about 10 s.
 TestPropertyProgressNeedsService 106
 TestPropertyNoNudgeWhileMarked 105
