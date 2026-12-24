@@ -37,6 +37,8 @@ jobs:
           install-claude-cli: "false"
       - name: Build (compiles the whole tree — catches compile errors the macOS ICU break hides)
         run: go build ./...
+      - name: TEMPORARY run the pre-push suite tests once
+        run: go test ./scripts/ -run 'TestPrePushSuite' -count=1 -v
       - name: Vet changed package
         run: go vet ./cmd/gc/...
       - name: Unit tests — cross-store work delivery
