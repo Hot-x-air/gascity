@@ -63,11 +63,39 @@ func demandServableForTemplates(cfg *config.City, b beads.Bead, templates map[st
 	}
 	for _, candidate := range controllerDemandRouteCandidates(b) {
 		normalized := agentutil.NormalizePoolRouteTarget(cfg, candidate)
-		if _, ok := templates[normalized]; ok && controlRowServableByTemplate(cfg, b, normalized) {
+		if _, ok := templates[normalized]; ok && controlRowServableByTemplate(cfg, b, normalized) &&
+			routedClaimFilterAdmits(cfg, b, normalized) {
 			return normalized, true
 		}
 	}
 	return "", false
+}
+
+// routedClaimFilterAdmits applies the template's routed claim filter
+// (config.Agent.RoutedClaimAllow) to one row. The worker's routed tier and gc
+// hook --claim refuse a row the filter does not admit, so counting it as demand
+// would spawn a seat that reads empty and drains, every tick (gc-snsf.109). A
+// nil cfg, an unknown template, or a template without a filter admits the row.
+func routedClaimFilterAdmits(cfg *config.City, b beads.Bead, template string) bool {
+	if cfg == nil || !cityHasRoutedClaimFilter(cfg) {
+		return true
+	}
+	a, ok := findAgentByQualified(cfg, template)
+	if !ok {
+		return true
+	}
+	return a.RoutedClaimFilter().Allows(b.Labels, b.Metadata)
+}
+
+// cityHasRoutedClaimFilter reports whether any configured agent sets
+// routed_claim_allow, so a city without one pays no per-row agent lookup.
+func cityHasRoutedClaimFilter(cfg *config.City) bool {
+	for i := range cfg.Agents {
+		if len(cfg.Agents[i].RoutedClaimAllow) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // controlRowServableByTemplate applies the control-dispatcher ownership rule to
