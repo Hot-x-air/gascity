@@ -73,5 +73,3 @@ jobs:
           make lint-changed LINT_CHANGED_SCOPE=tracked \
             LINT_CHANGED_REF="$(git merge-base FETCH_HEAD HEAD)" \
             NOGO_BUILD_FLAGS="--config=fork-cache --keep_going --output_groups=nogo_fix --local_resources=cpu=1"
-      - name: TEMPORARY proof that cmd/gc fits this runner
-        run: bazel build --config=fork-cache --keep_going --output_groups=nogo_fix --local_resources=cpu=1 //cmd/gc:all
