@@ -296,11 +296,13 @@ func TestLegacyDemandReadsByteIdenticalToDirectCalls(t *testing.T) {
 			}
 			return rows, err
 		},
+		// The two ready reads leave nudge records out at the query since
+		// gc-snsf.438.3; the rest of each call is the pre-seam one.
 		"ReadyAll": func(s beads.Store) ([]beads.Bead, error) {
-			return beads.HandlesFor(s).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+			return beads.HandlesFor(s).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, ExcludeLabels: []string{nudgeBeadLabel}})
 		},
 		"CachedReady": func(s beads.Store) ([]beads.Bead, error) {
-			return beads.HandlesFor(s).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+			return beads.HandlesFor(s).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, ExcludeLabels: []string{nudgeBeadLabel}})
 		},
 	}
 	seam := map[string]func(beads.Store) ([]beads.Bead, error){
@@ -783,7 +785,7 @@ func TestV2DemandReadsExactLegMatchesLegacyOnSQLite(t *testing.T) {
 func legacyControlRoutes(t *testing.T, cfg *config.City, rows []beads.Bead, stores []beads.Store, refs []string) ([]beads.Bead, []ControlDispatcherScopeGap, map[string]bool) {
 	t.Helper()
 	edited := cloneBeadRows(rows)
-	gaps := repairControlDispatcherRoutesForStoreScope(t.Name(), cfg, edited, stores, refs, io.Discard)
+	gaps, _ := repairControlDispatcherRoutesForStoreScope(t.Name(), cfg, edited, stores, refs, io.Discard)
 	return edited, gaps, openControlDispatcherDemand(cfg, edited)
 }
 

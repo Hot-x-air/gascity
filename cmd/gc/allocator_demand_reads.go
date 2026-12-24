@@ -93,9 +93,10 @@ func controllerReadyQuery() beads.ReadyQuery {
 	return beads.ReadyQuery{TierMode: beads.TierBoth, ExcludeLabels: []string{nudgeBeadLabel}}
 }
 
-// passReadyReads is legacyDemandReads for one controller pass, with each
-// store's live ready list read once and shared by the pass's readers: the
-// demand fingerprint, the assigned-work probe and the demand probes.
+// passReadyReads holds one controller pass's live ready lists: each store's
+// list is read once and shared by the pass's readers, the demand fingerprint,
+// the assigned-work probe and the demand probes. The probes reach it through a
+// legacyDemandReads that carries it.
 //
 // It must not outlive the pass, nor span a write the pass makes to an open
 // bead: a reader after such a write takes a cache without it
@@ -104,34 +105,40 @@ func controllerReadyQuery() beads.ReadyQuery {
 // read is not kept, so the next reader asks the store again. The rows are
 // shared: readers must not reorder or change them.
 type passReadyReads struct {
-	legacyDemandReads
 	mu   sync.Mutex
 	legs []*passReadyLeg
 }
 
 type passReadyLeg struct {
-	store beads.Store
-	mu    sync.Mutex // held over the read, so concurrent readers of one store share it
+	store beads.StoreReader // names the leg (beads.SameStore); the read is the caller's
+	mu    sync.Mutex        // held over the read, so concurrent readers of one store share it
 	read  bool
 	rows  []beads.Bead
 }
 
 // ready returns store's live ready list, and whether this call read the store.
-func (p *passReadyReads) ready(store beads.Store) (rows []beads.Bead, fetched bool, err error) {
+// read is that store's live ready read: it runs only when the pass has not
+// kept the list yet, and it must not come back here. A nil p keeps nothing, so
+// every call reads.
+func (p *passReadyReads) ready(store beads.StoreReader, read func() ([]beads.Bead, error)) (rows []beads.Bead, fetched bool, err error) {
+	if p == nil {
+		rows, err = read()
+		return rows, true, err
+	}
 	leg := p.leg(store)
 	leg.mu.Lock()
 	defer leg.mu.Unlock()
 	if leg.read {
 		return leg.rows, false, nil
 	}
-	rows, err = p.legacyDemandReads.ReadyAll(store)
+	rows, err = read()
 	if err == nil {
 		leg.rows, leg.read = rows, true
 	}
 	return rows, true, err
 }
 
-func (p *passReadyReads) leg(store beads.Store) *passReadyLeg {
+func (p *passReadyReads) leg(store beads.StoreReader) *passReadyLeg {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, leg := range p.legs {
@@ -144,14 +151,12 @@ func (p *passReadyReads) leg(store beads.Store) *passReadyLeg {
 	return leg
 }
 
-// ReadyAll is the shared read.
-func (p *passReadyReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
-	rows, _, err := p.ready(store)
-	return rows, err
-}
-
 // legacyDemandReads is the legacy reconciler's demand reads, call for call.
-type legacyDemandReads struct{}
+// With pass set, ReadyAll reads each store once in the pass and shares the
+// list (passReadyReads); the other reads are the same either way.
+type legacyDemandReads struct {
+	pass *passReadyReads
+}
 
 func (legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 	return listOpenForControllerDemandLive(store)
@@ -161,8 +166,11 @@ func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]bea
 	return listBothTiersForControllerDemand(store, query)
 }
 
-func (legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Live.Ready(controllerReadyQuery())
+func (l legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
+	rows, _, err := l.pass.ready(store, func() ([]beads.Bead, error) {
+		return beads.HandlesFor(store).Live.Ready(controllerReadyQuery())
+	})
+	return rows, err
 }
 
 func (legacyDemandReads) CachedReady(store beads.Store) ([]beads.Bead, error) {

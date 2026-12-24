@@ -371,18 +371,19 @@ func patrolDemand(t *testing.T, cr *CityRuntime) DesiredStateResult {
 // read per store, whether the pass rebuilds because there is no snapshot,
 // reuses the snapshot, or rebuilds because the ready list changed
 // (gc-snsf.438.3).
+//
+// The changed list is the routed bead closing: a pool that is asleep wakes
+// with one seat however much work is routed to it (mergeCollectedDemand), so
+// more work would leave the count at 1 and prove nothing about the rebuild.
 func TestPatrolPassReadsEachStoresReadyListOnce(t *testing.T) {
 	cr, city, rig := readyPassFixture(t)
-	routed := func() {
-		t.Helper()
-		if _, err := rig.Create(beads.Bead{
-			Title: "routed", Type: "task",
-			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: warmWorkerTemplate},
-		}); err != nil {
-			t.Fatal(err)
-		}
+	routed, err := rig.Create(beads.Bead{
+		Title: "routed", Type: "task",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: warmWorkerTemplate},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	routed()
 	for _, pass := range []struct {
 		name   string
 		before func()
@@ -390,7 +391,11 @@ func TestPatrolPassReadsEachStoresReadyListOnce(t *testing.T) {
 	}{
 		{"first build", func() {}, 1},
 		{"snapshot reused", func() {}, 1},
-		{"ready list changed", routed, 2},
+		{"ready list changed", func() {
+			if err := rig.Close(routed.ID); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
 	} {
 		pass.before()
 		city.readyCalls, rig.readyCalls = 0, 0
@@ -443,7 +448,7 @@ func (s *failsOnceReadyStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error)
 func TestPassReadyReadsDoesNotKeepAFailure(t *testing.T) {
 	store := &failsOnceReadyStore{countingReadyStore: countingReadyStore{Store: beads.NewMemStore()}}
 	routedStepIn(t, store, "routed")
-	reads := &passReadyReads{}
+	reads := legacyDemandReads{pass: &passReadyReads{}}
 	if _, err := reads.ReadyAll(store); err == nil {
 		t.Fatal("the first read did not fail")
 	}
@@ -462,7 +467,7 @@ func TestPassReadyReadsDoesNotKeepAFailure(t *testing.T) {
 // the query.
 func TestControllerReadyReadAsksForNoNudges(t *testing.T) {
 	store := &readyQueryRecordingStore{MemStore: beads.NewMemStore()}
-	if _, err := (&passReadyReads{}).ReadyAll(store); err != nil {
+	if _, err := (legacyDemandReads{pass: &passReadyReads{}}).ReadyAll(store); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.readyQueries) != 1 || !slices.Equal(store.readyQueries[0].ExcludeLabels, []string{nudgeBeadLabel}) {
