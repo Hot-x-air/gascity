@@ -319,6 +319,89 @@ func abandonConfigDriftStopPendingOnClaim(store beads.Store, sp runtime.Provider
 	return marked.ApplyPatch(patch), true
 }
 
+// agentDrainAckSupersededByClaim reports whether info's seat took new work
+// after it acknowledged its own drain, which makes that acknowledgement stale.
+//
+// `gc runtime drain-ack` leaves a seat holding no in_progress work: it refuses
+// while the seat holds a claim it started and releases every other claim. The
+// ack does not end the agent's turns, though, so a reminder can still make the
+// seat run `gc hook --claim`, whose fence reads the session row and not the
+// ack. An in_progress bead on an acked seat is therefore a claim that landed
+// after the ack, and stopping the seat would strand it. A claim the ack's
+// release could not give back reads the same, and the seat keeps it.
+//
+// Only the seat's own ack for this incarnation qualifies: its source is the
+// agent and its requester token is this row's (classifyAgentDrainAckBinding).
+// An outstanding drain request, on the runtime or in the tracker, is somebody
+// else's decision and still stands. OPEN work does not count: continuation
+// steps are pre-assigned to seats that never started them. The work is read
+// live, because the claim is newer than the tick's snapshot. An answer that
+// cannot be read is false: the ack is explicit, so the stop goes ahead.
+func agentDrainAckSupersededByClaim(sw *SeatWork, info sessionpkg.Info, dops drainOps, sp runtime.Provider, dt *drainTracker, name string, stderr io.Writer) bool {
+	if sw == nil || dops == nil || sp == nil || name == "" || info.ID == "" {
+		return false
+	}
+	if source, err := sp.GetMeta(name, reconcilerDrainAckSourceKey); err != nil || strings.TrimSpace(source) != drainAckSourceAgentValue {
+		return false
+	}
+	if binding, err := classifyAgentDrainAckBinding(sp, name, info.InstanceToken); err != nil || binding != agentAckBindingCurrent {
+		return false
+	}
+	if draining, err := dops.isDraining(name); err != nil || draining {
+		return false
+	}
+	if dt != nil && dt.get(info.ID) != nil {
+		return false
+	}
+	_, found, err := firstInProgressAssignedWorkBeadForReachableStore(sw.fresh(releaseScope(info, sw.Legs().cfg)), info)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: checking for a claim newer than the drain-ack of %s: %v\n", name, err) //nolint:errcheck
+	}
+	return found
+}
+
+// cancelAgentDrainAckForClaim clears the seat's own drain-ack when a later
+// claim superseded it (agentDrainAckSupersededByClaim) and reports whether it
+// did. A clear that fails reports false, so the ordinary stop goes ahead.
+func cancelAgentDrainAckForClaim(sw *SeatWork, info sessionpkg.Info, dops drainOps, sp runtime.Provider, dt *drainTracker, name string, stderr io.Writer) bool {
+	return agentDrainAckSupersededByClaim(sw, info, dops, sp, dt, name, stderr) &&
+		clearSupersededAgentDrainAck(dops, name, stderr)
+}
+
+func clearSupersededAgentDrainAck(dops drainOps, name string, stderr io.Writer) bool {
+	if err := dops.clearDrain(name); err != nil {
+		if !runtime.OnlyMetadataNotMirrored(err) {
+			fmt.Fprintf(stderr, "session reconciler: clearing the drain-ack a new claim superseded for '%s': %v\n", name, err) //nolint:errcheck
+			return false
+		}
+		// The ack is cleared; only the runtime's view of it lags.
+		fmt.Fprintf(stderr, "session reconciler: clearing the drain-ack a new claim superseded for '%s': warning: %v\n", name, err) //nolint:errcheck
+	}
+	telemetry.RecordDrainTransition(context.Background(), name, "assigned-work", "cancel")
+	return true
+}
+
+// abandonAgentStopPendingOnClaim is cancelAgentDrainAckForClaim's post-mark
+// half, for a claim that landed between that check and the stop-pending mark.
+// It re-reads the seat's work after the mark, as
+// abandonConfigDriftStopPendingOnClaim does and under the same revert fence,
+// and reports true when it reverted the mark: the caller queues no stop. A
+// revert that does not land leaves the stop to proceed.
+func abandonAgentStopPendingOnClaim(store beads.Store, sp runtime.Provider, dops drainOps, dt *drainTracker, sw *SeatWork, prior, marked sessionpkg.Info, stop sessionpkg.Decided, name string, stderr io.Writer) (sessionpkg.Info, bool) {
+	if !agentDrainAckSupersededByClaim(sw, prior, dops, sp, dt, name, stderr) {
+		return marked, false
+	}
+	patch := sessionpkg.RevertDrainAckStopPendingPatch(prior)
+	res, err := sessionFrontDoor(store).Commit(stop, patch)
+	if err != nil || res != sessionpkg.CommitLanded {
+		fmt.Fprintf(stderr, "session reconciler: drain-ack stop of %s found claimed work after its mark but could not revert the mark (%v, %v); stopping as decided\n", name, res, err) //nolint:errcheck
+		return marked, false
+	}
+	// A failed clear leaves the ack; the next tick's pre-mark check retries it.
+	_ = clearSupersededAgentDrainAck(dops, name, stderr)
+	return marked.ApplyPatch(patch), true
+}
+
 func clearDrainTrackerForStopPending(id string, dt *drainTracker) {
 	if id == "" || dt == nil {
 		return
@@ -2749,7 +2832,23 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								}
 								continue
 							}
+							// The seat claimed new work after it acked: keep it.
+							if cancelAgentDrainAckForClaim(sw, infoByID[id], dops, sp, dt, name, stderr) {
+								fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (claimed work after its ack)\n", name) //nolint:errcheck
+								if trace != nil {
+									trace.RecordDecision(TraceSiteDrainCancel, TraceReasonAcknowledged, TraceOutcomeCancelAssignedWork, template, name, nil)
+								}
+								continue
+							}
 							if updated, stop, ok := markDrainAckStopPending(legacyAct{cityPath: cityPath, store: store, sp: sp, cfg: cfg, stderr: stderr}, infoByID[id], dops, dt, clk); ok {
+								if reverted, abandoned := abandonAgentStopPendingOnClaim(store, sp, dops, dt, sw, infoByID[id], updated, stop, name, stderr); abandoned {
+									tick.set(id, reverted)
+									fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (claimed work after its ack)\n", name) //nolint:errcheck
+									if trace != nil {
+										trace.RecordDecision(TraceSiteDrainCancel, TraceReasonAcknowledged, TraceOutcomeCancelAssignedWork, template, name, nil)
+									}
+									continue
+								}
 								// markDrainAckStopPending persisted the stop-pending transition and
 								// returned the folded snapshot Info (write-returns-Info, Step 6d) —
 								// assign it directly. Cross-session isDrainAckStopPendingInfo reader.
@@ -3504,7 +3603,23 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						continue
 					}
 					if alive {
+						// The seat claimed new work after it acked: keep it.
+						if cancelAgentDrainAckForClaim(sw, infoByID[id], dops, sp, dt, name, stderr) {
+							fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (claimed work after its ack)\n", name) //nolint:errcheck
+							if trace != nil {
+								trace.RecordDecision(TraceSiteDrainCancel, TraceReasonAcknowledged, TraceOutcomeCancelAssignedWork, tp.TemplateName, name, nil)
+							}
+							continue
+						}
 						if updated, stop, ok := markDrainAckStopPending(legacyAct{cityPath: cityPath, store: store, sp: sp, cfg: cfg, stderr: stderr}, infoByID[id], dops, dt, clk); ok {
+							if reverted, abandoned := abandonAgentStopPendingOnClaim(store, sp, dops, dt, sw, infoByID[id], updated, stop, name, stderr); abandoned {
+								tick.set(id, reverted)
+								fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (claimed work after its ack)\n", name) //nolint:errcheck
+								if trace != nil {
+									trace.RecordDecision(TraceSiteDrainCancel, TraceReasonAcknowledged, TraceOutcomeCancelAssignedWork, tp.TemplateName, name, nil)
+								}
+								continue
+							}
 							if configDriftAck {
 								if reverted, abandoned := abandonConfigDriftStopPendingOnClaim(store, sp, dt, sw, infoByID[id], updated, stop, name, stderr); abandoned {
 									tick.set(id, reverted)
