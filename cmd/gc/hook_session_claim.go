@@ -226,7 +226,7 @@ func hookClaimPoolSeatFor(cityPath, cityName string, rigs []config.Rig, info *se
 	if err != nil {
 		poolDir = ""
 	}
-	return hookPoolSeat{WorkDir: workDir, PoolDir: strings.TrimSpace(poolDir)}
+	return hookPoolSeat{WorkDir: workDir, PoolDir: strings.TrimSpace(poolDir), LastClaim: strings.TrimSpace(info.CurrentClaimBeadID)}
 }
 
 // The started write (PHASE1-2 §6.4, W1). At hand-over, `gc hook --claim`

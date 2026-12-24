@@ -1508,6 +1508,7 @@ go_test(
         "cmd_hook_claim_runmap_dir_test.go",
         "cmd_hook_claim_runmap_test.go",
         "cmd_hook_claim_runmap_windows_test.go",
+        "cmd_hook_claim_seat_workflow_test.go",
         "cmd_hook_claim_session_fence_test.go",
         "cmd_hook_claim_stamp_test.go",
         "cmd_hook_claim_test.go",
