@@ -263,3 +263,24 @@ func TestRoutedClaimAllowPatchApplies(t *testing.T) {
 		t.Fatalf("RoutedClaimAllow after patch = %v", got)
 	}
 }
+
+// Negative control (gc-snsf.101): the dog patch narrows the dog only. Every
+// other pool keeps the exact queries it had, so a bead routed to pi is still
+// served to pi.
+func TestRoutedClaimAllowPatchLeavesOtherPoolsAlone(t *testing.T) {
+	cfg := &City{Agents: []Agent{{Name: "dog"}, {Name: "pi"}}}
+	dogWork, piWork, piDemand := cfg.Agents[0].EffectiveWorkQuery(), cfg.Agents[1].EffectiveWorkQuery(), cfg.Agents[1].EffectiveScaleCheck()
+	err := ApplyPatches(cfg, Patches{Agents: []AgentPatch{{Name: "dog", RoutedClaimAllow: []string{"label:dog-ok", "formula:mol-dog-*"}}}})
+	if err != nil {
+		t.Fatalf("ApplyPatches: %v", err)
+	}
+	if cfg.Agents[0].EffectiveWorkQuery() == dogWork {
+		t.Fatal("the patch did not narrow the dog's work query")
+	}
+	if cfg.Agents[1].EffectiveWorkQuery() != piWork || cfg.Agents[1].EffectiveScaleCheck() != piDemand {
+		t.Fatal("the dog patch changed pi's queries")
+	}
+	if !cfg.Agents[1].RoutedClaimFilter().Allows([]string{"lane:ask"}, nil) {
+		t.Fatal("pi refuses a code bead after the dog patch")
+	}
+}
