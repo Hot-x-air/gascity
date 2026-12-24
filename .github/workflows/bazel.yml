@@ -398,7 +398,9 @@ jobs:
           # stand apart from the other packages, so that a lost runner can be
           # placed. "rest" and "internal" are complements, so a new target
           # lands in a shard unlisted; the lane job's "Unit shards cover //..."
-          # step fails closed if one does not.
+          # step fails closed if one does not. test with tools holds
+          # //tools/darwincheck, whose darwin nogo of cmd/gc takes that 12 GB
+          # too, so that shard runs one Bazel job.
           if [ "${FORK_REPO:-false}" = true ]; then
             shard() { printf '{"lane":"unit-%s","suite":"unit","cmd":"test --config=ci --keep_going%s -- %s"%s}' "$1" "$fresh${4:-}" "$2" "${3:-}"; }
             unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test //cmd/gc:gc_productmetrics_testhook_test","jobs":1' ' --norun_validations')
@@ -406,7 +408,7 @@ jobs:
             unit+=",$(shard internal-core '//internal/api/... //internal/beads/... //internal/runtime/...')"
             unit+=",$(shard internal '//internal/... -//internal/api/... -//internal/beads/... -//internal/runtime/...')"
             unit+=",$(shard scripts '//scripts/...')"
-            unit+=",$(shard test-tools '//test/... //tools/...')"
+            unit+=",$(shard test-tools '//test/... //tools/...' ',"jobs":1')"
             unit+=",$(shard rest '//... -//cmd/gc/... -//internal/... -//scripts/... -//test/... -//tools/...')"
             lanes="$unit,$acceptance,$packages,$smoke"
           fi
@@ -592,6 +594,12 @@ jobs:
           fi
           tools/rbe/worker-env-drift preflight "$RUNNER_TEMP/worker-env-base.bazel" "$RUNNER_TEMP/worker-env-changed" "$RUNNER_TEMP/worker-env-onto.bazel"
 
+      # A unit shard runs no Bazel on a moved pin. unit-result reads this
+      # step's conclusion, by its name, to say why there is no verdict.
+      - name: Unit shard skipped, worker-env pin moved
+        if: matrix.suite == 'unit' && steps.worker-env.outputs.pin-moved == 'true'
+        run: echo "::error title=worker-env pin moved::this change moves the worker-env pin, so this unit shard runs no Bazel; a re-run cannot clear it"
+
       # Modes fork-ro/fork-rw: the mint said open when the rbe job asked, but
       # it may still refuse this lane's certificate (closed since, a quota, a
       # changed tier). That must neither fail the required gate with no
@@ -751,7 +759,7 @@ jobs:
       # target of //..., so one that no shard names fails them all, and with
       # them the gate. The query is built from the shards' own commands.
       - name: Unit shards cover //...
-        if: matrix.suite == 'unit'
+        if: matrix.suite == 'unit' && steps.worker-env.outputs.pin-moved != 'true'
         env:
           LANE_LIST: ${{ needs.rbe.outputs.lanes }}
         run: |
@@ -760,6 +768,13 @@ jobs:
             | "(set(" + (map(select(startswith("-") | not)) | join(" ")) + ") - set(" + (map(select(startswith("-")) | ltrimstr("-")) | join(" ")) + "))"]
             | join(" + ")' <<<"$LANE_LIST")
           [ -n "$union" ] || { echo "::error::no unit shard in the lane list"; exit 1; }
+          # A shard that tests without nogo (--norun_validations) needs one
+          # that runs nogo alone on the same patterns.
+          unlinted=$(jq -r '[.[] | select(.suite == "unit") | .cmd | split(" -- ") | {flags: .[0], targets: (.[1] // "" | split(" "))}]
+            | [.[] | select(.flags | startswith("build ") and contains("--output_groups=_validation")) | .targets[]] as $linted
+            | [.[] | select(.flags | contains("--norun_validations")) | .targets[] | select(startswith("-") | not)] - $linted
+            | join(" ")' <<<"$LANE_LIST")
+          [ -z "$unlinted" ] || { echo "::error title=unit shards miss nogo::no unit shard runs nogo on $unlinted"; exit 1; }
           missing=$(bazel query "//... - ($union)")
           if [ -n "$missing" ]; then
             echo "::error title=unit shards miss targets::$(wc -l <<<"$missing") target(s) of //... are in no unit shard"
@@ -815,7 +830,7 @@ jobs:
       # the samples before any test runs. A failure here is the test step's to
       # report.
       - name: Measure the heaviest compile alone
-        if: matrix.measure != ''
+        if: matrix.measure != '' && steps.worker-env.outputs.pin-moved != 'true'
         continue-on-error: true
         env:
           TARGET: ${{ matrix.measure }}
@@ -1201,7 +1216,9 @@ jobs:
   # "bazel / unit: exit N" only when every shard's bazel step ended.
   # Upstream never runs it: its unit lane is one leg of the lane job.
   unit-result:
-    name: bazel / unit
+    # Upstream skips this job, and a skipped job is still a check: it must not
+    # carry the unit leg's name there.
+    name: ${{ github.repository_owner_id == '255961667' && 'bazel / unit-result (fork only)' || 'bazel / unit' }}
     needs: [rbe, lane]
     if: ${{ always() && github.repository_owner_id != '255961667' }}
     runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
@@ -1223,6 +1240,8 @@ jobs:
           shards=$(jq -r '.[] | select(.suite == "unit") | .lane' <<<"$LANE_LIST")
           [ -n "$shards" ] || { verdict "no verdict (no unit shard in the lane list)"; exit 1; }
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --jq '.jobs[]' | jq -s .)
+          moved=$(jq '[.[].steps[]? | select(.name == "Unit shard skipped, worker-env pin moved" and .conclusion == "success")] | length' <<<"$jobs")
+          [ "$moved" -eq 0 ] || { verdict "no verdict (this change moves the worker-env pin, so no shard ran Bazel; a re-run cannot clear it)"; exit 1; }
           red=0 lost=0
           for shard in $shards; do
             state=$(jq -r --arg name "bazel / $shard" '[.[] | select(.name | endswith($name))]
@@ -1602,8 +1621,13 @@ jobs:
         continue-on-error: true
         run: |
           dir="$RUNNER_TEMP/bazel-bep"
+          # A fork repository's own unit shards.
+          shards=()
+          for f in "$dir"/bazel-bep-unit-*-"${{ github.run_attempt }}"/bazel-bep.json; do
+            [ -f "$f" ] && shards+=("$f")
+          done
           go run ./scripts/shard-budget.go \
-            "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" \
+            "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" ${shards[@]+"${shards[@]}"} \
             "$dir/bazel-bep-acceptance-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-packages-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-smoke-${{ github.run_attempt }}/bazel-bep.json" \
