@@ -234,7 +234,7 @@ func TestOrdersLaneDispatchesWhileTickIsBlocked(t *testing.T) {
 	releaseTick := func() { releaseOnce.Do(func() { close(release) }) }
 	tickEnteredSessionWork := make(chan struct{})
 	var once sync.Once
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		once.Do(func() { close(tickEnteredSessionWork) })
 		<-release
 		return DesiredStateResult{State: map[string]TemplateParams{}}
@@ -266,7 +266,7 @@ func TestOrdersLaneDispatchesWhileTickIsBlocked(t *testing.T) {
 func TestCityRuntimeTickDoesNotDispatchOrders(t *testing.T) {
 	od := &recordingOrderDispatcher{}
 	cr := ordersLaneTestRuntime(t, od, "1h", nil)
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
 	var dirty atomic.Bool
@@ -286,7 +286,7 @@ func TestCityRuntimeTickDoesNotDispatchOrders(t *testing.T) {
 func TestOrdersLaneWakesOnTick(t *testing.T) {
 	od := &recordingOrderDispatcher{}
 	cr := ordersLaneTestRuntime(t, od, "1h", nil)
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
 	startOrdersLaneForTest(t, cr)

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -155,7 +156,7 @@ type CityRuntime struct {
 	publishedRev            string // the config revision published with cfg and sp (serviceEnvSnapshot)
 	publication             supervisor.PublicationConfig
 	buildFn                 func(*config.City, runtime.Provider, beads.Store) DesiredStateResult
-	buildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult
+	buildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult
 
 	processScanState
 
@@ -466,7 +467,7 @@ type CityRuntimeParams struct {
 	SP                      runtime.Provider
 	Publication             supervisor.PublicationConfig
 	BuildFn                 func(*config.City, runtime.Provider, beads.Store) DesiredStateResult
-	BuildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult
+	BuildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult
 	Dops                    drainOps
 
 	Rec events.Recorder
@@ -2116,7 +2117,7 @@ func (cr *CityRuntime) startupReapStaleSessionBeads(p *tickPass) bool {
 }
 
 func (cr *CityRuntime) startupBuildDesiredStateAndSync(p *tickPass) bool {
-	p.result = cr.buildDesiredState(p.sessionBeads, p.trace)
+	p.result = cr.buildDesiredState(p.sessionBeads, p.trace, nil)
 	p.sessionBeads = cr.loadSessionBeadSnapshot()
 	p.result = cr.refreshDesiredState(p.result, p.sessionBeads)
 	p.sessionBeads = cr.syncBeadsAndUpdateIndex(p.seatWork, p.result.State, p.sessionBeads, nil)
@@ -3719,6 +3720,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// observe→nudge→backoff state on the session bead, and never spams a tick.
 	// See nudgeStalledPoolClaims for the full invariant.
 	phaseStart = time.Now()
+	nudgeFields := map[string]any{}
 	// The idle-claim nudge lane reads idle-claim marker keys that session.Info
 	// does not project, so it needs raw beads. Now that the snapshot no longer
 	// holds a raw half, this lane does its own loadSessionBeads edge read every
@@ -3734,7 +3736,27 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		claimWorkStoreRefs := make([]string, len(claimWork))
 		copy(claimWorkStoreRefs, assignedWorkStoreRefs)
 		copy(claimWorkStoreRefs[len(assignedWorkBeads):], result.ReadyUnassignedRoutedWorkStoreRefs)
-		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
+		loaded := time.Now()
+		drain := poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain)
+		readTrigger, triggerReads, triggerReadTime := drain.readTrigger, 0, time.Duration(0)
+		drain.readTrigger = func(id string) (beads.Bead, bool, error) {
+			start := time.Now()
+			defer func() { triggerReads++; triggerReadTime += time.Since(start) }()
+			return readTrigger(id)
+		}
+		counts := nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), drain, cr.stdout)
+		claimsDone := time.Now()
+		// The phase runs three backstops over one session read. These say what
+		// the claim backstop looked at and which part took the time.
+		nudgeFields["sessions"] = len(stalledPoolBeads)
+		nudgeFields["seats_examined"] = counts.seats
+		nudgeFields["claims_examined"] = counts.claims
+		nudgeFields["nudges_sent"] = counts.sent
+		nudgeFields["notices_proposed"] = counts.notices
+		nudgeFields["trigger_reads"] = triggerReads
+		nudgeFields["trigger_read_ms"] = triggerReadTime.Milliseconds()
+		nudgeFields["session_load_ms"] = loaded.Sub(phaseStart).Milliseconds()
+		nudgeFields["claims_ms"] = claimsDone.Sub(loaded).Milliseconds()
 		nudgeStalledPoolContinuations(
 			cr.sp,
 			cr.cfg,
@@ -3747,6 +3769,8 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			time.Now(),
 			cr.stdout,
 		)
+		continuationsDone := time.Now()
+		nudgeFields["continuations_ms"] = continuationsDone.Sub(claimsDone).Milliseconds()
 		// The claim-without-execution lane. Both backstops above end at the
 		// claim; this one starts there. It reads the UNFILTERED assigned-work
 		// triple — the pre-release snapshot — and re-checks ownership against
@@ -3770,8 +3794,9 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			cr.requestExecutionStalledDrain,
 			cr.stdout,
 		)
+		nudgeFields["execution_ms"] = time.Since(continuationsDone).Milliseconds()
 	}
-	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_stalled_pool_claims", phaseStart, nil)
+	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_stalled_pool_claims", phaseStart, nudgeFields)
 }
 
 // runDetachedHandoffOrphansDelta runs and records the detached handoff
@@ -4816,7 +4841,8 @@ func filterReconcileRowsByName(snapshot *sessionBeadSnapshot, names map[string]b
 	return filtered
 }
 
-func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
+// buildDesiredState takes the ready lists the pass has already read, if any.
+func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle, readyReads *passReadyReads) DesiredStateResult {
 	// The desired-state build threads two store roles: the session-bead store the
 	// build-fn's leading store param flows into (sessions — it becomes
 	// agentBuildParams.beadStore, which creates and updates session beads, and the
@@ -4826,7 +4852,7 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	sessionsStore := cr.sessionsBeadStore()
 	var result DesiredStateResult
 	if cr.buildFnWithSessionBeads != nil {
-		result = cr.buildFnWithSessionBeads(cr.cfg, cr.sp, sessionsStore.Store, cr.rigBeadStores(), sessionBeads, trace) // residency:allow — the open rig frame the demand build and session reconciler plan their census and demand legs over; resolves no bead
+		result = cr.buildFnWithSessionBeads(cr.cfg, cr.sp, sessionsStore.Store, cr.rigBeadStores(), sessionBeads, trace, readyReads) // residency:allow — the open rig frame the demand build and session reconciler plan their census and demand legs over; resolves no bead
 	} else {
 		result = cr.buildFn(cr.cfg, cr.sp, sessionsStore.Store)
 	}
@@ -4870,20 +4896,23 @@ func (cr *CityRuntime) loadDemandSnapshot(
 ) runtimeDemandSnapshot {
 	sessionFingerprint := sessionBeadSnapshotFingerprint(sessionBeads)
 	readyDemandFingerprint := ""
+	// The fingerprint and the build below read each store's ready list once
+	// between them.
+	readyReads := &passReadyReads{}
 	refresh := cr.shouldRefreshDemandSnapshot(trigger, configChanged, sessionFingerprint)
 	if !refresh && trigger == "patrol" && cr.demandSnapshotsEnabled() {
-		readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace)
+		readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace, readyReads)
 		refresh = cr.demandSnapshot.readyDemandFingerprint != readyDemandFingerprint
 	}
 	if refresh {
 		if trigger == "patrol" && cr.demandSnapshotsEnabled() {
 			if readyDemandFingerprint == "" {
-				readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace)
+				readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace, readyReads)
 			}
 		} else if cr.demandSnapshot != nil {
 			readyDemandFingerprint = cr.demandSnapshot.readyDemandFingerprint
 		}
-		result := cr.buildDesiredState(sessionBeads, trace)
+		result := cr.buildDesiredState(sessionBeads, trace, readyReads)
 		var openSessionInfos []sessionpkg.Info
 		if sessionBeads != nil {
 			openSessionInfos = sessionBeads.OpenInfos()
@@ -4997,7 +5026,10 @@ func (cr *CityRuntime) demandSnapshotPatrolMaxAge() time.Duration {
 // exactly as a stable read does, or a dark store rebuilds the snapshot every
 // tick forever), so the visit never returns an error and the plan's per-leg
 // policy has nothing to escalate.
-func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTraceCycle) string {
+//
+// The rows come from readyReads, the pass's shared ready lists, which leave out
+// nudge records: a queued nudge changes no demand, so it must not change this.
+func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTraceCycle, readyReads *passReadyReads) string {
 	h := fnv.New64a()
 	cfg := cr.serviceConfigSnapshot()
 	// The rig map is a constructor INPUT to the topology, not a residency answer
@@ -5028,10 +5060,12 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			return false, nil
 		}
 		start := trace.demandNow()
-		ready, err := beads.ReadyLive(leg.Store, beads.ReadyQuery{TierMode: beads.TierBoth})
+		shared, fetched, err := readyReads.ready(leg.Store)
 		// The record takes the leg's canonical label, not the spelling the hash
 		// and log line use: the hash input must not change.
-		recordDemandStoreRead(trace, demandStoreRead{point: demandReadPointFingerprint, leg: censusRef(cfg, leg.Ref, censusRefScoped), op: "ready", tier: demandReadTierLive}, start, len(ready), err)
+		if fetched {
+			recordDemandStoreRead(trace, demandStoreRead{point: demandReadPointFingerprint, leg: censusRef(cfg, leg.Ref, censusRefScoped), op: "ready", tier: demandReadTierLive}, start, len(shared), err)
+		}
 		if err != nil {
 			log.Printf("readyDemandSnapshotFingerprint: store %s: %v", ref, err)
 			_, _ = io.WriteString(h, "error:")
@@ -5039,6 +5073,7 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			_, _ = io.WriteString(h, "\x00")
 			return false, nil
 		}
+		ready := slices.Clone(shared) // the build reads these rows in the store's order
 		sort.Slice(ready, func(i, j int) bool {
 			return ready[i].ID < ready[j].ID
 		})

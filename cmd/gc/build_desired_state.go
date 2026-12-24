@@ -601,6 +601,9 @@ type desiredStateOptions struct {
 	// readOnly resolves every agent with read-only build params
 	// (agentBuildParams.readOnly): the build writes nothing.
 	readOnly bool
+	// readyReads holds the ready lists this controller pass has already read;
+	// nil starts the build with none.
+	readyReads *passReadyReads
 }
 
 func buildDesiredStateWithSessionBeadsAt(
@@ -697,9 +700,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// fetch per store per assignee. A snapshot must not span a demand-phase
 	// write. The assigned-work pass reads before canonicalizeLegacyBound*
 	// rewrites gc.routed_to on open ready work, so it uses its own cache; the
-	// scale-check and named-session probes read after those writes and share a
-	// second cache created below. See readyDemandCache.
+	// scale-check and named-session probes read after those repairs and share a
+	// second cache created below. The two share one live read per store
+	// (readyReads) unless a repair wrote. See readyDemandCache.
+	readyReads := opts.readyReads
+	if readyReads == nil {
+		readyReads = &passReadyReads{}
+	}
+	repairsWrote := false
 	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	assignedReadyCache.reads = readyReads
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
@@ -750,7 +760,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// stamp. Repair reads the snapshot it was collected with; the live
 		// stamp gets the last word.
 		repairsStart := trace.demandNow()
-		repairPoolSlotWorkDirClobber(cfg, assignedWorkBeads, assignedWorkStores, stderr)
+		repairsWrote = repairPoolSlotWorkDirClobber(cfg, assignedWorkBeads, assignedWorkStores, stderr) || repairsWrote
 		repairDone := trace.demandNow()
 		// Durably record which session is executing each in-progress work
 		// bead. The Assignee link is transient (cleared on close), so without
@@ -758,14 +768,15 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// stampRunSessionIdentity. Unlike drain decisions, this is not gated on
 		// storePartial: stamping the beads that WERE collected is always
 		// correct, and any bead missed by a partial query simply gets stamped
-		// on a later tick.
+		// on a later tick. It writes in-progress beads only, which no ready
+		// list holds, so it does not count as a repair write.
 		stampRunSessionIdentity(cfg, assignedWorkBeads, assignedWorkStores, sessionBeads, stderr)
 		stampDone := trace.demandNow()
 		// Re-home work pre-assigned to a legacy template identity onto the
 		// configured canonical identity, so the canonical session the awake/scale
 		// accounting wakes for it can actually surface and claim it (the
 		// agent-side work_query/claim path matches identities by raw string).
-		canonicalizeLegacyBoundAssignedWork(cfg, assignedWorkBeads, assignedWorkStores, sessionBeads, stderr)
+		repairsWrote = canonicalizeLegacyBoundAssignedWork(cfg, assignedWorkBeads, assignedWorkStores, sessionBeads, stderr) || repairsWrote
 		// The demand pass's own writes over the assigned snapshot, between the
 		// collect_assigned_work and collect_unassigned_routed records.
 		recordDemandSubPhase(trace, "demand_snapshot.assigned_repairs", repairsStart, map[string]any{
@@ -791,9 +802,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// site: the sweep reads the snapshot it was collected with, before any
 		// later pass writes through the store behind it.
 		repairsStart = trace.demandNow()
-		repairPoolSlotWorkDirClobber(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr)
+		repairsWrote = repairPoolSlotWorkDirClobber(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		repairDone = trace.demandNow()
-		canonicalizeLegacyBoundUnassignedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr)
+		repairsWrote = canonicalizeLegacyBoundUnassignedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		canonicalizeDone := trace.demandNow()
 		// Same pass, same reason, different legacy form: a route stamped at a
 		// live slot ("<base>-N") is a load-balancing HINT that every raw reader
@@ -801,9 +812,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// treats as a different target entirely. Collapsing it here, before
 		// demand is counted below, is what makes the row both countable and
 		// claimable in the same tick instead of neither.
-		collapseSlotSuffixedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr)
+		repairsWrote = collapseSlotSuffixedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		collapseDone := trace.demandNow()
-		controlDispatcherScopeGaps = repairControlDispatcherRoutesForStoreScope(cityPath, cfg, unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, stderr)
+		var dispatcherWrote bool
+		controlDispatcherScopeGaps, dispatcherWrote = repairControlDispatcherRoutes(cityPath, cfg, unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, stderr)
+		repairsWrote = repairsWrote || dispatcherWrote
 		// Nested inside collect_unassigned_routed, which keeps its boundaries:
 		// the two records overlap and must not be summed.
 		recordDemandSubPhase(trace, "demand_snapshot.unassigned_repairs", repairsStart, map[string]any{
@@ -813,14 +826,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			"collapse_ms":          collapseDone.Sub(canonicalizeDone).Milliseconds(),
 			"dispatcher_repair_ms": trace.demandSince(collapseDone).Milliseconds(),
 		})
-		// canonicalizeLegacyBound* above rewrote gc.routed_to on open ready
-		// work, so the assigned-work snapshot is now stale for demand
-		// bucketing. Read the post-rewrite state from a fresh per-store
-		// snapshot: reusing assignedReadyCache would bucket demand from the
-		// pre-rewrite legacy routes and miss the canonical cold pool, because
-		// an explicit-handle CachingStore returns its memoized pre-write live
-		// snapshot as the authoritative demand read.
+		// When a repair above rewrote open work (canonicalizeLegacyBound*
+		// rewrites gc.routed_to), the pass's ready lists are stale for demand
+		// bucketing: counting from them would use the pre-rewrite legacy
+		// routes and miss the canonical cold pool. Then this cache reads each
+		// store again. The repairs write nothing in the steady state, and it
+		// counts from the lists the pass already read.
 		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		if !repairsWrote {
+			demandReadyCache.reads = readyReads
+		}
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
 		})
@@ -3462,9 +3477,7 @@ func (c *readyDemandCache) entry(m map[beads.Store]*readyDemandEntry, store bead
 func (c *readyDemandCache) liveSnapshot(store beads.Store, leg string) ([]beads.Bead, error) {
 	e := c.entry(c.live, store)
 	e.once.Do(func() {
-		start := c.pass.now()
-		e.rows, e.err = c.demandReads().ReadyAll(store)
-		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: demandReadTierLive}, start, len(e.rows), e.err)
+		e.rows, e.err = c.fetchReady(store, leg, demandReadTierLive)
 		e.rows, e.err = c.gateSnapshot(store, e.rows, e.err)
 	})
 	return e.rows, e.err
@@ -3476,12 +3489,34 @@ func (c *readyDemandCache) liveSnapshot(store beads.Store, leg string) ([]beads.
 func (c *readyDemandCache) cachedSnapshot(store beads.Store, leg string) ([]beads.Bead, error) {
 	e := c.entry(c.cached, store)
 	e.once.Do(func() {
-		start := c.pass.now()
-		e.rows, e.err = c.demandReads().CachedReady(store)
-		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: demandReadTierCached}, start, len(e.rows), e.err)
+		e.rows, e.err = c.fetchReady(store, leg, demandReadTierCached)
 		e.rows, e.err = c.gateSnapshot(store, e.rows, e.err)
 	})
 	return e.rows, e.err
+}
+
+// fetchReady reads store's full ready set on tier, and records the read unless
+// the pass had already made it (passReadyReads). A store without explicit
+// handles answers both tiers with the same read, so both share it.
+func (c *readyDemandCache) fetchReady(store beads.Store, leg, tier string) ([]beads.Bead, error) {
+	var rows []beads.Bead
+	var err error
+	fetched := true
+	start := c.pass.now()
+	reads := c.demandReads()
+	shared, ok := reads.(*passReadyReads)
+	switch {
+	case ok && (tier == demandReadTierLive || !beads.HasExplicitHandles(store)):
+		rows, fetched, err = shared.ready(store)
+	case tier == demandReadTierLive:
+		rows, err = reads.ReadyAll(store)
+	default:
+		rows, err = reads.CachedReady(store)
+	}
+	if fetched {
+		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: tier}, start, len(rows), err)
+	}
+	return rows, err
 }
 
 // liveReady reproduces liveReadyForControllerDemandQuery from the shared live
@@ -3504,6 +3539,11 @@ func (c *readyDemandCache) liveReady(store beads.Store, leg string, query beads.
 func (c *readyDemandCache) controllerDemandReady(store beads.Store, leg string) ([]beads.Bead, error) {
 	if c == nil {
 		return readyForControllerDemand(store)
+	}
+	if beads.HasExplicitHandles(store) {
+		if liveRows, err := c.liveSnapshot(store, leg); err == nil {
+			return liveRows, nil // complete, so the cached rows would go unused
+		}
 	}
 	rows, err := c.cachedSnapshot(store, leg)
 	if errors.Is(err, beads.ErrCacheUnavailable) {
@@ -7104,15 +7144,15 @@ func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, 
 // what is already on the bead, so steady-state reconciles perform no writes. A
 // write failure is logged and skipped — recovery is best-effort and must never
 // block reconciliation.
-func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) {
+func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) (wrote bool) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return false
 	}
 	// A nil or load-errored snapshot is incomplete: the live-session guard below
 	// cannot prove a legacy owner is gone, so re-homing could strand a live
 	// session's in-flight work. Skip and let a later complete tick converge it.
 	if sessionBeads == nil || sessionBeads.LoadError() != nil {
-		return
+		return false
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	for i, wb := range workBeads {
@@ -7150,10 +7190,12 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 		if routedChanged {
 			opts.Metadata = map[string]string{beadmeta.RoutedToMetadataKey: canonicalRouted}
 		}
+		wrote = true
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "canonicalizeLegacyBoundAssignedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return wrote
 }
 
 // canonicalizeLegacyBoundUnassignedRoutedWork rewrites the gc.routed_to of open,
@@ -7182,9 +7224,10 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 // no writes, and a route that is already canonical or resolves to no configured
 // agent is left untouched. A write failure is logged and skipped — recovery is
 // best-effort and must never block reconciliation.
-func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) {
+// It reports whether it wrote, or tried to: a failed write may still have landed.
+func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) (wrote bool) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return false
 	}
 	for i, wb := range workBeads {
 		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
@@ -7209,10 +7252,12 @@ func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []b
 			continue
 		}
 		opts := beads.UpdateOpts{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: canonicalRouted}}
+		wrote = true
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "canonicalizeLegacyBoundUnassignedRoutedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return wrote
 }
 
 // collectOpenUnassignedRoutedWork gathers open, unassigned, pool-routed work from
@@ -7863,8 +7908,22 @@ func repairControlDispatcherRoutesForStoreScope(
 	workStoreRefs []string,
 	stderr io.Writer,
 ) []ControlDispatcherScopeGap {
+	gaps, _ := repairControlDispatcherRoutes(repairDomain, cfg, workBeads, workStores, workStoreRefs, stderr)
+	return gaps
+}
+
+// repairControlDispatcherRoutes is repairControlDispatcherRoutesForStoreScope,
+// and reports whether it wrote, or tried to.
+func repairControlDispatcherRoutes(
+	repairDomain string,
+	cfg *config.City,
+	workBeads []beads.Bead,
+	workStores []beads.Store,
+	workStoreRefs []string,
+	stderr io.Writer,
+) (gaps []ControlDispatcherScopeGap, wrote bool) {
 	if cfg == nil || len(workBeads) == 0 {
-		return nil
+		return nil, false
 	}
 	if len(workBeads) != len(workStores) || len(workBeads) != len(workStoreRefs) {
 		if stderr != nil {
@@ -7875,7 +7934,7 @@ func repairControlDispatcherRoutesForStoreScope(
 		// single scope, so it proves nothing about which scopes lack a
 		// dispatcher. The diagnostic above already covers it; reporting the
 		// blanket suppression as a scope gap would fabricate a config finding.
-		return nil
+		return nil, false
 	}
 	repair := newControlDispatcherRouteRepair(cfg, stderr)
 	cursor := controlDispatcherRouteRepairCursorForDomain(repairDomain)
@@ -7884,7 +7943,7 @@ func repairControlDispatcherRoutesForStoreScope(
 		i := (start + offset) % len(workBeads)
 		repair.repairBead(&workBeads[i], workStores[i], workStoreRefs[i])
 	}
-	return repair.scopeGaps
+	return repair.scopeGaps, repair.writesRemaining < controlDispatcherRouteRepairLimitPerTick
 }
 
 // controlDispatcherRouteLookup memoizes whether a scope (the city, or one rig)

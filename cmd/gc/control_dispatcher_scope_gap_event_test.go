@@ -96,7 +96,7 @@ func TestCityRuntimeBuildDesiredStateRecordsControlDispatcherScopeGapEvents(t *t
 		standaloneCityStore: beads.NewMemStore(),
 		rec:                 rec,
 		stderr:              io.Discard,
-		buildFnWithSessionBeads: func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+		buildFnWithSessionBeads: func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 			return DesiredStateResult{
 				State: map[string]TemplateParams{},
 				ControlDispatcherScopeGaps: []ControlDispatcherScopeGap{{
@@ -110,7 +110,7 @@ func TestCityRuntimeBuildDesiredStateRecordsControlDispatcherScopeGapEvents(t *t
 		},
 	}
 
-	cr.buildDesiredState(nil, nil)
+	cr.buildDesiredState(nil, nil, nil)
 
 	if len(rec.events) != 1 {
 		t.Fatalf("recorded events = %+v, want one control.dispatcher_scope_gap", rec.events)
@@ -144,7 +144,7 @@ func TestCityRuntimeBuildDesiredStateRecordsNothingWithoutAScopeGap(t *testing.T
 			standaloneCityStore: beads.NewMemStore(),
 			rec:                 r,
 			stderr:              io.Discard,
-			buildFnWithSessionBeads: func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+			buildFnWithSessionBeads: func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 				return DesiredStateResult{State: map[string]TemplateParams{}}
 			},
 		}

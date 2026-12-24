@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,7 +12,9 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/readywork"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -43,7 +46,7 @@ func TestDemandFingerprintIssuesZeroLedgerReadsOnASplitCity(t *testing.T) {
 	routedStepIn(t, binding, "routed graph step")
 	routedStepIn(t, ledger, "routed work-ledger bead")
 
-	cr.readyDemandSnapshotFingerprint(nil)
+	cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{})
 
 	if ledger.readyCalls != 0 {
 		t.Fatalf("the demand cache check issued %d work-ledger Ready read(s), want 0 — at maintainer-city's ~5.4s RTT that is %v spent deciding whether to reuse a cache",
@@ -316,5 +319,153 @@ func TestGatedDemandReadsTheLedgerOncePerReadPoint(t *testing.T) {
 	}
 	if got := counting.byID.Load(); got != 2*byID {
 		t.Errorf("control: two fresh gates read the ledger's blockers %d time(s), want %d; the counter does not see what it is meant to bound", got, 2*byID)
+	}
+}
+
+// readyPassFixture is a patrol-ticking city whose city and rig stores are
+// cached over counted backings, built by the supervisor's own build function.
+func readyPassFixture(t *testing.T) (cr *CityRuntime, city, rig *countingReadyStore) {
+	t.Helper()
+	cityPath := t.TempDir()
+	cfg := warmCrossStoreCfg(t, cityPath)
+	cfg.NamedSessions = []config.NamedSession{{Template: "worker", Dir: "gascity", Mode: "on_demand"}}
+	city = &countingReadyStore{Store: beads.NewMemStore()}
+	rig = &countingReadyStore{Store: beads.NewMemStore()}
+	cached := func(backing beads.Store) beads.Store {
+		store := beads.NewCachingStoreForTest(backing, nil)
+		if err := store.PrimeActive(); err != nil {
+			t.Fatalf("PrimeActive: %v", err)
+		}
+		return store
+	}
+	cr = &CityRuntime{
+		cityName: "gc",
+		cityPath: cityPath,
+		cfg:      cfg,
+		sp:       runtime.NewFake(),
+		cs: &controllerState{
+			cityName:      "gc",
+			cityBeadStore: cached(city),
+			beadStores:    map[string]beads.Store{"gascity": cached(rig)},
+			eventProv:     events.NewFake(),
+		},
+		stdout: io.Discard,
+		stderr: io.Discard,
+	}
+	cr.buildFnWithSessionBeads = supervisorBuildAgentsFnWithSessionBeads(cityPath, "gc", io.Discard)
+	return cr, city, rig
+}
+
+// patrolDemand runs one patrol pass's demand load and returns its result.
+func patrolDemand(t *testing.T, cr *CityRuntime) DesiredStateResult {
+	t.Helper()
+	snapshot, err := loadSessionBeadSnapshot(cr.sessionsBeadStore().Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cr.loadDemandSnapshot(snapshot, nil, "patrol", false).result
+}
+
+// TestPatrolPassReadsEachStoresReadyListOnce: the fingerprint, the
+// assigned-work probe and the demand probes of one pass share one live ready
+// read per store, whether the pass rebuilds because there is no snapshot,
+// reuses the snapshot, or rebuilds because the ready list changed
+// (gc-snsf.438.3).
+func TestPatrolPassReadsEachStoresReadyListOnce(t *testing.T) {
+	cr, city, rig := readyPassFixture(t)
+	routed := func() {
+		t.Helper()
+		if _, err := rig.Create(beads.Bead{
+			Title: "routed", Type: "task",
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: warmWorkerTemplate},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routed()
+	for _, pass := range []struct {
+		name   string
+		before func()
+		demand int
+	}{
+		{"first build", func() {}, 1},
+		{"snapshot reused", func() {}, 1},
+		{"ready list changed", routed, 2},
+	} {
+		pass.before()
+		city.readyCalls, rig.readyCalls = 0, 0
+		result := patrolDemand(t, cr)
+		if city.readyCalls != 1 || rig.readyCalls != 1 {
+			t.Errorf("%s: ready reads city=%d rig=%d, want 1 each", pass.name, city.readyCalls, rig.readyCalls)
+		}
+		if got := result.ScaleCheckCounts[warmWorkerTemplate]; got != pass.demand {
+			t.Errorf("%s: demand = %d, want %d", pass.name, got, pass.demand)
+		}
+	}
+}
+
+// TestPatrolPassReadsReadyAgainAfterItRewritesARoute: a route the pass itself
+// repairs makes its ready list stale, so demand is counted from a second read
+// and the pool wakes in the same pass.
+func TestPatrolPassReadsReadyAgainAfterItRewritesARoute(t *testing.T) {
+	cr, _, rig := readyPassFixture(t)
+	if _, err := rig.Create(beads.Bead{
+		Title: "routed to a slot", Type: "task",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: warmWorkerTemplate + "-2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result := patrolDemand(t, cr)
+	if got := result.ScaleCheckCounts[warmWorkerTemplate]; got != 1 {
+		t.Errorf("demand = %d, want 1: the collapsed route was not counted", got)
+	}
+	if rig.readyCalls != 2 {
+		t.Errorf("rig ready reads = %d, want 2: one before the repair and one after", rig.readyCalls)
+	}
+}
+
+// failingReadyStore fails its first Ready call.
+type failingReadyStore struct {
+	countingReadyStore
+	failed bool
+}
+
+func (s *failingReadyStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
+	if !s.failed {
+		s.failed = true
+		return nil, io.ErrUnexpectedEOF
+	}
+	return s.countingReadyStore.Ready(q...)
+}
+
+// TestPassReadyReadsDoesNotKeepAFailure: one failed read must not blind the
+// pass's later readers.
+func TestPassReadyReadsDoesNotKeepAFailure(t *testing.T) {
+	store := &failingReadyStore{countingReadyStore: countingReadyStore{Store: beads.NewMemStore()}}
+	routedStepIn(t, store, "routed")
+	reads := &passReadyReads{}
+	if _, err := reads.ReadyAll(store); err == nil {
+		t.Fatal("the first read did not fail")
+	}
+	for range 2 {
+		rows, err := reads.ReadyAll(store)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("ReadyAll after a failure = %d rows, %v; want 1 row", len(rows), err)
+		}
+	}
+	if store.readyCalls != 1 {
+		t.Fatalf("successful ready reads = %d, want 1 shared", store.readyCalls)
+	}
+}
+
+// TestControllerReadyReadAsksForNoNudges: the read leaves nudge records out at
+// the query.
+func TestControllerReadyReadAsksForNoNudges(t *testing.T) {
+	store := &readyQueryRecordingStore{MemStore: beads.NewMemStore()}
+	if _, err := (&passReadyReads{}).ReadyAll(store); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.readyQueries) != 1 || !slices.Equal(store.readyQueries[0].ExcludeLabels, []string{nudgeBeadLabel}) {
+		t.Fatalf("ready queries = %+v, want one excluding %q", store.readyQueries, nudgeBeadLabel)
 	}
 }

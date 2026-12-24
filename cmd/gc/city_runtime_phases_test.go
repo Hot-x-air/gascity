@@ -657,6 +657,16 @@ func TestCityRuntimeStartupLegacyPhaseSequenceUnchanged(t *testing.T) {
 		"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 		"controller.tick.phase bead_reconcile.nudge_stalled_pool_claims",
 	})
+	for _, r := range records {
+		if r.Fields["operation_name"] != "bead_reconcile.nudge_stalled_pool_claims" {
+			continue
+		}
+		for _, field := range []string{"sessions", "seats_examined", "claims_examined", "nudges_sent", "notices_proposed", "trigger_reads", "trigger_read_ms", "session_load_ms", "claims_ms", "continuations_ms", "execution_ms"} {
+			if _, ok := r.Fields[field]; !ok {
+				t.Errorf("nudge_stalled_pool_claims record has no %s: %v", field, r.Fields)
+			}
+		}
+	}
 	assertLinesEqual(t, "startup store calls", store.recorded(), []string{
 		"List status=open type=session label= metadata= include_closed=false live=false",
 		"List status=open type= label=gc:session metadata= include_closed=false live=false",
