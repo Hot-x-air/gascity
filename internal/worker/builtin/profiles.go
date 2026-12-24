@@ -896,10 +896,20 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 		ResumeStyle:      "flag",
 	},
 	"pi": {
-		DisplayName:      "Pi Coding Agent",
-		Command:          "pi",
-		Args:             []string{"-e", ".pi/extensions/gc-hooks.js"},
-		PromptMode:       "arg",
+		DisplayName: "Pi Coding Agent",
+		Command:     "pi",
+		Args:        []string{"-e", ".pi/extensions/gc-hooks.js"},
+		// PromptMode "none" delivers the startup prompt through the post-start
+		// nudge, never as an argv suffix. pi launches interactively (its argv has
+		// no prompt slot), so an argv prompt would only ever ride the shell command
+		// line that gc quotes around `pi -e ...` — which printed the entire role
+		// prompt (~50 KB for a dog) to every `ps -eo args`, exposed it to any local
+		// user through /proc, and pushed a long role toward ARG_MAX. The nudge route
+		// is the same post-start delivery resume launches already use at any prompt
+		// size: tmux pastes the prompt into the pane after the readiness wait (step 6
+		// of the start), so a fresh launch still receives its full prompt as its
+		// first message.
+		PromptMode:       "none",
 		ReadyDelayMs:     8000,
 		ProcessNames:     []string{"pi", "node", "bun"},
 		SupportsHooks:    true,
