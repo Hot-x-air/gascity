@@ -375,6 +375,12 @@ func TestShardBalanceReadsTheForkUnitShards(t *testing.T) {
 				t.Errorf("shard balance args %q lack %s", got, bep)
 			}
 		}
+		// Go stops reading flags at the first file name.
+		flagAt := slices.Index(got, "--allow-missing")
+		fileAt := slices.IndexFunc(got, func(a string) bool { return strings.HasSuffix(a, ".json") })
+		if flagAt < 0 || flagAt > fileAt {
+			t.Errorf("shards %q: shard balance args %q want --allow-missing before the first file", shards, got)
+		}
 		if slices.ContainsFunc(got, func(a string) bool { return strings.Contains(a, "unit-*") || a == "" }) {
 			t.Errorf("shards %q: shard balance args %q hold an unmatched glob or an empty argument", shards, got)
 		}

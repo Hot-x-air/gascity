@@ -1626,7 +1626,7 @@ jobs:
           for f in "$dir"/bazel-bep-unit-*-"${{ github.run_attempt }}"/bazel-bep.json; do
             [ -f "$f" ] && shards+=("$f")
           done
-          go run ./scripts/shard-budget.go \
+          go run ./scripts/shard-budget.go --allow-missing \
             "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" ${shards[@]+"${shards[@]}"} \
             "$dir/bazel-bep-acceptance-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-packages-${{ github.run_attempt }}/bazel-bep.json" \
@@ -1634,8 +1634,7 @@ jobs:
             "$dir/bazel-bep-integration-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-split-strict-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-acceptance-realtime-${{ github.run_attempt }}/bazel-bep.json" \
-            "$dir/bazel-bep-integration-packages-realtime-${{ github.run_attempt }}/bazel-bep.json" \
-            --allow-missing >> "$GITHUB_STEP_SUMMARY"
+            "$dir/bazel-bep-integration-packages-realtime-${{ github.run_attempt }}/bazel-bep.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload bazel test cache report
         if: always()
         continue-on-error: true
