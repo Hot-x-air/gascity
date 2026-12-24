@@ -68,8 +68,7 @@ func (f *idListBd) listCalls() []string {
 	return append([]string(nil), f.lists...)
 }
 
-// gc-snsf.247: an ID-set read of closed rows (the ready path's closed-blocker
-// lookup) asks bd list for those IDs only, not the whole closed ledger.
+// gc-snsf.247: an ID-set read of closed rows asks bd list for those IDs only, not the whole closed ledger.
 func TestBdStoreListPushesIDsToBdList(t *testing.T) {
 	fake := &idListBd{closedRows: []string{"gc-a", "gc-b", "gc-other-1", "gc-other-2"}}
 	s := beads.NewBdStore("/city", fake.runner)

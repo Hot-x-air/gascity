@@ -24,10 +24,9 @@ func bdListIDPushdown(ids []string) (string, bool) {
 
 // runBDListWithIDs runs the bd list args, narrowed to ids with --id when they
 // can be pushed. Without it an ID-set read lists every row its other filters
-// match and drops the rest in Go: the ready path's closed-blocker lookup read
-// the whole closed ledger, about 30,000 rows and 30 MB, several times a minute
-// (gc-snsf.247). A bd that refuses --id latches the pushdown off and the read
-// is sent again unnarrowed.
+// match and drops the rest in Go, which for an IncludeClosed read is the whole
+// ledger (gc-snsf.247). A bd that refuses --id latches the pushdown off and the
+// read is sent again unnarrowed.
 func (s *BdStore) runBDListWithIDs(args []string, ids []string) ([]byte, error) {
 	idArg, ok := bdListIDPushdown(ids)
 	if !ok || s.listIDPushdownOff.Load() {
@@ -47,7 +46,7 @@ func (s *BdStore) runBDListWithIDs(args []string, ids []string) ([]byte, error) 
 // pushed: empty, larger than bdListIDPushdownMax, or holding an ID that is not
 // a plain bead ID (isWispQueryableID; bd query treats * in an id as a
 // wildcard). The bd list --id pushdown narrows only the issues leg; without
-// this the same closed-blocker lookup still read every closed wisp
+// this an ID-set read still lists every wisp its other filters match
 // (gc-snsf.247). applyListQuery still filters the rows bd returns by exact ID.
 func bdQueryIDClause(ids []string) (string, bool) {
 	if len(ids) == 0 || len(ids) > bdListIDPushdownMax {
