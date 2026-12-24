@@ -299,6 +299,12 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 	return out, nil
 }
 
+// reasonedBatchCloser is the optional store capability that closes a batch
+// with its reason in one command, without a separate metadata write.
+type reasonedBatchCloser interface {
+	CloseAllWithReason(ids []string, reason string) (int, error)
+}
+
 // CloseRuns closes a batch of tracking beads, stamping close_reason so
 // validation.on-close cities accept the close, then re-verifies that every id is
 // closed — retrying a bounded number of times with a short backoff to tolerate a
@@ -313,10 +319,6 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 // deliberate twin of cmd/gc/order_dispatch.go closeAndVerifyOrderTrackingBeads,
 // which survives for the stale sweep's richer sweep-vocabulary metadata close.
 // Any change to the retry policy MUST land in both.
-type reasonedBatchCloser interface {
-	CloseAllWithReason(ids []string, reason string) (int, error)
-}
-
 func (s *Store) CloseRuns(ctx context.Context, ids []string, reason string) (int, error) {
 	ids = uniqueNonEmptyIDs(ids)
 	if len(ids) == 0 {

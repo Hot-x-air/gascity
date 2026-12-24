@@ -1260,6 +1260,7 @@ go_test(
         "bead_format_test.go",
         "bead_policy_store_cache_stats_test.go",
         "bead_policy_store_cached_list_test.go",
+        "bead_policy_store_reasoned_close_test.go",
         "bead_policy_store_capability_test.go",
         "bead_policy_store_claim_test.go",
         "bead_policy_store_conditional_test.go",

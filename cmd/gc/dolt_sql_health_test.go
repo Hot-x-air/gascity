@@ -573,7 +573,9 @@ esac
 			t.Setenv("GC_DOLT_PASSWORD", "")
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "hq")
+			stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+
+			state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "hq", false)
 			if err != nil {
 				t.Fatalf("managedDoltReadOnlyStateForWithProbe() error = %v", err)
 			}
@@ -616,7 +618,7 @@ esac
 	t.Setenv("GC_DOLT_PASSWORD", "")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "")
+	state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "", false)
 	if err != nil {
 		t.Fatalf("managedDoltReadOnlyStateForWithProbe() error = %v", err)
 	}
@@ -662,6 +664,8 @@ esac
 	t.Setenv("GC_DOLT_PASSWORD", "")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+
 	report, err := managedDoltHealthCheckFor("127.0.0.1", "3311", "root", true, managedDoltHealthTarget{Database: "hq"})
 	if err != nil {
 		t.Fatalf("managedDoltHealthCheckFor() error = %v", err)
@@ -673,4 +677,67 @@ esac
 	if strings.Contains(text, "CREATE TABLE") || strings.Contains(text, "REPLACE INTO") || strings.Contains(text, "WHERE k = 1") {
 		t.Fatalf("health check wrote or read back the probe row despite the read-only variable answer:\n%s", text)
 	}
+}
+
+// stubManagedDoltWriteProbeStamp gives the test its own stamp dir holding a
+// fresh write probe record for port and database.
+func stubManagedDoltWriteProbeStamp(t *testing.T, port, database string) string {
+	t.Helper()
+	dir := t.TempDir()
+	previous := managedDoltWriteProbeStampDir
+	managedDoltWriteProbeStampDir = func() string { return dir }
+	t.Cleanup(func() { managedDoltWriteProbeStampDir = previous })
+	stamp := managedDoltWriteProbeStamp("127.0.0.1", port, database)
+	identity, _ := managedDoltWriteProbeDue(stamp, port)
+	recordManagedDoltWriteProbe(stamp, identity)
+	return stamp
+}
+
+// @@read_only can be 0 while storage refuses writes. The write probe must say
+// so at the first check, when the last probe is old, after a server restart and
+// whenever recovery asks, and must keep saying so.
+func TestManagedDoltReadOnlyStateWriteProbeCatchesStorageReadOnly(t *testing.T) {
+	binDir := t.TempDir()
+	invocationFile := filepath.Join(t.TempDir(), "dolt-invocation.txt")
+	writeFakeDoltSQLBinary(t, binDir, invocationFile, `#!/bin/sh
+case "$*" in
+  *"SELECT @@read_only AS ro"*)
+    printf 'ro\n0\n'
+    ;;
+  *"CREATE TABLE IF NOT EXISTS"*)
+    echo "cannot update manifest: database is read only" >&2
+    exit 1
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`)
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	check := func(name string, force bool, wantState string, wantWrite bool) {
+		t.Helper()
+		state, wrote, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "hq", force)
+		if err != nil || state != wantState || wrote != wantWrite {
+			t.Fatalf("%s: state=%q wrote=%v err=%v, want %q %v", name, state, wrote, err, wantState, wantWrite)
+		}
+	}
+
+	stamp := stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	check("recent probe", false, "false", false)
+
+	old := time.Now().Add(-managedDoltWriteProbeInterval - time.Minute)
+	if err := os.Chtimes(stamp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	check("old probe", false, "true", true)
+	check("after a failed probe", false, "true", true)
+
+	stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	check("recovery", true, "true", true)
+
+	stamp = stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	recordManagedDoltWriteProbe(stamp, "1 earlier-server")
+	check("restarted server", false, "true", true)
 }

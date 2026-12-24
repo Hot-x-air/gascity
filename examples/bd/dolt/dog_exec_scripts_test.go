@@ -595,6 +595,12 @@ if [ "$mode" = "writer_race_with_mixed_same_count_hash_drift_diff_fails" ]; then
   mode="writer_race_with_mixed_same_count_hash_drift"
   mixed_notes_diff_nonadditive=1
 fi
+if [ "${1:-}" = backup ]; then
+  printf 'db= query=%%s\n' "$*" >> "$log"
+  [ "${GC_FAKE_DOLT_BACKUP_MODE:-}" != restore_failure ] || exit 1
+  mkdir -p "$4"
+  exit 0
+fi
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
 state_file="${GC_FAKE_DOLT_STATE_FILE:-}"
 hash_state_file="${GC_FAKE_DOLT_HASH_STATE_FILE:-}"
@@ -618,6 +624,48 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf 'db=%%s query=%%s\n' "$db" "$query" >> "$log"
+# The verified backup: sync, the offline restore check, and the guard's
+# custom data ref probe.
+case "$query" in
+  *"DOLT_BACKUP('sync-url', 'file://"*)
+    if [ "${GC_FAKE_DOLT_BACKUP_MODE:-}" = sync_failure ]; then
+      printf 'backup unavailable\n' >&2
+      exit 1
+    fi
+    backup_dir=${query#*file://}
+    printf 'manifest\n' > "${backup_dir%%%%\'*}/manifest"
+    exit 0
+    ;;
+  "SELECT HASHOF("*)
+    if [ -z "$db" ] && [ "${PWD##*/}" = restored ]; then
+      printf 'HASHOF\nbackupcommit\n'
+      exit 0
+    fi
+    ;;
+  *"commit_hash = 'backupcommit'"*)
+    printf '+---+\n| c |\n+---+\n| %%s |\n+---+\n' "${GC_FAKE_DOLT_BACKUP_HEAD_IN_LOG:-1}"
+    exit 0
+    ;;
+  *"SELECT hash FROM dolt_branches WHERE name = '__gc_compact_preflight_"*)
+    exit 0
+    ;;
+  *"FROM dolt_remotes WHERE LOWER(CAST(params"*)
+    printf '+---+\n| c |\n+---+\n| %%s |\n+---+\n' "${GC_FAKE_DOLT_CUSTOM_DATA_REFS:-0}"
+    exit 0
+    ;;
+esac
+if [ -n "${GC_FAKE_DOLT_REMOTE2_URL:-}" ]; then
+  case "$query" in
+    *"SELECT COUNT(*) FROM dolt_remotes"*)
+      printf '+---+\n| c |\n+---+\n| 2 |\n+---+\n'
+      exit 0
+      ;;
+    *"SELECT name, url FROM dolt_remotes ORDER BY name"*)
+      printf '+--+--+\n| name | url |\n+--+--+\n| origin | %%s |\n| second | %%s |\n+--+--+\n' "$GC_FAKE_DOLT_REMOTE_URL" "$GC_FAKE_DOLT_REMOTE2_URL"
+      exit 0
+      ;;
+  esac
+fi
 # Live-database faults. A file <live_fault_dir>/after-<gc|flatten>-<db> holding
 # vanish, unserved, or transient:<n> fires once, after the next DOLT_GC or
 # flatten DOLT_RESET on <db> finishes, whatever its exit status: vanish removes
@@ -770,6 +818,19 @@ case "$query" in
     if [ -n "${GC_FAKE_DOLT_PROBE_FAIL:-}" ]; then
       printf 'processlist unavailable\n' >&2
       exit 59
+    fi
+    # GC_FAKE_DOLT_BUSY_PROBES: one writer is active for that many probes,
+    # then goes quiet.
+    if [ -n "${GC_FAKE_DOLT_BUSY_PROBES:-}" ]; then
+      probes_file="$state_file.busy-probes"
+      probes=$(($(cat "$probes_file" 2>/dev/null || echo 0) + 1))
+      echo "$probes" > "$probes_file"
+      if [ "$probes" -le "$GC_FAKE_DOLT_BUSY_PROBES" ]; then
+        printf '+---+\n| c |\n+---+\n| 1 |\n+---+\n'
+      else
+        printf '+---+\n| c |\n+---+\n| 0 |\n+---+\n'
+      fi
+      exit 0
     fi
     live_count=0
     case "$query" in
@@ -974,7 +1035,11 @@ case "$query" in
         print_remote_rows backup "file:///data/backup/beads" mirror "https://mirror.test/beads" origin "https://example.test/beads"
         ;;
       *)
-        print_remote_rows
+        if [ -n "${GC_FAKE_DOLT_REMOTE_URL:-}" ]; then
+          print_remote_rows origin "$GC_FAKE_DOLT_REMOTE_URL"
+        else
+          print_remote_rows
+        fi
         ;;
     esac
     exit 0
@@ -1641,7 +1706,8 @@ case "$query" in
     exit 0
     ;;
   *"DOLT_RESET"*)
-    if [[ "$query" == *"--hard"* ]]; then
+    # A reset without a commit is a restore of the pre-flatten head.
+    if [[ "$query" != *"DOLT_COMMIT"* ]]; then
       set_head headcommit
       exit 0
     fi
@@ -4315,7 +4381,7 @@ func TestCompactScriptRestoresHeadWhenFlattenCommitFails(t *testing.T) {
 		t.Fatalf("read dolt log: %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "DOLT_RESET('--hard', 'headcommit')") {
+	if !strings.Contains(log, "DOLT_RESET('--soft', 'headcommit')") {
 		t.Fatalf("flatten failure did not restore original HEAD:\n%s", log)
 	}
 	if strings.Contains(log, "DOLT_GC") {
@@ -4347,8 +4413,8 @@ func TestCompactScriptRefusesToRestoreOverExternalHeadAdvance(t *testing.T) {
 		t.Fatalf("read dolt log: %v", err)
 	}
 	log := string(logData)
-	if strings.Contains(log, "DOLT_RESET('--hard', 'headcommit')") {
-		t.Fatalf("flatten failure must not hard-reset over external writer HEAD:\n%s", log)
+	if strings.Contains(log, "DOLT_RESET('--soft', 'headcommit')") {
+		t.Fatalf("flatten failure must not reset over external writer HEAD:\n%s", log)
 	}
 	if strings.Contains(log, "DOLT_GC") {
 		t.Fatalf("flatten failure must not run full GC:\n%s", log)

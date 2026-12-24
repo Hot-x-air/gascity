@@ -120,6 +120,8 @@ go_test(
         "compact_real_dolt_wiring_test.go",
         "compact_rig_endpoint_real_dolt_test.go",
         "compact_rig_endpoint_test.go",
+        "compact_safety_real_dolt_test.go",
+        "compact_safety_test.go",
         "docs_recovery_bd_flags_test.go",
         "doctor_test.go",
         "dog_exec_scripts_test.go",

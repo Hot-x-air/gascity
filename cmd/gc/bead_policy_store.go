@@ -205,6 +205,18 @@ func (s *beadPolicyStore) DeleteBatch(ids []string) error {
 	return deleter.DeleteBatch(ids)
 }
 
+// CloseAllWithReason preserves the wrapped store's one-command reasoned batch
+// close, which order-run closes use to skip a metadata write per batch. An
+// inner store without it gets the same result through CloseAll.
+func (s *beadPolicyStore) CloseAllWithReason(ids []string, reason string) (int, error) {
+	if closer, ok := beads.As[interface {
+		CloseAllWithReason(ids []string, reason string) (int, error)
+	}](s.Store); ok {
+		return closer.CloseAllWithReason(ids, reason)
+	}
+	return s.CloseAll(ids, map[string]string{"close_reason": reason})
+}
+
 // WaitForParentProjection preserves the wrapped store's optional projection
 // wait. An inner store without that capability keeps the existing no-wait
 // behavior. beadPolicyGraphStore inherits this method through its embedding.

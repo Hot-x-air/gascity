@@ -62,13 +62,14 @@ author: every commit after the watermark is squashed, whichever city wrote it.
   `mol-dog-compactor` order, or disable the order. See "Shared and non-local
   databases" in `docs/troubleshooting/dolt-bloat-recovery.md` (#7896).
 
-- **Databases with a remote are never flattened** unless the remote is a
-  git-backed Dolt remote with no `refs/dolt/data` ref: that remote carries no
-  Dolt history to share, so compact flattens locally and skips the remote fetch
-  and push. Any configured Dolt remote that may share history (a team remote,
-  bd's `refs/dolt/data`, a federated city, or a remote whose emptiness cannot
-  be verified) still gets a bare `CALL DOLT_GC('--archive-level=0')` instead of
-  flatten. `.no-sync`, `--skip-fetch`, and `--dry-run` do not bypass this.
+- **Databases with a remote are never flattened** unless every configured
+  remote is a git-backed Dolt remote with no `refs/dolt/data` ref and no custom
+  data ref (`dolt remote add --ref`), and no deferred GC or push marker exists.
+  Such a remote carries no Dolt history to share, so compact flattens locally
+  and skips the remote fetch and push. One remote that holds data, or whose
+  emptiness cannot be verified, keeps the guard: the database gets a bare
+  `CALL DOLT_GC('--archive-level=0')` instead of flatten. `.no-sync`,
+  `--skip-fetch`, and `--dry-run` do not bypass this.
   - A pending-GC marker left by an earlier flatten still gets its local
     `DOLT_GC('--full', '--archive-level=0')`. The deferred push is dropped, and
     the log says so.
@@ -220,6 +221,28 @@ their defaults; an invalid value exits 2 before compact takes its lock.
 The check is a point in time, not a lock: a session can start writing between
 the probe and the GC that follows. Nothing closes that window. The retry poll
 lowers the odds; it does not eliminate the gap.
+
+A session inside an open transaction shows `Sleep` between statements, so it
+counts as idle. That is safe under Dolt's default session-aware GC, which this
+gate depends on; do not run the server in the `kill_connections` GC mode. One
+quiet sample is enough to proceed: the check does not wait for a quiet period.
+
+## Backup and restore on failure
+
+Before a database's first flatten, compact syncs a full Dolt backup to
+`$GC_CITY_PATH/.gc/dolt-compact-backups/<database>/<timestamp>.<id>`
+(`GC_DOLT_COMPACT_BACKUP_DIR` changes the root), restores it into a scratch
+directory and checks that the restored head is a commit the database has. If
+any step fails, or the disk cannot hold two copies of the database above the
+floor, the database is not flattened and the run fails. The backup is never
+synced again, so it keeps the unflattened history. Compact never deletes it;
+remove it by hand once you no longer want it.
+
+A flatten that fails, is interrupted or does not pass verification moves HEAD
+back to where it was with `DOLT_RESET('--soft', ...)`, which leaves the working
+set alone. The quarantine marker records `restored_head`; the drift proof that
+can clear a marker then compares against the flatten commit. If a writer committed on top of the flatten commit, HEAD stays
+and the marker asks for manual repair.
 
 ## Live-database gate
 

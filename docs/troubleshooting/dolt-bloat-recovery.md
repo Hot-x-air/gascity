@@ -231,8 +231,10 @@ cities write to needs extra care. See
 
 ### Databases with remotes
 
-A database with **any** configured Dolt remote is never flattened by the
-scheduled compactor. The remote can be a team remote you cloned from, bd's
+A database with a configured Dolt remote that may hold history is never
+flattened by the scheduled compactor. The one exception is a database whose
+every remote is a git remote with no `refs/dolt/data` and no custom data ref,
+with no deferred marker left over. A remote that may hold history can be a team remote you cloned from, bd's
 `refs/dolt/data` sync remote, a federated city, or a DoltHub mirror.
 Flattening rewrites history, so the result would have to be force-pushed over
 every other clone. Instead, compact logs:
