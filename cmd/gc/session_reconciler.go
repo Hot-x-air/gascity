@@ -332,6 +332,13 @@ func abandonConfigDriftStopPendingOnClaim(store beads.Store, sp runtime.Provider
 // the seat would strand it. A claim whose release failed reads the same, and
 // the seat keeps it.
 //
+// The claims are read under the names the ack itself answers for
+// (releaseScopeOwn). One held under the seat's stable alias alone is left by
+// the ack without a word (TestDrainAckReleaseKeepsItsIdentitySet), so it may be
+// older than the ack and says nothing here. Stopping the seat does not strand
+// it: the alias outlives the incarnation, and the awake set wakes its next one
+// for the claim.
+//
 // Only the seat's own ack for this incarnation qualifies: its source is the
 // agent and its requester token is this row's (classifyAgentDrainAckBinding).
 // An outstanding drain request, on the runtime or in the tracker, is somebody
@@ -354,7 +361,7 @@ func agentDrainAckSupersededByClaim(sw *SeatWork, info sessionpkg.Info, dops dra
 		return false
 	}
 	cfg := sw.Legs().cfg
-	scope := releaseScope(info, cfg)
+	scope := releaseScopeOwnOfInfo(info)
 	claims, err := sw.fresh(scope).match(seatWorkQuery{scope: scope, statuses: startedOnly, keep: notOwnDrainStep}, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: checking for a claim newer than the drain-ack of %s: %v\n", name, err) //nolint:errcheck

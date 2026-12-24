@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -251,4 +252,32 @@ func TestAgentDrainAck_FailedClear(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAgentDrainAck_StableAliasClaimSaysNothing: the ack neither refuses over
+// nor releases a claim held under the seat's stable alias, so such a claim can
+// be older than the ack and must not cancel it.
+func TestAgentDrainAck_StableAliasClaimSaysNothing(t *testing.T) {
+	const alias = "furiosa"
+	env, session := ackedSeat(t, true)
+	if err := env.store.SetMetadata(session.ID, "alias", alias); err != nil {
+		t.Fatal(err)
+	}
+	env.assignBead(t, beads.Bead{
+		Title: "older than the ack", Type: "task", Assignee: alias,
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	}, "in_progress")
+	row, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held := releaseDrainAckClaims(testWorkLegs("", env.cfg, env.store, nil), row, true, time.Minute, &env.stderr); len(held) != 0 {
+		t.Fatalf("the ack was refused over %v", held)
+	}
+	left, err := env.store.List(beads.ListQuery{Assignee: alias, Status: "in_progress"})
+	if err != nil || len(left) != 1 {
+		t.Fatalf("claims the ack left under the alias = %d (%v), want 1", len(left), err)
+	}
+	env.tickAcked(row)
+	assertAckedSeat(t, env, session.ID, false)
 }
