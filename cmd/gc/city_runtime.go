@@ -173,6 +173,14 @@ type CityRuntime struct {
 	orderRescanLast         time.Time
 	trace                   *sessionReconcilerTraceManager
 
+	// workflowInputSweepPos resumes the workflow input sweep after the last
+	// root checked when a pass hits its budget; only the sweep goroutine reads
+	// or writes it (workflow_input_sweep.go).
+	workflowInputSweepPos workflowInputSweepPos
+	// workflowInputSweepNoticed records oversized roots already reported once,
+	// mapped to the scope name that reported them.
+	workflowInputSweepNoticed map[string]string
+
 	// routeRecovery is the route-repair lane: an event-fed delta pass in the
 	// tick and a cadenced authoritative scan behind it. Created on first use so
 	// a directly-constructed runtime needs no wiring.
@@ -5518,7 +5526,7 @@ func (cr *CityRuntime) shutdown() {
 // bounded parallel) decides, and a probe that fails keeps the name (unknown
 // is not absent; the stop reports it as unknown). That holds only where the
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
-// one that does not (ssh, herdr), or an exec pack that is not v2-ready
+// one that does not, or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
 // probe reads as not running, and the row is passed over like a stopped
 // one. A session recorded creating is skipped: it is its start's to finish

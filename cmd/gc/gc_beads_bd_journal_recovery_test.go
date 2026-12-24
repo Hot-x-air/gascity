@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
@@ -2058,6 +2059,54 @@ func TestJournalRecoveryManualStepsNameTheJSONLArchive(t *testing.T) {
 				t.Fatalf("output missing %q:\n%s", want, out)
 			}
 		})
+	}
+}
+
+// TestJournalRecoveryManualStepsNameAnInstalledGuide pins that the recovery
+// guide the manual steps point at exists where the script runs from: the
+// bundled-pack cache the binary writes, not this source tree (gc-95t9qh).
+func TestJournalRecoveryManualStepsNameAnInstalledGuide(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available; skipping shell-function test")
+	}
+	cache := t.TempDir()
+	if err := builtinpacks.MaterializeSyntheticRepo(cache, builtinpacks.Repository, strings.Repeat("a", 40)); err != nil {
+		t.Fatalf("materialize bundled packs: %v", err)
+	}
+	installed := filepath.Join(cache, "examples", "bd", "assets", "scripts", "gc-beads-bd.sh")
+	if _, err := os.Stat(installed); err != nil {
+		t.Fatalf("installed script: %v", err)
+	}
+	env := setupJournalRecoveryEnv(t)
+	env.addDatabase(t, "prod", true, `{"head":"refs/heads/main"}`)
+	export := filepath.Join(env.cityDir, ".gc", "runtime", "packs", "core", "jsonl-archive", "prod", "issues.jsonl")
+	if err := os.MkdirAll(filepath.Dir(export), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(export, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := env.command(journalRecoveryHarness(t, false))
+	cmd.Args = append(cmd.Args, installed) // $0 of the harness
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recovery must fail closed without a usable backup\n%s", out)
+	}
+	match := regexp.MustCompile(`Step 4b of (.+)\)`).FindSubmatch(out)
+	if match == nil {
+		t.Fatalf("output names no recovery guide:\n%s", out)
+	}
+	guide := string(match[1])
+	if !filepath.IsAbs(guide) {
+		t.Fatalf("recovery guide path %q is not absolute", guide)
+	}
+	text, err := os.ReadFile(guide)
+	if err != nil {
+		t.Fatalf("printed recovery guide does not open: %v\n%s", err, out)
+	}
+	if !bytes.Contains(text, []byte("Step 4b")) {
+		t.Fatalf("%s has no Step 4b", guide)
 	}
 }
 

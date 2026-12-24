@@ -5,6 +5,7 @@ module(
     version = "0.0.0",
 )
 
+bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_go", version = "0.63.0")
 
 # nogo honors //nolint directives through ast.CommentMap ranges, which differ
@@ -95,7 +96,6 @@ deb_sysroot(
         "usr/sbin",
         "usr/share",
         "usr/lib/x86_64-linux-gnu/gconv",
-        "usr/lib/x86_64-linux-gnu/libicu*.a",
         "usr/lib/x86_64-linux-gnu/libicuio.*",
         "usr/lib/x86_64-linux-gnu/libicutest.*",
         "usr/lib/x86_64-linux-gnu/libicutu.*",
@@ -155,6 +155,23 @@ llvm_dist(
     # 1.94 GB, and no single-threaded xz pass on every cold runner.
     sha256 = "de6147773999137b70ef3d7bd8ecb1e5b91f2a161d02fd09aec591b84516bec5",
     sliced = True,
+    # lld loads libxml2.so.2, which loads liblzma.so.5 and ICU 74 (the release
+    # was built on Ubuntu 24.04). Newer hosts (Ubuntu 26.04 runners, Arch and
+    # CachyOS) ship libxml2.so.16 and a newer ICU, so these come pinned from
+    # the same Ubuntu 24.04 archive as the sysroot; libc, libstdc++ and zlib,
+    # which clang loads as well, still come from the host.
+    ld_runtime_libs = [
+        "libicudata.so.74",
+        "libicuuc.so.74",
+        "liblzma.so.5",
+        "libxml2.so.2",
+    ],
+    ld_runtime_packages = {
+        "pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb": "c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8",
+        "pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3.9_amd64.deb": "6e578bc383096718c9eea8a76a3edfacfea06e525e1aa7a187ee41906436d94e",
+        "pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1ubuntu0.3_amd64.deb": "d2eabd41ca77d2c2dd9d5d4ef478cccb64ffde6279c47cf4699a857d46785a52",
+    },
+    ld_runtime_urls = NOBLE_DEB_URLS,
     stub_tools = [
         "clang-format",
         "clang-tidy",
@@ -203,6 +220,13 @@ llvm.sysroot(
     label = "@cc_sysroot_noble_amd64//:sysroot",
     targets = ["linux-x86_64"],
 )
+
+# lld and the pinned libraries bin/ld.lld runs it with (llvm_dist above).
+llvm.extra_linker_files(
+    name = "llvm_toolchain",
+    label = "@llvm_dist_linux_x86_64//:ld_runtime",
+    targets = ["linux-x86_64"],
+)
 use_repo(llvm, "llvm_toolchain")
 
 register_toolchains("@llvm_toolchain//:all")
@@ -212,7 +236,7 @@ register_toolchains("@llvm_toolchain//:all")
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.download(
     name = "go_sdk",
-    version = "1.27.4",
+    version = "1.27.5",
 )
 use_repo(go_sdk, "go_sdk")
 
@@ -263,9 +287,32 @@ go_deps.module_override(
     patches = ["//third_party/patches:dolt_go_serial.patch"],
     path = "github.com/dolthub/dolt/go",
 )
+
+# go-icu-regex links ICU 74 statically from the sysroot's libicu-dev archives
+# on linux_amd64, so Bazel-built binaries need no host ICU and no runfiles:
+# they start on hosts with a newer ICU, and a copy of the binary (testscript
+# copies test binaries out of their runfiles) starts too. //third_party/icu
+# runs such a copy.
 go_deps.module_override(
     patch_strip = 1,
-    patches = ["//third_party/patches:beads_migrations.patch"],
+    patches = ["//third_party/patches:go_icu_regex_static.patch"],
+    path = "github.com/dolthub/go-icu-regex",
+)
+go_deps.module_override(
+    patch_strip = 1,
+    patches = [
+        "//third_party/patches:beads_migrations.patch",
+        "//third_party/patches:beads_pure.patch",
+    ],
+    path = "github.com/steveyegge/beads",
+)
+
+# beads v1.4.0 ships its own Bazel BUILD files, which load @gazelle and other
+# apparent repo names not visible from go_deps extension repositories. Discard
+# them and let gazelle generate plain go_library rules, as for earlier beads.
+# go_repository cleans, regenerates, then applies the patches above.
+go_deps.gazelle_override(
+    build_file_generation = "clean",
     path = "github.com/steveyegge/beads",
 )
 
@@ -341,6 +388,21 @@ go_deps.module(
     path = "github.com/perimeterx/marshmallow",
     sum = "h1:a2LALqQ1BlHM8PZblsDdidgv1mWi1DgC2UmX50IvK2s=",
     version = "v1.1.5",
+)
+
+# marshmallow's requirements absent from gc's go.mod since beads v1.4.0 moved
+# go-openapi/swag past the release that pulled them in.
+go_deps.module(
+    indirect = True,
+    path = "github.com/mailru/easyjson",
+    sum = "h1:UGYAvKxe3sBsEDzO8ZeWOSlIQfWFlxbzLZe7hwFURr0=",
+    version = "v0.7.7",
+)
+go_deps.module(
+    indirect = True,
+    path = "github.com/josharian/intern",
+    sum = "h1:vlS4z54oSdjm0bgjRigI+G1HpF+tI+9rE5LLzOg8HmY=",
+    version = "v1.0.0",
 )
 go_deps.module(
     indirect = True,
@@ -421,21 +483,15 @@ use_repo(go_deps, "com_github_microsoft_go_winio")
 # and install-dolt-archive.sh; shas are release-pinned.
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+# deps.env BD_VERSION and BD_CURRENT_VERSION (v1.4.0): the "current" cell of
+# the bd CLI contract and the bd the integration and acceptance targets put
+# first on PATH. This bd is older than the beads gc links: go.mod replaces it
+# with v1.4.3 of Hot-x-air/beads, which has no release. Their migrations are
+# identical (internal/beads TestPinnedBeadsMigrationsMatchCLIPin).
 http_archive(
-    name = "bd_bin_v1_3_4",
-    urls = ["https://github.com/gastownhall/beads/releases/download/v1.3.4/beads_1.3.4_linux_amd64.tar.gz"],
-    sha256 = "175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a",
-    build_file_content = """
-exports_files(["bd"])
-""",
-)
-
-# deps.env BD_PREV_VERSION, the minimum-supported bd: the "previous" cell of
-# the bd CLI contract (//test/acceptance:bd_cli_contract_prev_test).
-http_archive(
-    name = "bd_bin_v1_3_0",
-    urls = ["https://github.com/gastownhall/beads/releases/download/v1.3.0/beads_1.3.0_linux_amd64.tar.gz"],
-    sha256 = "2f92b904ecf35b607e44dc5c39229173af69c54f1183e8d709f1773540cdcf3b",
+    name = "bd_bin_v1_4_0",
+    urls = ["https://github.com/gastownhall/beads/releases/download/v1.4.0/beads_1.4.0_linux_amd64.tar.gz"],
+    sha256 = "aa15ed0645ad56ccccfb152d636c88877a3b8715c5c0c4a517da72dab0b81c5d",
     build_file_content = """
 exports_files(["bd"])
 """,
