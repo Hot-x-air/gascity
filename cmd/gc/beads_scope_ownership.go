@@ -516,7 +516,7 @@ func providerOwnedLifecycleScopeRoots(cityPath, op string) ([]string, error) {
 			return nil, cfgErr
 		}
 		// A suspended rig or city is left cold: start and health would
-		// restart its proxy and Dolt. Retiring ops above still visit it.
+		// restart its proxy and Dolt.
 		return withoutSuspendedScopes(roots, suspendedBeadsScopes(cityPath, cfg)), nil
 	}
 	journal, exists, err := loadProviderScopeOwnershipJournal(cityPath)
@@ -524,7 +524,7 @@ func providerOwnedLifecycleScopeRoots(cityPath, op string) ([]string, error) {
 		return nil, err
 	}
 	if !exists {
-		return roots, nil
+		return withoutColdSuspendedScopes(cityPath, cfg, roots), nil
 	}
 	// Every journaled scope, whatever its key. A `rig:`-keyed record is
 	// normally covered by cfg.Rigs above, but cfg.Rigs is empty whenever
@@ -540,7 +540,7 @@ func providerOwnedLifecycleScopeRoots(cityPath, op string) ([]string, error) {
 	for _, root := range journaled {
 		add(root)
 	}
-	return roots, nil
+	return withoutColdSuspendedScopes(cityPath, cfg, roots), nil
 }
 
 // withoutSuspendedScopes drops the scope roots that belong to a suspended rig
@@ -551,6 +551,34 @@ func withoutSuspendedScopes(roots []string, suspended beadsScopeSuspension) []st
 		if !suspended.Suspended(root) {
 			kept = append(kept, root)
 		}
+	}
+	return kept
+}
+
+// withoutColdSuspendedScopes drops a suspended rig or city whose bd-owned
+// proxied pair is already down from a retiring operation's fan-out. A stop
+// sweep must still reach a suspended scope whose pair is running (a leaked
+// pair is this city's to retire), but a cold suspended scope gets no bd call
+// at all: `bd dolt stop` on it is only a needless touch of the scope
+// suspension holds cold. A scope that is not proxied has no pair to observe
+// without a bd call, so it stays in the list.
+func withoutColdSuspendedScopes(cityPath string, cfg *config.City, roots []string) []string {
+	if cfg == nil {
+		return roots
+	}
+	suspended := suspendedBeadsScopes(cityPath, cfg)
+	if !suspended.City() && len(suspended.rigs) == 0 {
+		return roots
+	}
+	kept := roots[:0]
+	for _, root := range roots {
+		if suspended.Suspended(root) {
+			proxied, live := suspendedScopePair(root)
+			if proxied && !live {
+				continue
+			}
+		}
+		kept = append(kept, root)
 	}
 	return kept
 }

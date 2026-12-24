@@ -84,6 +84,11 @@ const (
 
 var hookClaimMutationTimeout = 10 * time.Second
 
+// hookClaimClock is the clock a `gc hook --claim` invocation reads its claim
+// window from: the start it stamps (cmdHookWithOptions) and the default
+// hookClaimOps.Now. A seam so tests can stall the invocation on a fake clock.
+var hookClaimClock = time.Now
+
 // hookClaimWindowDefault bounds how long after a `gc hook --claim` invocation
 // began a claim mutation may still run. Past it, the turn that invoked the
 // command is assumed gone and the claim would be born into nothing.
@@ -115,7 +120,8 @@ var hookClaimMutationTimeout = 10 * time.Second
 // than whatever sliver of the window the read left, so a found bead is always
 // claimable; the straddle unwind fires only past window + that reserve.
 //
-// The read deadline (hookClaimReadBudget, 10 s) binds first: no read runs and
+// The read deadline (hookClaimReadBudget, 10 s unless GC_HOOK_CLAIM_READ_BUDGET
+// sets it) binds first: no read runs and
 // no write starts past it, whatever the window says, so the window refuses a
 // claim on its own only when GC_HOOK_CLAIM_WINDOW sets it below the read
 // budget.
@@ -267,8 +273,9 @@ type hookClaimOps struct {
 	DrainPending hookDrainPendingFunc
 	// InputVerdict resolves a candidate to its workflow root and reports the
 	// state of that root's input convoy: pending, complete (tracked work
-	// terminal or handed off), or purged (proven absent by the prover it is
-	// handed). RetireWorkflow retires a root it reports complete or purged.
+	// terminal, settled by the root's input-settlement rule, or handed off), or
+	// purged (proven absent by the prover it is handed). RetireWorkflow retires
+	// a root it reports complete or purged.
 	InputVerdict hookInputVerdictFunc
 	// InputVerdicts is InputVerdict for many candidates in one pass, with its
 	// store reads batched (gc-snsf.238). The default is set only beside the
@@ -355,9 +362,10 @@ type hookClaimOps struct {
 	// InvokedAt is when this `gc hook --claim` invocation began, and ClaimWindow
 	// is how long after it a claim mutation may still run. Together they are the
 	// turn-binding fence: a claim reaching a CAS past InvokedAt+ClaimWindow has
-	// outlived the turn that asked for it. applyDefaults fills both, once per
-	// invocation, so every federated leg shares ONE window rather than getting a
-	// fresh one each time the loop copies the ops.
+	// outlived the turn that asked for it. `gc hook --claim` stamps InvokedAt when
+	// the command starts (hookCity.claimOps); applyDefaults fills whichever is
+	// still zero, once per invocation, so every federated leg shares ONE window
+	// rather than getting a fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
 	// AbandonReads stops the reads this invocation started under its read
@@ -649,8 +657,8 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	}
 
 	// Retire, before any tier looks at them, the candidates whose workflow has
-	// nothing left to do because its input convoy work is already terminal or
-	// no longer exists anywhere.
+	// nothing left to do because its input convoy work is already settled or no
+	// longer exists anywhere.
 	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
 	if len(candidates) == 0 {
 		return hookClaimResult{}
@@ -810,7 +818,7 @@ func (ops *hookClaimOps) applyDefaults() {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
 	}
 	if ops.Now == nil {
-		ops.Now = time.Now
+		ops.Now = hookClaimClock
 	}
 	if ops.Sleep == nil {
 		ops.Sleep = time.Sleep
@@ -953,7 +961,38 @@ func (ops *hookClaimOps) claimMutationContext() (context.Context, context.Cancel
 // claim, an adoption, a retirement) may start. A read still running then is
 // abandoned (a work query is stopped, gc-snsf.267) and the claim answers
 // reason deadline with no claim, so its caller runs it again (gc-snsf.245).
-var hookClaimReadBudget = 10 * time.Second
+//
+// The default fits the 15 s provider-callback caller (gc-snsf.238), but a
+// city whose work query takes longer than it answers deadline on every claim:
+// on the cachyos city (2026-12-19) one store's default query took about 8 s
+// and the claim searched two, so every reviewer seat drained without claiming
+// and the pool churned for hours. GC_HOOK_CLAIM_READ_BUDGET sets it for such a
+// city (resolveHookClaimReadBudget); its callers' own timeouts must exceed the
+// budget plus hookClaimWriteCap, or they kill the claim before it answers.
+var hookClaimReadBudget = resolveHookClaimReadBudget()
+
+// hookClaimReadBudgetDefault is hookClaimReadBudget with no override.
+const hookClaimReadBudgetDefault = 10 * time.Second
+
+// resolveHookClaimReadBudget returns the claim read budget, honoring the
+// GC_HOOK_CLAIM_READ_BUDGET operator override (a Go duration). An
+// unparseable or non-positive override falls back to the default, and an
+// override above hookWorkQueryTimeout is held to it: the work query cannot
+// run longer than that anyway.
+func resolveHookClaimReadBudget() time.Duration {
+	v := strings.TrimSpace(os.Getenv("GC_HOOK_CLAIM_READ_BUDGET"))
+	if v == "" {
+		return hookClaimReadBudgetDefault
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return hookClaimReadBudgetDefault
+	}
+	if d > hookWorkQueryTimeout {
+		return hookWorkQueryTimeout
+	}
+	return d
+}
 
 // hookClaimWriteCap caps a write on the claim path. A write that starts
 // before the read deadline gets the whole cap, so it is never cut off by the
@@ -963,10 +1002,12 @@ var hookClaimWriteCap = 5 * time.Second
 
 // hookClaimAnswerBudget is how long after it starts `gc hook --claim` has
 // printed its result: the read budget, then one write's cap. It must fit the
-// shortest caller timeout in the city, the 15 s a provider hook callback gets
-// (defaultHookRunTimeout). A caller that kills the command first gets no JSON
-// at all, and the seat drains without claiming even when work was there
-// (gc-snsf.238).
+// timeout of the direct agent turn that runs the claim (provider callback
+// lanes are refused before any read, so their 15 s defaultHookRunTimeout never
+// wraps a claim). With the default budget it fits 15 s; a city that raises
+// GC_HOOK_CLAIM_READ_BUDGET must keep its seats' tool timeouts above this. A
+// caller that kills the command first gets no JSON at all, and the seat drains
+// without claiming even when work was there (gc-snsf.238).
 func hookClaimAnswerBudget() time.Duration {
 	return hookClaimReadBudget + hookClaimWriteCap
 }
@@ -2508,8 +2549,9 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 
 // retireDoneWorkflowCandidates drops every candidate this session would serve
 // (an adoptable/ready assignment of its own, or a claimable routed row) whose
-// workflow's input convoy work is already terminal, closing that workflow so
-// the pool stops re-dispatching it. A workflow poured for a bead that is
+// workflow's input convoy work is already settled (terminal, handed off, or
+// settled in place by a configured settled stage), closing that workflow so the pool stops
+// re-dispatching it. A workflow poured for a bead that is
 // already closed — merged and closed by a refinery after the pour, or slung
 // twice — otherwise loops forever: the worker finds nothing to do, drain-acks
 // while still holding its step, the reconciler wakes the same seat (holding
@@ -2622,7 +2664,7 @@ func hookRetireScanContext(ops hookClaimOps) (context.Context, context.CancelFun
 }
 
 // hookRetireCheckedWorkflow acts on one root's input check and reports whether
-// it retired the workflow: when the input convoy work is already terminal, or
+// it retired the workflow: when the input convoy work is already settled, or
 // proven to exist in no store, the root and its open steps are closed (as
 // skipped, or as a hard failure for purged input). Lookup and close failures,
 // and an absence proof that could not finish (a store that could hold the
@@ -2652,10 +2694,10 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 	switch verdict.State {
 	case workflowInputComplete:
 		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
-			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already terminal: %v\n", verdict.RootID, err) //nolint:errcheck
+			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already settled: %v\n", verdict.RootID, err) //nolint:errcheck
 			return false
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already terminal or handed off to another lane; root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured settled stage, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
 		return true
 	default:
 		missing := strings.Join(verdict.MissingIDs, ", ")
@@ -2671,13 +2713,17 @@ func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts 
 // workflowInputDone resolves candidate to its workflow root (through
 // gc.root_bead_id, or itself when it is a root that carries
 // gc.input_convoy_id) and reports the state of the root's input convoy. The
-// input is complete when every member the convoy tracks is terminal, or
-// non-terminal but handed off to an assignee outside identityCandidates (no
-// longer ours to wait on); a member that is still unassigned, or still
-// assigned to one of identityCandidates, keeps it pending. A root with no
-// input convoy, or a convoy with no resolvable members, is never complete. For
-// a live graph.v2 root, input that prove proves absent — the convoy itself, or
-// every member it tracks — is purged.
+// input is complete when every member the convoy tracks is terminal, has left
+// the lane declared by the root's settlement metadata (an unassigned member
+// whose metadata[key] equals value), or is non-terminal but handed off to an
+// assignee outside identityCandidates (no longer ours to wait on); a member
+// that is still waiting unassigned, or still assigned to one of
+// identityCandidates, keeps it pending. Blocked members and members on a
+// dispatch hold wait, because a hold can be lifted; a root that declares no
+// settlement rule keeps its own convention. A root with no input convoy, or a
+// convoy with no resolvable members, is never complete. For a live graph.v2
+// root, input that prove proves absent (the convoy itself, or every member it
+// tracks) is purged.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2715,7 +2761,7 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	members := func(convoyID string) ([]beads.Bead, error) {
 		return convoy.MembersIn(convoy.MemberClasses{Convoy: work}, convoyID, true)
 	}
-	return workflowInputDoneOver(ctx, graph, work, graphLeg, members, candidate, identityCandidates, prove)
+	return workflowInputDoneOver(ctx, graph, work, graphLeg, members, candidate, identityCandidates, prove, true)
 }
 
 // workflowInputGraphReader is the read a workflow input check makes of the
@@ -2732,7 +2778,7 @@ type workflowInputGraphReader interface {
 // (workflowInputVerdictsBatch) both answer through it, and the batch's cache
 // holds only what the one-id reads would answer (workflowInputPrefetch), so
 // the two agree about what a workflow's input state is.
-func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, work workflowInputReader, graphLeg []workflowInputReader, members func(convoyID string) ([]beads.Bead, error), candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, work workflowInputReader, graphLeg []workflowInputReader, members func(convoyID string) ([]beads.Bead, error), candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver, allowHandoff bool) (workflowInputVerdict, error) {
 	rootID := workflowRootIDForInputCheck(candidate)
 	if rootID == "" {
 		return workflowInputVerdict{}, nil
@@ -2773,9 +2819,10 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 	if missing := unresolvedMemberIDs(tracked); purgeable && len(missing) == len(tracked) {
 		return purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove)
 	}
-	settled, err := workflowInputMembersSettled(tracked, identityCandidates, func() ([]string, error) {
+	settleKey, settleValue := workflowInputSettleRule(root)
+	settled, err := workflowInputMembersSettledWithPolicy(tracked, identityCandidates, func() ([]string, error) {
 		return workflowStepAssignees(graph, rootID)
-	})
+	}, settleKey, settleValue, allowHandoff)
 	if err != nil || !settled {
 		return pending, err
 	}
@@ -2783,17 +2830,35 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 }
 
 // workflowInputMembersSettled reports whether every one of members is
-// terminal, or non-terminal but handed off to an assignee outside
-// identityCandidates that is not one of the workflow's own seats. seats lists
-// those seats, and is read at most once, only for a member that needs it.
-func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error)) (bool, error) {
+// terminal, or has left the lane declared by settleKey/settleValue (an
+// unassigned member whose metadata[settleKey] equals settleValue), or is a
+// non-terminal member handed off to an assignee outside identityCandidates that
+// is not one of the workflow's own seats. Blocked members and dispatch holds
+// wait. seats lists those seats, and is read at most once, only for a member
+// that needs it. An empty rule means no member leaves the lane by metadata.
+func workflowInputMembersSettled(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), settleKey, settleValue string) (bool, error) {
+	return workflowInputMembersSettledWithPolicy(members, identityCandidates, seats, settleKey, settleValue, true)
+}
+
+// workflowInputMembersSettledWithPolicy is workflowInputMembersSettled with
+// the handoff rule switchable. The sweep passes allowHandoff=false so an
+// assigned member waits: with no claiming seat identity, the sweep cannot tell
+// a member assigned to the seat about to work it from a genuine handoff to
+// another lane.
+func workflowInputMembersSettledWithPolicy(members []beads.Bead, identityCandidates []string, seats func() ([]string, error), settleKey, settleValue string, allowHandoff bool) (bool, error) {
 	var workflowSeats []string
 	seatsRead := false
 	for _, m := range members {
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
-		if strings.TrimSpace(m.Assignee) == "" || hookClaimHasIdentity(m.Assignee, identityCandidates) {
+		if workflowInputMemberHeld(m) {
+			return false, nil
+		}
+		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
+			continue
+		}
+		if strings.TrimSpace(m.Assignee) == "" || !allowHandoff || hookClaimHasIdentity(m.Assignee, identityCandidates) {
 			return false, nil
 		}
 		// A seat that ran a step of this workflow is its own pool worker
@@ -2811,6 +2876,60 @@ func workflowInputMembersSettled(members []beads.Bead, identityCandidates []stri
 		}
 	}
 	return true, nil
+}
+
+// A workflow root can declare an input-member settlement rule in its own
+// metadata: an unassigned tracked member whose metadata[settleKey] equals
+// settleValue has left the workflow's lane, so its step need not wait for it.
+// The rule lives in configuration, not in Go: a formula declares
+// gc.input_settle_key and gc.input_settle_value in its metadata and compile
+// copies them onto the root. Drain item roots never inherit the rule.
+const (
+	workflowInputSettleKeyMetadataKey   = beadmeta.InputSettleKeyMetadataKey
+	workflowInputSettleValueMetadataKey = beadmeta.InputSettleValueMetadataKey
+)
+
+// workflowInputSettleRule returns the settlement rule root declares, or two
+// empty strings when it declares none. Drain item roots are excluded even when
+// they carry the keys: their input convoy is the drain unit, not a builder
+// lane.
+func workflowInputSettleRule(root beads.Bead) (key, value string) {
+	if strings.TrimSpace(root.Metadata[beadmeta.DrainControlIDMetadataKey]) != "" ||
+		strings.EqualFold(strings.TrimSpace(root.Metadata[beadmeta.KindMetadataKey]), beadmeta.KindDrain) {
+		return "", ""
+	}
+	key = strings.TrimSpace(root.Metadata[workflowInputSettleKeyMetadataKey])
+	value = strings.TrimSpace(root.Metadata[workflowInputSettleValueMetadataKey])
+	if key == "" || value == "" {
+		return "", ""
+	}
+	return key, value
+}
+
+// workflowInputMemberHeld reports whether a member is blocked or on a
+// dispatch hold, so its workflow must keep waiting however its metadata reads.
+func workflowInputMemberHeld(m beads.Bead) bool {
+	return strings.TrimSpace(m.Status) == "blocked" ||
+		strings.TrimSpace(m.SourceStatus) == "blocked" ||
+		beadmeta.HasDispatchHold(m.Labels)
+}
+
+// workflowInputMemberLeftLane reports whether an unassigned tracked member
+// matches the settlement rule the workflow root declared: metadata[settleKey]
+// equals settleValue (case-insensitive). Blocked members and dispatch holds
+// wait, because lifting the hold revives them. Assigned members are judged by
+// the handoff rule in workflowInputMembersSettled instead, so live ownership is
+// never retired out from under a seat. The check reads the bead's current
+// state: a member whose settled metadata is cleared for rework is waiting
+// again and keeps its step.
+func workflowInputMemberLeftLane(m beads.Bead, settleKey, settleValue string) bool {
+	if settleKey == "" || settleValue == "" || strings.TrimSpace(m.Assignee) != "" {
+		return false
+	}
+	if workflowInputMemberHeld(m) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(m.Metadata[settleKey]), settleValue)
 }
 
 // workflowStepAssignees lists every seat recorded on any step (open or closed)
@@ -2851,13 +2970,19 @@ func workflowStepSeatQuery(rootID string) beads.ListQuery {
 // skipDoneWorkflow closes rootID and every open/in_progress step under it
 // with gc.outcome=skipped so pool demand and continuation claims drop.
 func skipDoneWorkflow(store beads.Store, rootID string) error {
-	return retireWorkflowSubtree(context.Background(), store, rootID, map[string]string{
-		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
-		"close_reason":              hookSkipDoneWorkflowCloseReason,
-	})
+	return retireWorkflowSubtree(context.Background(), store, rootID, skipDoneWorkflowMetadata())
 }
 
-const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+// skipDoneWorkflowMetadata is the close metadata a settled input's workflow
+// carries: skipped, with the hook's close reason.
+func skipDoneWorkflowMetadata() map[string]string {
+	return map[string]string{
+		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
+		"close_reason":              hookSkipDoneWorkflowCloseReason,
+	}
+}
+
+const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already settled; nothing to do"
 
 // hookInputDoneWithBdStore is the default InputVerdict seam: workflowInputDone
 // over the bd store at dir.

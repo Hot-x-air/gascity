@@ -81,9 +81,12 @@ func TestProviderOwnedHealthSkipsAnIdleRetiredScope(t *testing.T) {
 	}
 }
 
-// A suspended rig gets no start and no health op, but stop still visits it.
+// A suspended rig gets no start and no health op. A retiring op still visits
+// it when its pair may be running, but skips a proxied suspended scope whose
+// pair is already down.
 func TestProviderOwnedLifecycleLeavesASuspendedRigCold(t *testing.T) {
 	city, rig, logPath := providerOwnedHealthFixture(t, "suspended_on_start = true\n")
+	t.Setenv("GC_SUSPENDED", "")
 	stubBeadsScopeIdleRetired(t, false)
 	for _, op := range []string{"health", "start"} {
 		roots, err := providerOwnedLifecycleScopeRoots(city, op)
@@ -112,6 +115,45 @@ func TestProviderOwnedLifecycleLeavesASuspendedRigCold(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("stop does not visit the suspended rig: %v", roots)
+	}
+}
+
+// A retiring op skips a suspended proxied scope whose pair is already down,
+// but still visits it while its pair is live.
+func TestProviderOwnedLifecycleStopSkipsAColdSuspendedProxiedRig(t *testing.T) {
+	city, rig, _ := providerOwnedHealthFixture(t, "suspended_on_start = true\n")
+	t.Setenv("GC_SUSPENDED", "")
+	live := false
+	old := suspendedScopePair
+	t.Cleanup(func() { suspendedScopePair = old })
+	suspendedScopePair = func(root string) (bool, bool) {
+		if samePath(root, rig) {
+			return true, live
+		}
+		return false, false
+	}
+	hasRig := func(roots []string) bool {
+		for _, root := range roots {
+			if samePath(root, rig) {
+				return true
+			}
+		}
+		return false
+	}
+	roots, err := providerOwnedLifecycleScopeRoots(city, "stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRig(roots) {
+		t.Fatalf("stop visits a cold suspended proxied rig: %v", roots)
+	}
+	live = true
+	roots, err = providerOwnedLifecycleScopeRoots(city, "stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRig(roots) {
+		t.Fatalf("stop does not visit a suspended proxied rig whose pair is live: %v", roots)
 	}
 }
 

@@ -74,6 +74,19 @@ a path outside it that does not exist yet, where the corrupt store is kept. Unde
 not exist yet), as `<dbname>.<timestamp>`, the store sits with the ones automatic recovery
 preserves, and the `dolt-corrupt-aside` doctor check reports it until you remove it.
 
+**Keep every damaged store outside `<data_dir>`.** The managed Dolt server treats every
+directory under `<data_dir>` as a database, so a damaged store left there, even renamed
+(`<dbname>.broken`, `<dbname>.damaged-<timestamp>`), is loaded on the next start. The server
+dies and the watchdog restarts it: a crash loop that never mentions the stray directory.
+Its signature is this line in the Dolt log (`gc dolt logs`):
+
+```text
+root hash doesn't exist: <hash>
+```
+
+If the server is already crash-looping on it, stop the city (Step 3), move the stray
+directory out of `<data_dir>` to a `<somewhere-safe>` path, and start again.
+
 ---
 
 ## When to Use
@@ -99,7 +112,7 @@ Do **not** use this runbook for:
 # 1. Confirm server is down and identify the corrupt database
 gc dolt status 2>&1 || true
 gc dolt logs 2>&1 | tail -20
-ls -lh <data_dir>
+ls -lh <data_dir>    # every directory here is served as a database: no stray damaged copies
 
 # 2. Locate the corrupt journal files
 ls -lh <data_dir>/<dbname>/.dolt/noms/*.journal
@@ -131,21 +144,27 @@ whose database has no usable backup.
 #          (fallback) for why
 # <archive> and <sql_name>: see Step 4 (fallback)
 ls -l <archive>/<sql_name>/issues.jsonl   # stop and escalate if it is missing
+# the backup address, read from the store BEFORE the move, not from
+# gc bd backup status; empty or an error: see "The Backup Address"
+url=$(jq -r '(.backups // {}) | (.default // .["<dbname>-backup"]) | (.url? // .) | strings' <data_dir>/<dbname>/.dolt/repo_state.json)
+echo "$url"
 mv <data_dir>/<dbname> <somewhere-safe>
 cd /path/to/city
 # for a rig scope, add --rig <rig> to each gc bd command below
-gc bd init --reinit-local -p <prefix> --skip-hooks --skip-agents
+gc bd init --recreate-missing -p <prefix> --skip-hooks --skip-agents
 gc bd import <archive>/<sql_name>/issues.jsonl
 # if the import fails, stop before the backup lines and Step 5: move the
 #          re-created <data_dir>/<dbname> aside too, move <somewhere-safe>
 #          back to <data_dir>/<dbname>, and escalate
-gc bd backup status --json | jq -r '.dolt.backup_url // empty'
-# if that printed a URL, register it again (a re-created database has none)
-gc bd backup init <backup_url>
+# register that address again (a re-created database has none), and after
+# Step 5 check the first sync as "The Backup Address" says
+[ -n "$url" ] && gc bd backup init "$url"
 ```
 
 ```bash
 # 5. Start the city and verify
+#    (after a restore, gc start prints a `bd schema:` notice instead of migrating;
+#    run gc bd migrate schema — see "Step 4 (after a fresh clone)")
 gc start
 gc dolt status
 gc doctor
@@ -202,12 +221,64 @@ lsof -i :"${GC_DOLT_PORT:-28231}" 2>/dev/null || true
 
 ---
 
+## The Backup Address
+
+A database's backup address is the `default` entry in its own `.dolt/repo_state.json`
+(the legacy `<dbname>-backup` entry when there is no `default`): `mol-dog-backup` syncs
+there. Do not take it from `gc bd backup status`. That prints bd's own record,
+`.beads/dolt-backup.json`, which keeps the old address when the database's entry has been
+moved, so registering it again sends backups back to the old folder.
+
+Read the address before you replace the database. A store you already moved aside still
+has it, in `<somewhere-safe>/.dolt/repo_state.json`:
+
+```bash
+url=$(jq -r '(.backups // {}) | (.default // .["<dbname>-backup"]) | (.url? // .) | strings' <data_dir>/<dbname>/.dolt/repo_state.json)
+echo "$url"
+```
+
+If `repo_state.json` is gone or cannot be read, use the newest folder for this database
+under `<city>/.dolt-backup/` (`GC_BACKUP_ARTIFACT_DIR` overrides that directory) whose
+`manifest` is current:
+
+```bash
+# newest first
+ls -lt <city>/.dolt-backup/<dbname>/manifest <city>/.dolt-backup/<dbname>-*/manifest
+# then set the folder you chose
+url=file://<city>/.dolt-backup/<folder>
+```
+
+A manifest is current when its time is close to the database's last writes before the
+failure. The `mol-dog-backup` order syncs every 6 hours, and a sync with nothing new
+leaves the manifest as it was, so a quiet database's can be older. Skip a folder that
+another database registers. If no folder is clearly current, stop and escalate.
+
+The first sync of a re-created database replaces what the folder holds. Copy the folder
+elsewhere first if you may still need the old backup.
+
+**Check the first sync.** After a database was re-created, its address registered with
+`gc bd backup init "$url"` and the city started, sync once and confirm that it landed in
+that folder:
+
+```bash
+mark=$(mktemp)
+gc bd backup sync                 # add --rig <rig> for a rig scope
+find "${url#file://}" -maxdepth 1 -name manifest -newer "$mark"   # must print the manifest
+jq -r '.backups.default.url' <data_dir>/<dbname>/.dolt/repo_state.json   # must print $url
+rm "$mark"
+```
+
+If the sync fails or either check prints something else, the database is not backed up
+where you expect: escalate.
+
+---
+
 ## Step 4: Restore One Database From Backup
 
 > **[WARNING]** Restoring from backup permanently replaces the current database with the
 > backup snapshot. All writes after the backup timestamp are lost. Confirm the backup's
-> freshness with `gc bd backup status --json` (`.dolt.backup_url`, `.dolt.last_sync`)
-> before proceeding. This is a destructive, **per-database** operation: only
+> freshness by the time of the `manifest` in the folder the database registers (see "The
+> Backup Address") before proceeding. This is a destructive, **per-database** operation: only
 > `<data_dir>/<dbname>` is touched, and every sibling database stays in place.
 
 **gc-managed databases.** Restore from the backup registered in the database's
@@ -284,7 +355,8 @@ or the corrupt store it names to `<data_dir>/<dbname>` before you start the city
 `mol-dog-backup` order with `bd backup` into `<city>/.dolt-backup/<dbname>`, and
 restored with bd itself. `bd backup restore` refuses while any other bd client
 is attached to the scope, so stop the city first (Step 3), and it leaves the
-scope's store stopped:
+scope's store stopped. If the backup was moved from `<city>/.dolt-backup/<dbname>`,
+pass the folder it is in now (see "The Backup Address"):
 
 ```bash
 gc stop
@@ -329,44 +401,47 @@ Run it after Step 3, from the city directory, and only for a database with no us
 backup. For a rig scope, add `--rig <rig>` to every `gc bd` command below.
 
 On a **split-store city**, stop here and escalate, before you move the store: `gc bd`
-refuses `--reinit-local` there, and the one re-create flag it admits, `--recreate-missing`,
-is not in the pinned bd. This runbook has no tested split-city rebuild for a bd that has it
-(see "gc bd on split cities" in `docs/runbooks/split-storage-classes.md`).
+refuses `--reinit-local` there, and this runbook has no tested split-city rebuild with the
+one re-create flag it admits, `--recreate-missing`, which the pinned bd now has (see "gc bd on split cities" in `docs/runbooks/split-storage-classes.md`).
 
 ```bash
 # SPLIT-STORE CITY: stop here, before the move (see above)
 # Confirm the archive snapshot exists before touching the store
 ls -l <archive>/<sql_name>/issues.jsonl
 
+# Read the backup address before the store is replaced (not from
+# gc bd backup status; empty or an error: see "The Backup Address")
+url=$(jq -r '(.backups // {}) | (.default // .["<dbname>-backup"]) | (.url? // .) | strings' <data_dir>/<dbname>/.dolt/repo_state.json)
+echo "$url"
+
 # Keep the corrupt store; never delete it
 mv <data_dir>/<dbname> <somewhere-safe>
 
 # Re-create only this scope's database, empty, under the scope's own identity
 cd /path/to/city
-gc bd init --reinit-local -p <prefix> --skip-hooks --skip-agents
+gc bd init --recreate-missing -p <prefix> --skip-hooks --skip-agents
 
 # Import the scope's last JSONL export (bd export format)
 gc bd import <archive>/<sql_name>/issues.jsonl
 
-# A re-created database has no backup registered while bd still reports its
-# destination: register again the URL this prints (nothing when the scope
-# never had one)
-gc bd backup status --json | jq -r '.dolt.backup_url // empty'
-gc bd backup init <backup_url>
+# A re-created database has no backup registered: register the address read
+# above (skipped when the scope never had one), and after Step 5 check the
+# first sync as "The Backup Address" says
+[ -n "$url" ] && gc bd backup init "$url"
 
 # Inspect open/in-progress beads and correct state if needed
 gc bd list --status in_progress --json | jq '.[] | {id, title, status}'
 ```
 
-- `--reinit-local` is how the pinned bd release (v1.3.4) re-creates the database of a scope
-  that is already initialized; a plain `gc bd init` refuses. It acts on this scope's
-  database only (`dolt_database` in `.beads/metadata.json`) and keeps the project id that
-  file records, which `gc start` checks against `.beads/identity.toml`. Run it only after
-  the move above: against a database that still exists it is bd's destructive reinit.
-  A bd whose `bd init --help` lists `--recreate-missing` refuses `--reinit-local` for a
-  missing database; pass `--recreate-missing` in its place there. No release through the
-  pinned one has that flag, but a build from newer beads source can, whatever version it
-  reports, so check the help before the move.
+- `--recreate-missing` is how the pinned bd release (v1.4.0) re-creates the database
+  of a scope that is already initialized once that database is gone; a plain `gc bd init`
+  refuses, and so does `--reinit-local`, which on this release re-initializes local
+  `.beads/` data only and does not authorize recreating a missing server-mode database.
+  It acts on this scope's database only (`dolt_database` in `.beads/metadata.json`) and
+  keeps the project id that file records, which `gc start` checks against
+  `.beads/identity.toml`. Run it only after the move above. A bd through v1.3.4 has no
+  `--recreate-missing` and re-creates the database with `--reinit-local` in its place;
+  check `bd init --help` before the move.
 - `<prefix>` is the scope's issue prefix as `gc rig list --json` shows it (the city scope
   is the entry with `"hq": true`). Without `-p`, bd names the prefix after the directory;
   without `--skip-hooks --skip-agents`, it writes hooks and agent instruction files into
@@ -391,6 +466,41 @@ gc bd list --status in_progress --json | jq '.[] | {id, title, status}'
 > strand them in the work store. It names the rows by class. Re-run it with
 > `--skip-infra` to import the work rows only. The binding already holds the
 > live infrastructure state, so those rows are left out, not restored over it.
+
+---
+
+## Step 4 (after a fresh clone): Recreate the Clone-Local Tables
+
+A store that came from `dolt clone`, `dolt backup restore` or a re-clone lacks the
+clone-local tables bd keeps out of Dolt history (they are dolt-ignored). bd's ordinary open
+does not recreate them. The symptom is `table not found: leases` from `gc bd list`, and the
+supervisor cannot load session beads.
+
+`bd migrate schema` recreates the tables. `gc start` runs it only on a database it creates
+itself. A restored or re-cloned database already exists, so `gc start` leaves its schema
+alone. Instead it prints a `bd schema: <scope> database "<db>" ... is at schema ...` notice
+that names the command to run (`gc bd --city <city> [--rig <rig>] migrate schema`), and
+`gc doctor --check bd-schema` lists the same gap. After any restore or clone, run
+`gc bd migrate schema` once per scope.
+
+bd older than 1.0.5 has no `bd migrate schema`: the command does not exist there. Upgrade bd
+to 1.0.5 or newer, then run the commands below.
+
+```bash
+# Run this after gc start, while the managed server is up. If the city is still
+# stopped, bring the server up with gc dolt restart: gc dolt start cannot find a
+# stopped server's port.
+gc bd migrate schema            # city scope
+gc bd --rig <rig> migrate schema   # a rig scope, one per rig
+```
+
+`Schema already at v<N>` is the expected output when the tables are already there. It is not
+an error.
+
+If bd refuses with `refusing to migrate a remote-backed database`, stop. Migrating a
+remote-backed database changes shared state, and from bd 1.3.0 it also promotes the schema of a
+database on a shared server, which can lock out an older bd. The person who owns the remote
+decides which clone is the single migrator. Do not add `--force` to get past the refusal.
 
 ---
 
@@ -424,11 +534,14 @@ gc dolt compact
 - [ ] `gc doctor` passes with no errors (warnings on non-critical checks are acceptable)
 - [ ] `gc start` brings all configured sessions online
 - [ ] The restored database registers the backup it came from (`dolt backup`, run in
-      `<data_dir>/<dbname>`, lists it), and `gc bd backup status --json` shows a recent
-      `.dolt.last_sync` after the next backup run
+      `<data_dir>/<dbname>`, lists it), and the folder it names gets a new `manifest` at
+      the next backup run that has something new to write (see "The Backup Address")
 - [ ] The corrupt store under `corrupt-aside/` (or `<somewhere-safe>`) is kept until the
       restored database is confirmed, then removed (the `dolt-corrupt-aside` doctor check
       reports it until then)
+- [ ] No damaged store, renamed or not, remains under `<data_dir>`
+- [ ] `gc bd list` runs without `table not found: leases` (otherwise see "Step 4 (after a
+      fresh clone)")
 - [ ] Open in-progress beads reviewed and state corrected if import was used
 - [ ] Root cause of journal growth identified (missing compaction schedule? high write volume?)
 - [ ] `gc dolt compact` scheduled or an order configured to prevent recurrence

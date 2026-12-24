@@ -298,6 +298,9 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	// The cross-store gate lane reads work stores, so it polls off the tick
 	// too (cross_store_gate_lane.go).
 	go cr.runCrossStoreGateLoop(ctx)
+	// The workflow input sweep retires settled-input workflows outside the
+	// claim path's shared read budget (workflow_input_sweep.go).
+	go cr.runWorkflowInputSweepLoop(ctx)
 	go cr.runCompletionsSweepLoop(ctx, completions)
 	go cr.runDetachedOrphanBackstopLoop(ctx, orphans)
 }
