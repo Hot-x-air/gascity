@@ -70,6 +70,50 @@ func TestSchemaCursorsMatchPinnedBeads(t *testing.T) {
 	}
 }
 
+// The migrations of the bd release the CLI pins run (MODULE.bazel and deps.env
+// BD_CURRENT_VERSION, which go.mod's require line names): a fingerprint of the
+// up migrations in upstream beads v1.4.0.
+const (
+	cliMigrationsVersion = "v1.4.0"
+	cliMigrationsDigest  = "e0a1f751eb73a02b1aa980b41f059c42f4a060e9c802e59a2dd8a6f1bb5c48ef"
+)
+
+// gc links beads from Hot-x-air/beads (go.mod's replace line) while bd stays the
+// upstream release, so both must carry the same migrations. A schema change in
+// the fork, or a CLI pin bump without a new fingerprint, fails here.
+func TestPinnedBeadsMigrationsMatchCLIPin(t *testing.T) {
+	goMod, err := os.ReadFile(filepath.Join(beadstest.RepositoryRoot(t), "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	required := regexp.MustCompile(`(?m)^\s*github\.com/steveyegge/beads\s+(v\S+)\s*$`).FindSubmatch(goMod)
+	if required == nil || string(required[1]) != cliMigrationsVersion {
+		t.Fatalf("go.mod requires beads %q but the CLI fingerprint is of %s: record it again from the new release", required, cliMigrationsVersion)
+	}
+	moduleDir := beadstest.PinnedBeadsModuleDir(t)
+	digest := sha256.New()
+	for _, dir := range []string{mainMigrationsDir, ignoredMigrationsDir} {
+		entries, err := os.ReadDir(filepath.Join(moduleDir, filepath.FromSlash(dir)))
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		for _, entry := range entries { // ReadDir sorts by name
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), migrationSuffix) {
+				continue
+			}
+			content, err := os.ReadFile(filepath.Join(moduleDir, filepath.FromSlash(dir), entry.Name()))
+			if err != nil {
+				t.Fatalf("read migration: %v", err)
+			}
+			fmt.Fprintf(digest, "%s/%s %x\n", dir, entry.Name(), sha256.Sum256(content))
+		}
+	}
+	if got := hex.EncodeToString(digest.Sum(nil)); got != cliMigrationsDigest {
+		t.Fatalf("the linked beads %s has other migrations than the CLI release %s (%s, want %s): bd and gc would disagree about the schema",
+			beadstest.PinnedBeadsVersion(t), cliMigrationsVersion, got, cliMigrationsDigest)
+	}
+}
+
 // TestSchemaCursorSeriesFloorMatchesPinnedSeries ties the linked series and
 // its floor cursor to go.mod (PHASE3 P3-03). beads.allow_schema_behind_migrate
 // never crosses a series, and the floor is what decides "across": a stale
