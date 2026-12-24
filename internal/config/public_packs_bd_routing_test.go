@@ -437,6 +437,10 @@ var hashCommentExts = map[string]bool{".sh": true, ".bash": true, ".py": true, "
 var rawBdAllowedFiles = map[string]string{
 	"bd/assets/scripts/gc-beads-bd.sh": "the exec beads provider: it is the bd transport gc itself calls",
 	"bd/doctor/check-bd/run.sh":        "the doctor check for the bd binary: it must probe bd, not gc",
+	// The journal recovery guide is an operator runbook, not a prompt: its
+	// prose names bd's own commands. The bd pack nests the dolt pack.
+	"bd/dolt/docs/journal-corruption-recovery.md": "operator runbook for a stopped store",
+	"dolt/docs/journal-corruption-recovery.md":    "operator runbook for a stopped store",
 }
 
 // rawBdAllowedLines are exact (trimmed) lines that mention bd without running
