@@ -709,7 +709,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	}
 	repairsWrote := false
 	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
-	assignedReadyCache.reads = readyReads
+	assignedReadyCache.reads = legacyDemandReads{pass: readyReads}
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
@@ -815,7 +815,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		repairsWrote = collapseSlotSuffixedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		collapseDone := trace.demandNow()
 		var dispatcherWrote bool
-		controlDispatcherScopeGaps, dispatcherWrote = repairControlDispatcherRoutes(cityPath, cfg, unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, stderr)
+		controlDispatcherScopeGaps, dispatcherWrote = repairControlDispatcherRoutesForStoreScope(cityPath, cfg, unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, stderr)
 		repairsWrote = repairsWrote || dispatcherWrote
 		// Nested inside collect_unassigned_routed, which keeps its boundaries:
 		// the two records overlap and must not be summed.
@@ -834,7 +834,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// counts from the lists the pass already read.
 		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 		if !repairsWrote {
-			demandReadyCache.reads = readyReads
+			demandReadyCache.reads = legacyDemandReads{pass: readyReads}
 		}
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
@@ -3477,7 +3477,10 @@ func (c *readyDemandCache) entry(m map[beads.Store]*readyDemandEntry, store bead
 func (c *readyDemandCache) liveSnapshot(store beads.Store, leg string) ([]beads.Bead, error) {
 	e := c.entry(c.live, store)
 	e.once.Do(func() {
-		e.rows, e.err = c.fetchReady(store, leg, demandReadTierLive)
+		pass, reads := c.passReady()
+		e.rows, e.err = c.recordReady(leg, demandReadTierLive, func() ([]beads.Bead, bool, error) {
+			return pass.ready(store, func() ([]beads.Bead, error) { return reads.ReadyAll(store) })
+		})
 		e.rows, e.err = c.gateSnapshot(store, e.rows, e.err)
 	})
 	return e.rows, e.err
@@ -3489,30 +3492,37 @@ func (c *readyDemandCache) liveSnapshot(store beads.Store, leg string) ([]beads.
 func (c *readyDemandCache) cachedSnapshot(store beads.Store, leg string) ([]beads.Bead, error) {
 	e := c.entry(c.cached, store)
 	e.once.Do(func() {
-		e.rows, e.err = c.fetchReady(store, leg, demandReadTierCached)
+		pass, reads := c.passReady()
+		e.rows, e.err = c.recordReady(leg, demandReadTierCached, func() ([]beads.Bead, bool, error) {
+			// A store without explicit handles answers both tiers with the
+			// same read, so the cached tier shares the pass's live list too.
+			if pass != nil && !beads.HasExplicitHandles(store) {
+				return pass.ready(store, func() ([]beads.Bead, error) { return reads.ReadyAll(store) })
+			}
+			rows, err := reads.CachedReady(store)
+			return rows, true, err
+		})
 		e.rows, e.err = c.gateSnapshot(store, e.rows, e.err)
 	})
 	return e.rows, e.err
 }
 
-// fetchReady reads store's full ready set on tier, and records the read unless
-// the pass had already made it (passReadyReads). A store without explicit
-// handles answers both tiers with the same read, so both share it.
-func (c *readyDemandCache) fetchReady(store beads.Store, leg, tier string) ([]beads.Bead, error) {
-	var rows []beads.Bead
-	var err error
-	fetched := true
-	start := c.pass.now()
+// passReady returns the ready lists the pass shares, when this cache reads
+// through them, and the reads that fill them or stand in for them. A nil pass
+// reads every time (passReadyReads.ready).
+func (c *readyDemandCache) passReady() (*passReadyReads, demandReads) {
 	reads := c.demandReads()
-	shared, ok := reads.(*passReadyReads)
-	switch {
-	case ok && (tier == demandReadTierLive || !beads.HasExplicitHandles(store)):
-		rows, fetched, err = shared.ready(store)
-	case tier == demandReadTierLive:
-		rows, err = reads.ReadyAll(store)
-	default:
-		rows, err = reads.CachedReady(store)
+	if legacy, ok := reads.(legacyDemandReads); ok {
+		return legacy.pass, legacyDemandReads{}
 	}
+	return nil, reads
+}
+
+// recordReady runs read, a full ready read on tier, and records it unless the
+// pass had already made it (read answers false for fetched).
+func (c *readyDemandCache) recordReady(leg, tier string, read func() (rows []beads.Bead, fetched bool, err error)) ([]beads.Bead, error) {
+	start := c.pass.now()
+	rows, fetched, err := read()
 	if fetched {
 		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: tier}, start, len(rows), err)
 	}
@@ -7899,22 +7909,9 @@ func controlDispatcherRouteRepairCursorForDomain(repairDomain string) *atomic.Ui
 //
 // It returns one summary per scope whose control-dispatcher is missing entirely
 // — a config gap the repair cannot fix, only report — so the caller can emit a
-// counted event alongside the per-scope stderr line.
+// counted event alongside the per-scope stderr line. It also reports whether it
+// wrote, or tried to: a failed write may still have landed.
 func repairControlDispatcherRoutesForStoreScope(
-	repairDomain string,
-	cfg *config.City,
-	workBeads []beads.Bead,
-	workStores []beads.Store,
-	workStoreRefs []string,
-	stderr io.Writer,
-) []ControlDispatcherScopeGap {
-	gaps, _ := repairControlDispatcherRoutes(repairDomain, cfg, workBeads, workStores, workStoreRefs, stderr)
-	return gaps
-}
-
-// repairControlDispatcherRoutes is repairControlDispatcherRoutesForStoreScope,
-// and reports whether it wrote, or tried to.
-func repairControlDispatcherRoutes(
 	repairDomain string,
 	cfg *config.City,
 	workBeads []beads.Bead,

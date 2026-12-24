@@ -5060,7 +5060,9 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			return false, nil
 		}
 		start := trace.demandNow()
-		shared, fetched, err := readyReads.ready(leg.Store)
+		shared, fetched, err := readyReads.ready(leg.Store, func() ([]beads.Bead, error) {
+			return legacyDemandReads{}.ReadyAll(leg.Store)
+		})
 		// The record takes the leg's canonical label, not the spelling the hash
 		// and log line use: the hash input must not change.
 		if fetched {
