@@ -1417,14 +1417,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`gc ready` rows say which status a bd-backed store really recorded.** bd
-  stores blocked, deferred, hooked, pinned and custom statuses, and a
-  bd-backed read folds each into `open`, so `gc ready --status open` (and
-  `GET /v0/city/{cityName}/work/ready`) listed a blocked bead as plain open.
-  A row whose store folded it now carries `source_status` (for example
-  `blocked`); rows whose status is the recorded one omit it. Which beads each
-  `--status` leg lists is unchanged. (gc-snsf.327)
-
 - **`gc convoy create` ignored an explicit `--rig` (#8696).** The convoy
   landed in the first issue's store, or in the city store when no issues
   were given, so an empty convoy created with `--rig <rig>` could never
@@ -1462,6 +1454,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gc already stamped needs a one-time repair: restore its pre-adopt
   `.beads/config.yaml` (or drop the `gc.*` keys adopt appended), then adopt
   again.
+
+- **`gc ready` rows say which status a bd-backed store really recorded.** bd
+  stores blocked, deferred, hooked, pinned and custom statuses, and a
+  bd-backed read folds each into `open`, so `gc ready --status open` (and
+  `GET /v0/city/{cityName}/work/ready`) listed a blocked bead as plain open.
+  A row whose store folded it now carries `source_status` (for example
+  `blocked`); rows whose status is the recorded one omit it. Which beads each
+  `--status` leg lists is unchanged. (gc-snsf.327)
 
 - **`gc bd release-if-current` exits 1 for a bead its store does not hold.**
   It printed `skipped` with exit 0 whenever nothing was released, including
