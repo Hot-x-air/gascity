@@ -1070,7 +1070,7 @@ func recoverNudgeQueueFromShadows(cityPath string) (*nudgequeue.State, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening nudge shadow store: %w", err)
 	}
-	if store.Store == nil {
+	if store == (beads.NudgesStore{}) {
 		// Production cannot reach this pair (an opener returns either a store
 		// or an error), but never mistake a broken opener for a valid empty
 		// rebuild: leave the corrupt queue for retry.

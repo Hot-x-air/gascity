@@ -365,7 +365,7 @@ func recoverCorruptState(cityPath string, parse error) (*State, error) {
 	}
 	state, err := (*hook)(cityPath)
 	if err != nil {
-		return nil, fmt.Errorf("rebuild nudge queue %s after %v from shadow beads: %w", StatePath(cityPath), parse, err)
+		return nil, fmt.Errorf("rebuild nudge queue %s after %w from shadow beads: %w", StatePath(cityPath), parse, err)
 	}
 	return state, nil
 }

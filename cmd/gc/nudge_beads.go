@@ -62,9 +62,7 @@ var openNudgeBeadStore = func(cityPath string) beads.NudgesStore {
 // is openOwnedNudgeBeadStoreErr, which also keeps the open error: every fake
 // replaces that one and the non-error forms delegate to it, so a fake observes
 // every owning open and the forms cannot disagree.
-var openOwnedNudgeBeadStoreErr = func(cityPath string) (beads.NudgesStore, beads.Store, error) {
-	return openNudgeBeadStoreOwned(cityPath)
-}
+var openOwnedNudgeBeadStoreErr = openNudgeBeadStoreOwned
 
 // openOwnedNudgeBeadStore is the non-error owning form; it delegates to the
 // base seam openOwnedNudgeBeadStoreErr.
