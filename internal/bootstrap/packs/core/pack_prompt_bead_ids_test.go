@@ -74,8 +74,13 @@ func isASCIIAlnum(c byte) bool {
 
 // isShippedPromptText reports whether a pack file is text an agent reads:
 // markdown prompts, fragments and skills, and formula steps. Command help
-// (commands/*/help.md) is operator-facing CLI output, not prompt text.
+// (commands/*/help.md) is operator-facing CLI output, not prompt text, and so
+// is the journal recovery guide the bd pack ships for the path gc-beads-bd
+// prints: it names a doctor check ("bd-schema") that reads as a bead id.
 func isShippedPromptText(p string) bool {
+	if p == "dolt/docs/journal-corruption-recovery.md" {
+		return false
+	}
 	if path.Ext(p) == ".md" {
 		return !strings.HasPrefix(p, "commands/") && !strings.Contains(p, "/commands/")
 	}

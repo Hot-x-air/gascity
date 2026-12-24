@@ -144,6 +144,10 @@ whose database has no usable backup.
 #          (fallback) for why
 # <archive> and <sql_name>: see Step 4 (fallback)
 ls -l <archive>/<sql_name>/issues.jsonl   # stop and escalate if it is missing
+# the backup address, read from the store BEFORE the move, not from
+# gc bd backup status; empty or an error: see "The Backup Address"
+url=$(jq -r '(.backups // {}) | (.default // .["<dbname>-backup"]) | (.url? // .) | strings' <data_dir>/<dbname>/.dolt/repo_state.json)
+echo "$url"
 mv <data_dir>/<dbname> <somewhere-safe>
 cd /path/to/city
 # for a rig scope, add --rig <rig> to each gc bd command below
@@ -152,9 +156,9 @@ gc bd import <archive>/<sql_name>/issues.jsonl
 # if the import fails, stop before the backup lines and Step 5: move the
 #          re-created <data_dir>/<dbname> aside too, move <somewhere-safe>
 #          back to <data_dir>/<dbname>, and escalate
-gc bd backup status --json | jq -r '.dolt.backup_url // empty'
-# if that printed a URL, register it again (a re-created database has none)
-gc bd backup init <backup_url>
+# register that address again (a re-created database has none), and after
+# Step 5 check the first sync as "The Backup Address" says
+[ -n "$url" ] && gc bd backup init "$url"
 ```
 
 ```bash
@@ -217,12 +221,64 @@ lsof -i :"${GC_DOLT_PORT:-28231}" 2>/dev/null || true
 
 ---
 
+## The Backup Address
+
+A database's backup address is the `default` entry in its own `.dolt/repo_state.json`
+(the legacy `<dbname>-backup` entry when there is no `default`): `mol-dog-backup` syncs
+there. Do not take it from `gc bd backup status`. That prints bd's own record,
+`.beads/dolt-backup.json`, which keeps the old address when the database's entry has been
+moved, so registering it again sends backups back to the old folder.
+
+Read the address before you replace the database. A store you already moved aside still
+has it, in `<somewhere-safe>/.dolt/repo_state.json`:
+
+```bash
+url=$(jq -r '(.backups // {}) | (.default // .["<dbname>-backup"]) | (.url? // .) | strings' <data_dir>/<dbname>/.dolt/repo_state.json)
+echo "$url"
+```
+
+If `repo_state.json` is gone or cannot be read, use the newest folder for this database
+under `<city>/.dolt-backup/` (`GC_BACKUP_ARTIFACT_DIR` overrides that directory) whose
+`manifest` is current:
+
+```bash
+# newest first
+ls -lt <city>/.dolt-backup/<dbname>/manifest <city>/.dolt-backup/<dbname>-*/manifest
+# then set the folder you chose
+url=file://<city>/.dolt-backup/<folder>
+```
+
+A manifest is current when its time is close to the database's last writes before the
+failure. The `mol-dog-backup` order syncs every 6 hours, and a sync with nothing new
+leaves the manifest as it was, so a quiet database's can be older. Skip a folder that
+another database registers. If no folder is clearly current, stop and escalate.
+
+The first sync of a re-created database replaces what the folder holds. Copy the folder
+elsewhere first if you may still need the old backup.
+
+**Check the first sync.** After a database was re-created, its address registered with
+`gc bd backup init "$url"` and the city started, sync once and confirm that it landed in
+that folder:
+
+```bash
+mark=$(mktemp)
+gc bd backup sync                 # add --rig <rig> for a rig scope
+find "${url#file://}" -maxdepth 1 -name manifest -newer "$mark"   # must print the manifest
+jq -r '.backups.default.url' <data_dir>/<dbname>/.dolt/repo_state.json   # must print $url
+rm "$mark"
+```
+
+If the sync fails or either check prints something else, the database is not backed up
+where you expect: escalate.
+
+---
+
 ## Step 4: Restore One Database From Backup
 
 > **[WARNING]** Restoring from backup permanently replaces the current database with the
 > backup snapshot. All writes after the backup timestamp are lost. Confirm the backup's
-> freshness with `gc bd backup status --json` (`.dolt.backup_url`, `.dolt.last_sync`)
-> before proceeding. This is a destructive, **per-database** operation: only
+> freshness by the time of the `manifest` in the folder the database registers (see "The
+> Backup Address") before proceeding. This is a destructive, **per-database** operation: only
 > `<data_dir>/<dbname>` is touched, and every sibling database stays in place.
 
 **gc-managed databases.** Restore from the backup registered in the database's
@@ -299,7 +355,8 @@ or the corrupt store it names to `<data_dir>/<dbname>` before you start the city
 `mol-dog-backup` order with `bd backup` into `<city>/.dolt-backup/<dbname>`, and
 restored with bd itself. `bd backup restore` refuses while any other bd client
 is attached to the scope, so stop the city first (Step 3), and it leaves the
-scope's store stopped:
+scope's store stopped. If the backup was moved from `<city>/.dolt-backup/<dbname>`,
+pass the folder it is in now (see "The Backup Address"):
 
 ```bash
 gc stop
@@ -352,6 +409,11 @@ one re-create flag it admits, `--recreate-missing`, which the pinned bd now has 
 # Confirm the archive snapshot exists before touching the store
 ls -l <archive>/<sql_name>/issues.jsonl
 
+# Read the backup address before the store is replaced (not from
+# gc bd backup status; empty or an error: see "The Backup Address")
+url=$(jq -r '(.backups // {}) | (.default // .["<dbname>-backup"]) | (.url? // .) | strings' <data_dir>/<dbname>/.dolt/repo_state.json)
+echo "$url"
+
 # Keep the corrupt store; never delete it
 mv <data_dir>/<dbname> <somewhere-safe>
 
@@ -362,11 +424,10 @@ gc bd init --recreate-missing -p <prefix> --skip-hooks --skip-agents
 # Import the scope's last JSONL export (bd export format)
 gc bd import <archive>/<sql_name>/issues.jsonl
 
-# A re-created database has no backup registered while bd still reports its
-# destination: register again the URL this prints (nothing when the scope
-# never had one)
-gc bd backup status --json | jq -r '.dolt.backup_url // empty'
-gc bd backup init <backup_url>
+# A re-created database has no backup registered: register the address read
+# above (skipped when the scope never had one), and after Step 5 check the
+# first sync as "The Backup Address" says
+[ -n "$url" ] && gc bd backup init "$url"
 
 # Inspect open/in-progress beads and correct state if needed
 gc bd list --status in_progress --json | jq '.[] | {id, title, status}'
@@ -473,8 +534,8 @@ gc dolt compact
 - [ ] `gc doctor` passes with no errors (warnings on non-critical checks are acceptable)
 - [ ] `gc start` brings all configured sessions online
 - [ ] The restored database registers the backup it came from (`dolt backup`, run in
-      `<data_dir>/<dbname>`, lists it), and `gc bd backup status --json` shows a recent
-      `.dolt.last_sync` after the next backup run
+      `<data_dir>/<dbname>`, lists it), and the folder it names gets a new `manifest` at
+      the next backup run that has something new to write (see "The Backup Address")
 - [ ] The corrupt store under `corrupt-aside/` (or `<somewhere-safe>`) is kept until the
       restored database is confirmed, then removed (the `dolt-corrupt-aside` doctor check
       reports it until then)
