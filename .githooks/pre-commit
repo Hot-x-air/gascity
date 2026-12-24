@@ -24,7 +24,22 @@ if [ -n "$staged_go_files" ]; then
   # Lint and vet: nogo (//tools/nogo) over the staged files' Bazel packages,
   # the same analyzers bazel.yml gates on. Findings fail the commit; nogo
   # prints a `patch -p1` command for the ones with suggested fixes.
-  make lint-changed LINT_CHANGED_SCOPE=staged || exit 1
+  # GC_PRECOMMIT_LINT=ci is the route for a lint that cannot run on this host
+  # (killed at the heavy-build memory cap, say): every other check in this
+  # hook still runs, which --no-verify would skip too.
+  case "${GC_PRECOMMIT_LINT:-local}" in
+  local) make lint-changed LINT_CHANGED_SCOPE=staged || exit 1 ;;
+  ci)
+    {
+      echo "pre-commit: GC_PRECOMMIT_LINT=ci: nogo lint and vet NOT run here."
+      echo "pre-commit: do not merge until bazel CI (.github/workflows/bazel.yml) has passed on the exact head."
+    } >&2
+    ;;
+  *)
+    echo "pre-commit: GC_PRECOMMIT_LINT=$GC_PRECOMMIT_LINT is not one of local, ci" >&2
+    exit 2
+    ;;
+  esac
 
   # Regenerate the OpenAPI spec from the live Huma API and stage both
   # canonical copies. Keeps the committed spec and the published

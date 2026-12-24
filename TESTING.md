@@ -893,8 +893,8 @@ What each hook runs, by `auto`:
 | no executor, known platform | `bazel test //... --config=fork-cache` | `make check-docs` |
 | no executor, unknown platform | `make test-fast-parallel` | `make check-docs-go` |
 
-`GC_PRECOMMIT_DOCS` takes `auto`, `bazel` or `go` and, like
-`GC_PREPUSH_SUITE`, has no value that skips the check. With `go`, or when
+`GC_PRECOMMIT_DOCS` takes `auto`, `bazel` or `go` and has no value that
+skips the check. With `go`, or when
 `auto` falls back, the hook runs `make check-docs-go` (`go test
 ./test/docsync`) behind a banner of the same shape. A real docs failure still
 blocks the commit. What does not carry over: the Bazel target runs
@@ -904,6 +904,12 @@ tree and ICU, so a commit can pass here and still fail in CI
 undeclared-input regression passes under go and fails under Bazel). Nothing
 on this path runs the rest of `bazel test //...`: nogo, formatting,
 generated-artifact and policy targets stay CI-only until you can run Bazel.
+
+A check that cannot run on this host at all, such as a `cmd/gc` build killed
+at the memory cap, goes through CI: `GC_PRECOMMIT_LINT=ci git commit ...` skips
+only the nogo lint and vet, and `GC_PREPUSH_SUITE=ci git push ...` only the
+test suite. Do not merge until the bazel CI has passed on that exact head, and
+say in the PR which checks ran only there.
 
 For a platform detection failure, check `uname -s` and `uname -m`. To select
 Bazel explicitly, use `GC_PREPUSH_SUITE=cache` and `GC_PRECOMMIT_DOCS=bazel`.
