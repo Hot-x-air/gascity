@@ -424,13 +424,13 @@ func TestPatrolPassReadsReadyAgainAfterItRewritesARoute(t *testing.T) {
 	}
 }
 
-// failingReadyStore fails its first Ready call.
-type failingReadyStore struct {
+// failsOnceReadyStore fails its first Ready call.
+type failsOnceReadyStore struct {
 	countingReadyStore
 	failed bool
 }
 
-func (s *failingReadyStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
+func (s *failsOnceReadyStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
 	if !s.failed {
 		s.failed = true
 		return nil, io.ErrUnexpectedEOF
@@ -441,7 +441,7 @@ func (s *failingReadyStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
 // TestPassReadyReadsDoesNotKeepAFailure: one failed read must not blind the
 // pass's later readers.
 func TestPassReadyReadsDoesNotKeepAFailure(t *testing.T) {
-	store := &failingReadyStore{countingReadyStore: countingReadyStore{Store: beads.NewMemStore()}}
+	store := &failsOnceReadyStore{countingReadyStore: countingReadyStore{Store: beads.NewMemStore()}}
 	routedStepIn(t, store, "routed")
 	reads := &passReadyReads{}
 	if _, err := reads.ReadyAll(store); err == nil {

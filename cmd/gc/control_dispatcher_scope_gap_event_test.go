@@ -150,9 +150,9 @@ func TestCityRuntimeBuildDesiredStateRecordsNothingWithoutAScopeGap(t *testing.T
 		}
 	}
 
-	newRuntime(rec).buildDesiredState(nil, nil)
+	newRuntime(rec).buildDesiredState(nil, nil, nil)
 	if len(rec.events) != 0 {
 		t.Fatalf("recorded events = %+v, want none for a city with every scope dispatched", rec.events)
 	}
-	newRuntime(nil).buildDesiredState(nil, nil)
+	newRuntime(nil).buildDesiredState(nil, nil, nil)
 }
