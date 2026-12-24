@@ -334,7 +334,7 @@ func (s *Store) CloseRuns(ctx context.Context, ids []string, reason string) (int
 	closeAll := func() (int, error) {
 		return s.store.CloseAll(ids, metadata)
 	}
-	if closer, ok := beads.As[reasonedBatchCloser](s.store.Store); ok {
+	if closer, ok := beads.As[reasonedBatchCloser](s.store); ok {
 		closeAll = func() (int, error) {
 			return closer.CloseAllWithReason(ids, reason)
 		}
