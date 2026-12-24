@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -52,7 +53,9 @@ const (
 //     gate would send it: holding it would leave the starvation in place.
 //
 // The gate and admit ask through starvedQueuedNudgeBypass, which adds the
-// program record's veto on the screen's bypass.
+// program record's veto on the screen's bypass and sends to a family that
+// queues typed input on a turn the leaf cannot read
+// (queuesInputTypedMidTurn).
 func starvedQueuedNudgeDelivery(sp runtime.Provider, name string) (delivery worker.NudgeDelivery, hold bool, err error) {
 	if tr, ok := runtime.TurnRunningFor(sp, name); ok {
 		running, err := tr.TurnRunning(name)
@@ -103,6 +106,9 @@ func starvedQueuedNudgeBypass(target nudgeTarget, sp runtime.Provider, now time.
 func starvedBypassLook(target nudgeTarget, sp runtime.Provider, now time.Time) (how worker.NudgeDelivery, hold, decided bool, err error) {
 	programShadowDecideForTarget(target)
 	how, hold, err = starvedQueuedNudgeDelivery(sp, target.sessionName)
+	if errors.Is(err, runtime.ErrIdleIndeterminate) && queuesInputTypedMidTurn(target.providerFamily()) {
+		return worker.NudgeDeliveryDefault, false, false, nil
+	}
 	if err != nil || how != worker.NudgeDeliveryImmediate {
 		return how, hold, false, err
 	}
@@ -117,6 +123,15 @@ func starvedBypassLook(target nudgeTarget, sp runtime.Provider, now time.Time) (
 	}
 	r, held := runtime.ProgramRecordTypingHold(sp, target.sessionName, now)
 	return how, held, r.Status.Decides(), nil
+}
+
+// queuesInputTypedMidTurn reports whether family's program queues input
+// submitted while a turn runs instead of aborting the turn, so a turn the leaf
+// cannot read (runtime.ErrIdleIndeterminate) need not hold a starved delivery.
+// Pi takes Enter in a running turn as a steering message, read once the current
+// response and its tool calls finish.
+func queuesInputTypedMidTurn(family string) bool {
+	return family == "pi"
 }
 
 // programHoldDeclared reports whether target's resolved provider declares
