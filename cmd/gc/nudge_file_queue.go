@@ -1425,7 +1425,7 @@ func (q *fileNudgeQueue) Enqueue(item nudgequeue.Item) error {
 // EnqueueCoalescing queues item unless an identical fresh item waits already.
 func (q *fileNudgeQueue) EnqueueCoalescing(item nudgequeue.Item) (bool, error) {
 	return enqueueQueuedNudgeUnless(q.cityPath, q.store, item, q.clk, func(existing queuedNudge) bool {
-		return sessionNudgeStandsInFor(existing, item)
+		return sessionNudgeStandsInFor(existing, item, q.clk.Now())
 	})
 }
 

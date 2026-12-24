@@ -589,6 +589,33 @@ func TestRollbackKeepsANudgeAnotherSenderCoalescedOnto(t *testing.T) {
 	}
 }
 
+// Two senders can reach the queue in the other order than they made their items.
+func TestEarlierMadeNudgeCoalescesOntoALaterMadeOneQueuedFirst(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	store := openNudgeBeadStore(dir)
+	made := time.Now().Add(-time.Minute)
+	enqueue := func(at time.Time, deferFor time.Duration) bool {
+		t.Helper()
+		item := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", at, queuedNudgeOptions{})
+		item.DeliverAfter = item.DeliverAfter.Add(deferFor)
+		absorbed, err := enqueueCoalescingNudgeWithStore(dir, store, item)
+		if err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+		return absorbed
+	}
+	if enqueue(made.Add(time.Second), time.Hour) {
+		t.Fatal("the first nudge was absorbed by an empty queue")
+	}
+	if enqueue(made.Add(time.Second), 0) {
+		t.Fatal("a nudge due now was absorbed by one due in an hour")
+	}
+	if !enqueue(made, 0) {
+		t.Fatal("a nudge made a second earlier was queued beside an identical one that is due")
+	}
+}
+
 // PR 59 review F6: senders at the same moment queue one copy between them, and
 // leave no open shadow bead for the copies not queued.
 func TestConcurrentIdenticalSessionNudgesQueueOnce(t *testing.T) {

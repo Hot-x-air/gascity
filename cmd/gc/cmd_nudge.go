@@ -3946,7 +3946,9 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 
 // sessionNudgeStandsInFor reports whether existing, a pending item, may stand
 // in for item: an identical session nudge for the same session generation, due
-// no later. The session would read the same text once either way, so gc session
+// at now or no later than item. Two senders' clock readings can reach the queue
+// in either order, so a copy that is due already counts whichever was made
+// first. The session would read the same text once either way, so gc session
 // nudge queues no copy: one session collected up to 34 queued "check for
 // assigned work" nudges, 5.7 a minute arriving city-wide, each a wisp row and
 // an open shadow bead (gc-snsf.247).
@@ -3955,12 +3957,12 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 // a copy near its expiry or its attempt limit never stands in for a request it
 // may not deliver. A target sent the same text all day so queues at most one
 // copy per half-lifetime.
-func sessionNudgeStandsInFor(existing, item queuedNudge) bool {
+func sessionNudgeStandsInFor(existing, item queuedNudge, now time.Time) bool {
 	return existing.Reference == nil && item.Reference == nil &&
 		existing.Agent == item.Agent && existing.SessionID == item.SessionID &&
 		existing.ContinuationEpoch == item.ContinuationEpoch &&
 		existing.Source == item.Source && existing.Message == item.Message &&
-		!existing.DeliverAfter.After(item.DeliverAfter) &&
+		(!existing.DeliverAfter.After(item.DeliverAfter) || !existing.DeliverAfter.After(now)) &&
 		queuedNudgeFreshEnoughToCoalesce(existing, item)
 }
 
