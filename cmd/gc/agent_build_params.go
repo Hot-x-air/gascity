@@ -75,6 +75,9 @@ type agentBuildParams struct {
 	// write back only to sessionBeads, the primary mutable snapshot.
 	sessionCensusRigStores         map[string]beads.Store
 	sessionCensusSuspendedRigPaths map[string]bool
+	// availabilityReads shares that lock-time census between the build's
+	// concurrent pool creates.
+	availabilityReads *poolAvailabilityReads
 
 	// assignedWorkBeads is the actionable assigned-work snapshot for this
 	// build. Pool new-tier materialization uses it to avoid treating sessions
@@ -328,6 +331,8 @@ func baseAgentBuildParams(cityName, cityPath string, cfg *config.City, sp runtim
 		beadNames:       make(map[string]string),
 		stderr:          stderr,
 		sessionProvider: cfg.Session.Provider,
+
+		availabilityReads: &poolAvailabilityReads{},
 	}
 }
 
