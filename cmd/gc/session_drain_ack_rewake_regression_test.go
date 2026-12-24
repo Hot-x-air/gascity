@@ -340,24 +340,32 @@ type namedOrphanFake struct {
 }
 
 func (f *namedOrphanFake) Start(ctx context.Context, name string, cfg runtime.Config) error {
-	if err := f.ownerlessFake.Fake.Start(ctx, name, cfg); err != nil {
+	of := f.ownerlessFake
+	if err := of.Start(ctx, name, cfg); err != nil {
 		return err
 	}
-	f.ownerlessFake.visible[name] = true
-	f.ownerlessFake.live[name] = true
-	delete(f.ownerlessFake.dead, name)
+	of.visible[name] = true
+	of.live[name] = true
+	delete(of.dead, name)
 	return nil
 }
 
-// TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement reproduces the
-// gc-snsf.264 wedge: the named session's old row was deleted while its tmux
-// runtime stayed alive with GC_DRAIN_ACK=1; the replacement row has the same
-// session name, a new instance token, and sits in drain-ack-stop-pending. The
-// token fence skips every ordinary stop because the runtime belongs to the
-// missing row. The ownerless reap must stop that acknowledged orphan on a
-// confirmed sighting, and the named session must be recreated under the
-// replacement row.
-func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) {
+// namedOrphanCase is the gc-snsf.264 wedge: the named session's old row was
+// deleted while its tmux runtime stayed alive with GC_DRAIN_ACK=1, and the
+// replacement row seat holds the same session name in drain-ack-stop-pending.
+type namedOrphanCase struct {
+	*ownerlessCase
+	cfg   *config.City
+	seat  beads.Bead
+	name  string
+	now   time.Time
+	owner *ownerlessReap
+	// reap runs one closed-bead reap tick at at.
+	reap func(at time.Time) int
+}
+
+func newNamedOrphanCase(t *testing.T) *namedOrphanCase {
+	t.Helper()
 	now := time.Now().UTC()
 	cityPath := t.TempDir()
 	cfg := &config.City{
@@ -429,7 +437,6 @@ func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) 
 			t.Fatalf("set orphan runtime %s: %v", k, err)
 		}
 	}
-	sp := &namedOrphanFake{ownerlessFake: oc.sp}
 	tickReap := func(at time.Time) int {
 		before, err := loadSessionBeads(store)
 		if err != nil {
@@ -437,9 +444,25 @@ func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) 
 		}
 		ownerless.now = at
 		ownerless.clock = func() time.Time { return at }
-		return reapRuntimesBoundToClosedBeadsWith(store, newSessionBeadSnapshot(before), nil, sp, nil, cityPath, ownerless, &oc.stderr)
+		return reapRuntimesBoundToClosedBeadsWith(store, newSessionBeadSnapshot(before), nil, oc.sp, nil, cityPath, ownerless, &oc.stderr)
 	}
 
+	return &namedOrphanCase{ownerlessCase: oc, cfg: cfg, seat: seat, name: sessionName, now: now, owner: ownerless, reap: tickReap}
+}
+
+// TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement reproduces the
+// gc-snsf.264 wedge: the named session's old row was deleted while its tmux
+// runtime stayed alive with GC_DRAIN_ACK=1; the replacement row has the same
+// session name, a new instance token, and sits in drain-ack-stop-pending. The
+// token fence skips every ordinary stop because the runtime belongs to the
+// missing row. The ownerless reap must stop that acknowledged orphan on a
+// confirmed sighting, and the named session must be recreated under the
+// replacement row.
+func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) {
+	c := newNamedOrphanCase(t)
+	oc, cfg, cityPath, store, seat, sessionName, now, tickReap := c.ownerlessCase, c.cfg, c.city, c.store, c.seat, c.name, c.now, c.reap
+	rec := c.rec
+	sp := &namedOrphanFake{ownerlessFake: c.sp}
 	if n := tickReap(now); n != 0 || oc.sp.stopCalls[sessionName] != 0 {
 		t.Fatalf("first sighting: reaped %d, stops %d; want the acked orphan left running until confirmed; stderr=%q", n, oc.sp.stopCalls[sessionName], oc.stderr.String())
 	}
@@ -448,6 +471,12 @@ func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) 
 	}
 	if sp.IsRunning(sessionName) {
 		t.Fatal("ownerless runtime is still running after its confirmed reap")
+	}
+	if len(rec.Events) != 1 || !strings.Contains(rec.Events[0].Message, "stopped live runtime") || !strings.Contains(rec.Events[0].Message, seat.ID) {
+		t.Fatalf("events %+v, want one saying a live runtime was stopped for replacement row %s", rec.Events, seat.ID)
+	}
+	if got := oc.stderr.String(); !strings.Contains(got, "stopped live runtime") || !strings.Contains(got, seat.ID) {
+		t.Fatalf("stderr %q, want it to say a live runtime was stopped for replacement row %s", got, seat.ID)
 	}
 
 	dops := newDrainOps(sp)
@@ -468,5 +497,169 @@ func TestOwnerlessAckedRuntimeStopsForNamedStopPendingReplacement(t *testing.T) 
 	}
 	if !recreated {
 		t.Fatalf("named session %s was not recreated after its ownerless runtime was reaped\n%s", sessionName, out.String())
+	}
+}
+
+func (c *namedOrphanCase) setRow(t *testing.T, key, value string) {
+	t.Helper()
+	if err := c.store.SetMetadata(c.seat.ID, key, value); err != nil {
+		t.Fatalf("set row %s: %v", key, err)
+	}
+}
+
+func (c *namedOrphanCase) setAck(t *testing.T, value string) {
+	t.Helper()
+	if err := c.sp.SetMeta(c.name, "GC_DRAIN_ACK", value); err != nil {
+		t.Fatalf("set GC_DRAIN_ACK: %v", err)
+	}
+}
+
+// TestOwnerlessLiveRuntimeRefusals: each gate of the live exception, on its
+// own, leaves the wedge's runtime running.
+func TestOwnerlessLiveRuntimeRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(t *testing.T, c *namedOrphanCase)
+	}{
+		{"no drain ack", func(t *testing.T, c *namedOrphanCase) { c.setAck(t, "") }},
+		{"row not parked", func(t *testing.T, c *namedOrphanCase) {
+			c.setRow(t, "state", "active")
+			c.setRow(t, "state_reason", "")
+		}},
+		{"row not a named session", func(t *testing.T, c *namedOrphanCase) { c.setRow(t, namedSessionMetadataKey, "") }},
+		{"attached", func(_ *testing.T, c *namedOrphanCase) { c.sp.attached[c.name] = true }},
+		{"young", func(_ *testing.T, c *namedOrphanCase) { c.sp.created[c.name] = c.now }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newNamedOrphanCase(t)
+			c.owner.grace = time.Hour
+			c.sp.created[c.name] = c.now.Add(-2 * time.Hour)
+			tc.set(t, c)
+			for i := range 3 {
+				if n := c.reap(c.now.Add(time.Duration(i) * ownerlessReapConfirmAfter)); n != 0 || c.sp.stopCalls[c.name] != 0 {
+					t.Fatalf("tick %d: reaped %d, stops %d; want the runtime left running; stderr=%q", i, n, c.sp.stopCalls[c.name], c.stderr.String())
+				}
+			}
+		})
+	}
+}
+
+// TestOwnerlessLiveRuntimeRechecksUnderTheLease: what changes after the
+// confirming check and before the lease refuses the stop, and the runtime then
+// needs two new sightings once it qualifies again.
+func TestOwnerlessLiveRuntimeRechecksUnderTheLease(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		change, again func(t *testing.T, c *namedOrphanCase)
+	}{
+		{
+			"ack removed",
+			func(t *testing.T, c *namedOrphanCase) { c.setAck(t, "") },
+			func(t *testing.T, c *namedOrphanCase) { c.setAck(t, "1") },
+		},
+		{
+			"row unparked",
+			func(t *testing.T, c *namedOrphanCase) { c.setRow(t, "state", "active") },
+			func(t *testing.T, c *namedOrphanCase) { c.setRow(t, "state", "draining") },
+		},
+		{
+			"row renamed",
+			func(t *testing.T, c *namedOrphanCase) { c.setRow(t, "session_name", "renamed") },
+			func(t *testing.T, c *namedOrphanCase) { c.setRow(t, "session_name", c.name) },
+		},
+		{
+			"row closed",
+			func(t *testing.T, c *namedOrphanCase) {
+				if err := c.store.Close(c.seat.ID); err != nil {
+					t.Fatalf("close row: %v", err)
+				}
+			},
+			nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newNamedOrphanCase(t)
+			changed := false
+			c.sp.onAttachRead = func(n int) {
+				if n == 2 { // the second sighting's check, the last read before the lease
+					changed = true
+					tc.change(t, c)
+				}
+			}
+			at := func(i int) int { return c.reap(c.now.Add(time.Duration(i) * ownerlessReapConfirmAfter)) }
+			at(0)
+			if n := at(1); !changed || n != 0 || c.sp.stopCalls[c.name] != 0 {
+				t.Fatalf("changed %v: reaped %d, stops %d; want the recheck under the lease to refuse; stderr=%q", changed, n, c.sp.stopCalls[c.name], c.stderr.String())
+			}
+			if tc.again == nil {
+				return
+			}
+			tc.again(t, c)
+			if n := at(2); n != 0 {
+				t.Fatalf("first sighting after qualifying again: reaped %d; want none", n)
+			}
+			if n := at(3); n != 1 {
+				t.Fatalf("second sighting after qualifying again: reaped %d; want 1; stderr=%q", n, c.stderr.String())
+			}
+		})
+	}
+}
+
+// TestOwnerlessLiveRuntimeNeedsTwoNewSightings: a live runtime that stops
+// qualifying between ticks loses its first sighting.
+func TestOwnerlessLiveRuntimeNeedsTwoNewSightings(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stop, again func(t *testing.T, c *namedOrphanCase)
+	}{
+		{
+			"ack, no ack, ack",
+			func(t *testing.T, c *namedOrphanCase) { c.setAck(t, "") },
+			func(t *testing.T, c *namedOrphanCase) { c.setAck(t, "1") },
+		},
+		{
+			"attach and detach",
+			func(_ *testing.T, c *namedOrphanCase) { c.sp.attached[c.name] = true },
+			func(_ *testing.T, c *namedOrphanCase) { c.sp.attached[c.name] = false },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newNamedOrphanCase(t)
+			at := func(i int) int { return c.reap(c.now.Add(time.Duration(i) * ownerlessReapConfirmAfter)) }
+			at(0)
+			tc.stop(t, c)
+			at(1)
+			tc.again(t, c)
+			if n := at(2); n != 0 {
+				t.Fatalf("first sighting after qualifying again: reaped %d; want none", n)
+			}
+			if n := at(3); n != 1 {
+				t.Fatalf("second sighting after qualifying again: reaped %d; want 1; stderr=%q", n, c.stderr.String())
+			}
+		})
+	}
+}
+
+// TestOwnerlessDoctorNamesTheLiveStop: the doctor reports a live runtime the
+// controller will stop by the reap's own rule.
+func TestOwnerlessDoctorNamesTheLiveStop(t *testing.T) {
+	c := newNamedOrphanCase(t)
+	findings := func() string {
+		sessions, err := loadSessionBeadSnapshot(c.store)
+		if err != nil {
+			t.Fatalf("loadSessionBeadSnapshot: %v", err)
+		}
+		got, err := ownerlessRuntimeFindings(c.owners(), sessions, c.sp, c.city, c.now, time.Minute)
+		if err != nil {
+			t.Fatalf("findings: %v", err)
+		}
+		return strings.Join(got, "\n")
+	}
+	if got := findings(); !strings.Contains(got, "the controller will stop it") || !strings.Contains(got, c.seat.ID) {
+		t.Fatalf("findings %q, want the live stop named with row %s", got, c.seat.ID)
+	}
+	c.setAck(t, "")
+	if got := findings(); !strings.Contains(got, "(alive)") {
+		t.Fatalf("findings %q, want the unacknowledged runtime left alive", got)
 	}
 }

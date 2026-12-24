@@ -318,7 +318,7 @@ func TestOwnerlessRuntimeFindings(t *testing.T) {
 	if err := c.sp.SetMeta("nocity", "GC_SESSION_ID", "gc-third"); err != nil {
 		t.Fatal(err)
 	}
-	findings, err := ownerlessRuntimeFindings(c.owners(), c.sp, c.city, ownerlessT0, time.Minute)
+	findings, err := ownerlessRuntimeFindings(c.owners(), c.snapshot, c.sp, c.city, ownerlessT0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestOwnerlessRuntimeFindings(t *testing.T) {
 	}
 	// A store that cannot answer proves no owner gone: only the runtime
 	// without GC_SESSION_ID is named.
-	findings, err = ownerlessRuntimeFindings(ownerLookup{stores: []beads.Store{&ownerGetErrStore{MemStore: beads.NewMemStore(), err: errors.New("store unreachable")}}}, c.sp, c.city, ownerlessT0, time.Minute)
+	findings, err = ownerlessRuntimeFindings(ownerLookup{stores: []beads.Store{&ownerGetErrStore{MemStore: beads.NewMemStore(), err: errors.New("store unreachable")}}}, c.snapshot, c.sp, c.city, ownerlessT0, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestOwnerlessReapReadsEveryOwnerStore(t *testing.T) {
 			if c.sp.stopCalls["named-1"] != 0 {
 				t.Fatalf("stopped %d time(s); want it left running", c.sp.stopCalls["named-1"])
 			}
-			if findings, _ := ownerlessRuntimeFindings(c.owners(), c.sp, c.city, ownerlessT0, time.Minute); strings.Contains(strings.Join(findings, "\n"), "named-1") {
+			if findings, _ := ownerlessRuntimeFindings(c.owners(), c.snapshot, c.sp, c.city, ownerlessT0, time.Minute); strings.Contains(strings.Join(findings, "\n"), "named-1") {
 				t.Fatalf("findings %q name a runtime whose owner is not proven missing", findings)
 			}
 		})
@@ -495,7 +495,7 @@ func TestOwnerlessLivenessErrorLeavesTheRuntime(t *testing.T) {
 			if c.sp.stopCalls["named-1"] != 0 {
 				t.Fatalf("stopped %d time(s); want the alive runtime left running", c.sp.stopCalls["named-1"])
 			}
-			if findings, _ := ownerlessRuntimeFindings(c.owners(), c.sp, c.city, ownerlessT0, time.Minute); !strings.Contains(strings.Join(findings, "\n"), "(liveness-error)") {
+			if findings, _ := ownerlessRuntimeFindings(c.owners(), c.snapshot, c.sp, c.city, ownerlessT0, time.Minute); !strings.Contains(strings.Join(findings, "\n"), "(liveness-error)") {
 				t.Fatalf("findings %q, want the liveness error named", findings)
 			}
 		})
