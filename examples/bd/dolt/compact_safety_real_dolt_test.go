@@ -4,6 +4,7 @@ package dolt_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/go-sql-driver/mysql" // long-running sessions for the live-session query
 )
 
 type safetyCity struct {
@@ -145,38 +148,44 @@ func TestCompactRealDoltLiveSessionQuery(t *testing.T) {
 	body, _, _ := strings.Cut(rest, `")`)
 	query := "SELECT COUNT(*) FROM information_schema.processlist" + strings.ReplaceAll(body, "$probe_db", "beads")
 
-	run := func(q string) {
+	db, err := sql.Open("mysql", fmt.Sprintf("root@tcp(127.0.0.1:%d)/beads", city.port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// run leaves statement running on its own session.
+	run := func(statement string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		cmd := exec.CommandContext(ctx, city.doltPath, "--host", "127.0.0.1", "--port", fmt.Sprintf("%d", city.port),
-			"--user", "root", "--no-tls", "--use-db", "beads", "sql", "-q", q)
-		cmd.Env = append(filteredEnv("DOLT_CLI_PASSWORD"), "DOLT_CLI_PASSWORD=")
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			_ = cmd.Run()
+			_, _ = db.ExecContext(ctx, statement)
 		}()
 		t.Cleanup(func() {
 			cancel()
 			<-done
 		})
 	}
-	count := func() string { return city.query(query)[0] }
-	waitFor := func(want string) {
+	waitFor := func(countQuery, want string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for got := count(); got != want; got = count() {
-			if time.Now().After(deadline) {
-				t.Fatalf("live sessions = %s, want %s", got, want)
+		deadline := time.After(10 * time.Second)
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for got := city.query(countQuery)[0]; got != want; got = city.query(countQuery)[0] {
+			select {
+			case <-deadline:
+				t.Fatalf("%s = %s, want %s", countQuery, got, want)
+			case <-tick.C:
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
 
-	waitFor("0")
-	run("SELECT SLEEP(8)")
-	time.Sleep(time.Second)
-	waitFor("0")
+	waitFor(query, "0")
+	const read = "SELECT SLEEP(8)"
+	run(read)
+	waitFor("SELECT COUNT(*) FROM information_schema.processlist WHERE info = '"+read+"'", "1")
+	waitFor(query, "0") // the read is running and does not count
 	run("INSERT INTO a SELECT 100 + SLEEP(4)")
-	waitFor("1")
-	waitFor("0") // the writer goes quiet
+	waitFor(query, "1")
+	waitFor(query, "0") // the writer goes quiet
 }

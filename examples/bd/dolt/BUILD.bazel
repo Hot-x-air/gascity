@@ -183,6 +183,7 @@ go_test(
         "//internal/orders",
         "//internal/testenv",
         "//internal/workdir",
+        "@com_github_go_sql_driver_mysql//:mysql",
     ] + select({
         "@rules_go//go/platform:aix": [
             "//internal/formula",
