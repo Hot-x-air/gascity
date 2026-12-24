@@ -33,6 +33,7 @@ if [ -n "$staged_go_files" ]; then
     {
       echo "pre-commit: GC_PRECOMMIT_LINT=ci: nogo lint and vet NOT run here."
       echo "pre-commit: do not merge until CI nogo has passed on the exact head (fork: fork-verify, job nogo)."
+      echo "pre-commit: fork-verify starts by itself only for feat/** and fix/** branches; for any other, after the push: gh workflow run fork-verify.yml -R <your-fork> --ref $(git branch --show-current)"
     } >&2
     ;;
   *)

@@ -35,6 +35,8 @@ jobs:
           dolt-version: ${{ env.DOLT_VERSION }}
           bd-version: ${{ env.BD_VERSION }}
           install-claude-cli: "false"
+      - name: CI route — the hook switches and the nogo job (gc-snsf.133)
+        run: bash scripts/test-ci-route.sh
       - name: Build (compiles the whole tree — catches compile errors the macOS ICU break hides)
         run: go build ./...
       - name: Vet changed package
@@ -63,13 +65,13 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
+      # No shared cache: a fork's own CI must not read it (TESTING.md).
       - uses: ./.github/actions/setup-bazel
-        env:
-          BAZEL_FORK_CACHE: "true"
       - uses: ./.github/actions/llvm-archive-cache
       - name: nogo over the changed packages
         run: |
           git fetch --no-tags --filter=blob:none origin refs/heads/live
-          make lint-changed LINT_CHANGED_SCOPE=tracked \
-            LINT_CHANGED_REF="$(git merge-base FETCH_HEAD HEAD)" \
-            NOGO_BUILD_FLAGS="--config=fork-cache --keep_going --output_groups=nogo_fix --local_resources=cpu=1"
+          # Assigned on its own line, so a failed merge base fails the step.
+          base="$(git merge-base FETCH_HEAD HEAD)"
+          make lint-changed LINT_CHANGED_SCOPE=tracked LINT_CHANGED_REF="$base" \
+            NOGO_BUILD_FLAGS="--keep_going --output_groups=nogo_fix --local_resources=cpu=1"
