@@ -105,7 +105,7 @@ func TestPinnedBeadsMigrationsMatchCLIPin(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read migration: %v", err)
 			}
-			fmt.Fprintf(digest, "%s/%s %x\n", dir, entry.Name(), sha256.Sum256(content))
+			_, _ = fmt.Fprintf(digest, "%s/%s %x\n", dir, entry.Name(), sha256.Sum256(content)) // a hash never fails to write
 		}
 	}
 	if got := hex.EncodeToString(digest.Sum(nil)); got != cliMigrationsDigest {
