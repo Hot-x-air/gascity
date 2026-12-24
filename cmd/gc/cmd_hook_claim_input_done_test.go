@@ -542,11 +542,11 @@ func TestRetireDoneWorkflowCandidatesRetiresBuiltAndKeepsWaiting(t *testing.T) {
 			return workflowInputDone(ctx, beadstest.Work(store), candidate, ids, prove)
 		},
 		RetireWorkflow: func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
-			return skipDoneWorkflow(store, verdict.RootID)
+			return skipDoneWorkflow(context.Background(), store, verdict.RootID)
 		},
 	}
 	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"rig/worker"}}
-	kept := retireDoneWorkflowCandidates([]beads.Bead{builtStep, waitStep}, opts, ops, "/work", io.Discard)
+	kept := scanAndRetire([]beads.Bead{builtStep, waitStep}, opts, ops, io.Discard)
 	if len(kept) != 1 || kept[0].ID != waitStep.ID {
 		t.Fatalf("kept = %v, want only waiting step %s", kept, waitStep.ID)
 	}
@@ -576,7 +576,7 @@ func TestSkipDoneWorkflowClosesRootAndSteps(t *testing.T) {
 		t.Fatalf("update step: %v", err)
 	}
 
-	if err := skipDoneWorkflow(store, root.ID); err != nil {
+	if err := skipDoneWorkflow(context.Background(), store, root.ID); err != nil {
 		t.Fatalf("skipDoneWorkflow: %v", err)
 	}
 	for _, id := range []string{root.ID, step.ID} {
@@ -787,7 +787,7 @@ func TestSkipDoneWorkflowPreservesRecordedOutcomesAndExistingMetadata(t *testing
 		t.Fatal(err)
 	}
 
-	if err := skipDoneWorkflow(store, root.ID); err != nil {
+	if err := skipDoneWorkflow(context.Background(), store, root.ID); err != nil {
 		t.Fatalf("skipDoneWorkflow: %v", err)
 	}
 
