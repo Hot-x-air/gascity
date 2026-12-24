@@ -4,6 +4,8 @@ go_library(
     name = "relay",
     srcs = [
         "bridge.go",
+        "clock_other.go",
+        "clock_unix.go",
         "die_darwin.go",
         "die_exec.go",
         "die_linux.go",
