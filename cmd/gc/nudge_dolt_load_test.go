@@ -374,7 +374,7 @@ func TestClosedTargetExpiryReturnsQueueErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var checks closedTargetNudgeChecks
 			emptyCensus := func() ([]session.Info, error) { return nil, nil }
-			n, err := expireNudgesForClosedSessions(&tc.queue, dir, &config.City{}, beads.SessionStore{Store: store}, emptyCensus, &checks, now)
+			n, err := expireNudgesForClosedSessions(&tc.queue, dir, "test-city", &config.City{}, beads.SessionStore{Store: store}, emptyCensus, &checks, now)
 			if n != 0 || !errors.Is(err, tc.wantErr) {
 				t.Fatalf("expire = %d, %v; want 0, %v", n, err, tc.wantErr)
 			}
@@ -401,14 +401,14 @@ func TestClosedTargetExpiryRereadsAReopenedSession(t *testing.T) {
 	var checks closedTargetNudgeChecks
 	sessions := beads.SessionStore{Store: store}
 	later := time.Now().Add(nudgeClosedTargetGrace + time.Minute)
-	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 1 {
+	if n, err := expireNudgesForClosedSessions(queue, dir, "test-city", &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 1 {
 		t.Fatalf("first pass = %d, %v; want 1 expired", n, err)
 	}
 	open := "open"
 	if err := store.Update(sess.ID, beads.UpdateOpts{Status: &open}); err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 0 {
+	if n, err := expireNudgesForClosedSessions(queue, dir, "test-city", &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 0 {
 		t.Fatalf("pass after reopen = %d, %v; want 0 (the store says open)", n, err)
 	}
 	if queue.calls != 1 {
@@ -441,7 +441,7 @@ func TestClosedTargetExpiryWaitsOutTheGrace(t *testing.T) {
 	emptyCensus := func() ([]session.Info, error) { return nil, nil }
 	var checks closedTargetNudgeChecks
 	sessions := beads.SessionStore{Store: store}
-	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, now); err != nil || n != 1 {
+	if n, err := expireNudgesForClosedSessions(queue, dir, "test-city", &config.City{}, sessions, emptyCensus, &checks, now); err != nil || n != 1 {
 		t.Fatalf("expire = %d, %v; want 1", n, err)
 	}
 	if !queue.closed[old.ID] || queue.closed[recent.ID] {
@@ -451,7 +451,7 @@ func TestClosedTargetExpiryWaitsOutTheGrace(t *testing.T) {
 		t.Fatalf("checks = %v, want %s recorded for a later read", checks.checkedAt, recent.ID)
 	}
 	later := now.Add(nudgeClosedTargetRecheckAfter)
-	if n, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 2 || !queue.closed[recent.ID] {
+	if n, err := expireNudgesForClosedSessions(queue, dir, "test-city", &config.City{}, sessions, emptyCensus, &checks, later); err != nil || n != 2 || !queue.closed[recent.ID] {
 		t.Fatalf("expire after the grace = %d, %v (%v); want %s expired too", n, err, queue.closed, recent.ID)
 	}
 }
@@ -467,14 +467,14 @@ func TestClosedTargetExpiryPrunesItsChecks(t *testing.T) {
 	emptyCensus := func() ([]session.Info, error) { return nil, nil }
 	var checks closedTargetNudgeChecks
 	sessions := beads.SessionStore{Store: store}
-	if n, _ := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, time.Now()); n != 0 {
+	if n, _ := expireNudgesForClosedSessions(queue, dir, "test-city", &config.City{}, sessions, emptyCensus, &checks, time.Now()); n != 0 {
 		t.Fatalf("expired %d for an open session, want 0", n)
 	}
 	if _, ok := checks.checkedAt[sess.ID]; !ok {
 		t.Fatalf("checks = %v, want %s recorded as read and open", checks.checkedAt, sess.ID)
 	}
 	queue.targets = nil
-	if _, err := expireNudgesForClosedSessions(queue, dir, &config.City{}, sessions, emptyCensus, &checks, time.Now()); err != nil {
+	if _, err := expireNudgesForClosedSessions(queue, dir, "test-city", &config.City{}, sessions, emptyCensus, &checks, time.Now()); err != nil {
 		t.Fatalf("expire: %v", err)
 	}
 	if len(checks.checkedAt) != 0 {
@@ -489,7 +489,7 @@ func TestClosedTargetExpiryFailedCensusExpiresNothing(t *testing.T) {
 	failing := func() ([]session.Info, error) { return nil, errors.New("store down") }
 	var checks closedTargetNudgeChecks
 	store := beads.NewMemStore()
-	if n, err := expireNudgesForClosedSessions(queue, t.TempDir(), &config.City{}, beads.SessionStore{Store: store}, failing, &checks, time.Now()); err == nil || n != 0 {
+	if n, err := expireNudgesForClosedSessions(queue, t.TempDir(), "test-city", &config.City{}, beads.SessionStore{Store: store}, failing, &checks, time.Now()); err == nil || n != 0 {
 		t.Fatalf("expire = %d, %v; want 0 and the census error", n, err)
 	}
 	if queue.calls != 0 {
@@ -540,8 +540,188 @@ func TestQueuedNudgeFreshEnoughToCoalesce(t *testing.T) {
 	if queuedNudgeFreshEnoughToCoalesce(failed, item) {
 		t.Fatal("a copy with a failed attempt coalesced")
 	}
+	sent := fresh
+	sent.DeliveryBatch = "batch-1"
+	if queuedNudgeFreshEnoughToCoalesce(sent, item) {
+		t.Fatal("a copy that may have been delivered already coalesced")
+	}
 	old := newQueuedNudgeWithOptions("worker", "check", "session", now.Add(-item.ExpiresAt.Sub(item.CreatedAt)+time.Minute), queuedNudgeOptions{})
 	if queuedNudgeFreshEnoughToCoalesce(old, item) {
 		t.Fatalf("a copy a minute from expiry (%s) coalesced", old.ExpiresAt)
+	}
+}
+
+// PR 59 review F3: a sender whose wake fails rolls back what it queued, but not
+// an item another sender was meanwhile told is queued for it too.
+func TestRollbackKeepsANudgeAnotherSenderCoalescedOnto(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	store := openNudgeBeadStore(dir)
+	first := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", time.Now(), queuedNudgeOptions{})
+	if absorbed, err := enqueueCoalescingNudgeWithStore(dir, store, first); err != nil || absorbed {
+		t.Fatalf("first enqueue = absorbed %v, %v; want queued", absorbed, err)
+	}
+	second := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", time.Now(), queuedNudgeOptions{})
+	if absorbed, err := enqueueCoalescingNudgeWithStore(dir, store, second); err != nil || !absorbed {
+		t.Fatalf("second enqueue = absorbed %v, %v; want absorbed", absorbed, err)
+	}
+	if err := rollbackQueuedNudge(dir, store, first, "managed wake failed"); err != nil {
+		t.Fatalf("rollbackQueuedNudge: %v", err)
+	}
+	pending, _, dead, err := listQueuedNudges(dir, "worker", time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudges: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != first.ID || len(dead) != 0 {
+		t.Fatalf("pending %+v dead %+v, want the shared nudge still pending", pending, dead)
+	}
+
+	// An item nobody else counts on is still rolled back.
+	alone := newQueuedNudgeWithOptions("worker", "review PR 12", "session", time.Now(), queuedNudgeOptions{})
+	if _, err := enqueueCoalescingNudgeWithStore(dir, store, alone); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if err := rollbackQueuedNudge(dir, store, alone, "managed wake failed"); err != nil {
+		t.Fatalf("rollbackQueuedNudge(alone): %v", err)
+	}
+	if pending, _, dead, _ = listQueuedNudges(dir, "worker", time.Now()); len(pending) != 1 || len(dead) != 1 {
+		t.Fatalf("pending/dead = %d/%d after rolling back an unshared nudge, want 1/1", len(pending), len(dead))
+	}
+}
+
+// PR 59 review F6: senders at the same moment queue one copy between them, and
+// leave no open shadow bead for the copies not queued.
+func TestConcurrentIdenticalSessionNudgesQueueOnce(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	store := openNudgeBeadStore(dir)
+	const senders = 8
+	errs := make(chan error, senders)
+	start := make(chan struct{})
+	for i := 0; i < senders; i++ {
+		go func() {
+			<-start
+			item := newQueuedNudgeWithOptions("worker", "check for assigned work", "session", time.Now(), queuedNudgeOptions{})
+			_, err := enqueueCoalescingNudgeWithStore(dir, store, item)
+			errs <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < senders; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+	}
+	pending, _, _, err := listQueuedNudges(dir, "worker", time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudges: %v", err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending = %d, want 1", len(pending))
+	}
+	open, err := store.List(beads.ListQuery{Label: "gc:nudge", TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("List shadows: %v", err)
+	}
+	if len(open) != 1 {
+		t.Fatalf("open shadow beads = %d, want 1", len(open))
+	}
+}
+
+// PR 59 review F1: a configured named session's closed bead reopens under the
+// same id, however long it was suspended, drained or the city was stopped.
+func TestClosedTargetExpiryKeepsNudgesForAConfiguredNamedSession(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		wantDead   int
+	}{
+		{name: "still configured", configured: true, wantDead: 0},
+		{name: "removed from the config", configured: false, wantDead: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := openNudgeBeadStore(dir).Store
+			cr := closedTargetTestRuntime(dir, store)
+			if tc.configured {
+				cr.cfg.Agents = []config.Agent{{Name: "keeper"}}
+				cr.cfg.NamedSessions = []config.NamedSession{{Template: "keeper", Mode: "always"}}
+			}
+			named, err := store.Create(beads.Bead{
+				Title: "keeper", Type: session.BeadType, Status: "open",
+				Labels: []string{session.LabelSession},
+				Metadata: map[string]string{
+					"session_name":                       "test-city--keeper",
+					"configured_named_session":           "true",
+					session.NamedSessionIdentityMetadata: "keeper",
+				},
+			})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			item := newQueuedNudgeWithOptions("keeper", "check for assigned work", "session", time.Now(), queuedNudgeOptions{SessionID: named.ID})
+			if err := enqueueQueuedNudge(dir, item); err != nil {
+				t.Fatalf("enqueueQueuedNudge: %v", err)
+			}
+			if err := store.Close(named.ID); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			// A fresh runtime's first pass is the city start: nothing has
+			// reopened the session yet.
+			cr.runNudgeMailSweepWatchdog(cr.cfg, time.Now().Add(nudgeClosedTargetGrace+time.Hour))
+			pending, _, dead, err := listQueuedNudges(dir, "keeper", time.Now())
+			if err != nil {
+				t.Fatalf("listQueuedNudges: %v", err)
+			}
+			if len(dead) != tc.wantDead || len(pending) != 1-tc.wantDead {
+				t.Fatalf("pending/dead = %d/%d, want %d/%d", len(pending), len(dead), 1-tc.wantDead, tc.wantDead)
+			}
+		})
+	}
+}
+
+// PR 59 review F5: a delivery from the poll loop, not just its observation,
+// finds the session by the cached id.
+func TestNudgePollDeliveryWithCachedIDMakesNoSessionScan(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	base := openNudgeBeadStore(dir).Store
+	sess := createClosedTargetTestSession(t, base, "sess-worker", "worker")
+	fake := runtime.NewFake()
+	startFakeSessionWithID(t, fake, "sess-worker", sess.ID)
+	store := &sessionScanCountingStore{Store: base}
+	target := nudgeTarget{
+		cityPath:    dir,
+		agent:       config.Agent{Name: "worker"},
+		alias:       "worker",
+		resolved:    &config.ResolvedProvider{Name: "codex"},
+		sessionID:   sess.ID,
+		sessionName: "sess-worker",
+	}
+	cache := &nudgePollSessionCache{}
+	obs, err := cache.observe(target, store, fake)
+	if err != nil || cache.id != sess.ID {
+		t.Fatalf("observe = cached id %q, err %v; want %q", cache.id, err, sess.ID)
+	}
+	deliver := func(target nudgeTarget, text string) int {
+		t.Helper()
+		item := newQueuedNudgeWithOptions("worker", text, "session", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: sess.ID})
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatalf("enqueueQueuedNudge: %v", err)
+		}
+		before := store.lists
+		delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, fake, 0, obs)
+		if err != nil || !delivered {
+			t.Fatalf("delivery of %q = %v, %v; want delivered", text, delivered, err)
+		}
+		return store.lists - before
+	}
+	if got := deliver(target, "by name"); got == 0 {
+		t.Fatal("a delivery without the cached id made no scan; the test counts nothing")
+	}
+	target.observedSessionID = cache.id
+	if got := deliver(target, "by id"); got != 0 {
+		t.Fatalf("a delivery with the cached id made %d session scans, want 0", got)
 	}
 }

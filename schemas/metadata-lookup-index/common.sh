@@ -45,6 +45,11 @@ VERSIONED_TABLE=issues
 # nothing is staged; the caller recognises the refusal by this name.
 REFUSAL_TABLE=gc-metadata-index-refused-issues-has-row-changes
 
+# STAGED_REFUSAL_TABLE is staged instead of issues when another session has
+# staged some other table: DOLT_COMMIT takes everything staged, so the commit
+# would carry that session's change under this migration's message.
+STAGED_REFUSAL_TABLE=gc-metadata-index-refused-other-table-staged
+
 metadata_index_expression() {
     local key="$1"
     printf "JSON_UNQUOTE(JSON_EXTRACT(metadata, '\$.\"%s\"'))" "$key"
@@ -125,6 +130,22 @@ versioned_table_has_row_changes() {
     printf '%s\n' "$output" | tail -n +2 | tr -d '\r' | awk -F, '$2 == "true" || $2 == "1" { found = 1 } END { print found ? 1 : 0 }'
 }
 
+# lookup_indexes_in_place prints 1 when every lookup index is in the working
+# set and every issues one is in HEAD too, so there is nothing to do, else 0.
+lookup_indexes_in_place() {
+    local entry table name present in_head
+    for entry in "${METADATA_INDEXES[@]}"; do
+        IFS='|' read -r table name _ <<<"$entry"
+        present=$(metadata_index_present "$table" "$name") || exit 1
+        if [ "$present" != 1 ]; then
+            printf '0\n'
+            return 0
+        fi
+    done
+    in_head=$(head_index_count) || exit 1
+    if [ "$in_head" = "$(versioned_index_count)" ]; then printf '1\n'; else printf '0\n'; fi
+}
+
 # head_index_count prints how many of the issues lookup indexes HEAD's
 # definition of issues has, by name. SHOW INDEX takes no AS OF on Dolt 2.7.2;
 # SHOW CREATE TABLE does. It dies when it cannot read HEAD: call it as
@@ -166,7 +187,8 @@ versioned_index_count() {
 # row another session writes meanwhile is not in it. The check picks the table
 # to stage. With row changes it picks REFUSAL_TABLE, which does not exist, so
 # DOLT_ADD fails and nothing is staged; if the check itself fails, the session
-# stops before DOLT_ADD. Either way the commit fails closed.
+# stops before DOLT_ADD. Either way the commit fails closed. A table another
+# session has staged is refused the same way, through STAGED_REFUSAL_TABLE.
 #
 # Whether a commit is needed is the caller's decision, from HEAD (see
 # head_index_count), not from whether this run changed the working set: a run
@@ -178,7 +200,9 @@ commit_metadata_index_change() {
         USE \`$DOLT_DB\`;
         START TRANSACTION;
         SET @gc_metadata_index_stage = (
-            SELECT IF(COUNT(*) = 0, '$VERSIONED_TABLE', '$REFUSAL_TABLE')
+            SELECT IF(COUNT(*) <> 0, '$REFUSAL_TABLE', IF(
+                (SELECT COUNT(*) FROM dolt_status WHERE staged AND table_name <> '$VERSIONED_TABLE') <> 0,
+                '$STAGED_REFUSAL_TABLE', '$VERSIONED_TABLE'))
             FROM dolt_diff_summary('HEAD', 'WORKING')
             WHERE to_table_name = '$VERSIONED_TABLE' AND data_change);
         CALL DOLT_ADD(@gc_metadata_index_stage);
@@ -190,6 +214,9 @@ commit_metadata_index_change() {
             # also names REFUSAL_TABLE when the check itself fails.
             *"$REFUSAL_TABLE do not exist"*|*"not found: $REFUSAL_TABLE"*)
                 die "$VERSIONED_TABLE has uncommitted row changes; not committing them with the index change (the index change stays in the working set; rerun once those rows are committed)"
+                ;;
+            *"$STAGED_REFUSAL_TABLE do not exist"*|*"not found: $STAGED_REFUSAL_TABLE"*)
+                die "another session has staged a table other than $VERSIONED_TABLE; not committing it with the index change (the index change stays in the working set; rerun once that table is committed)"
                 ;;
             *"nothing to commit"*|*"Nothing to commit"*)
                 # A concurrent writer's DOLT_COMMIT('-A') can take the

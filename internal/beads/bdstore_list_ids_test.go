@@ -113,31 +113,32 @@ func TestBdStoreListIDPushdownFallsBackWhenRefused(t *testing.T) {
 }
 
 // gc-snsf.247 (review F4): the same lookup's wisp leg, bd query, is narrowed
-// to the ID set too, not left reading every closed wisp.
-func TestBdStoreListPushesIDsToBdQueryWispLeg(t *testing.T) {
+// to a single ID too, not left reading every closed wisp.
+func TestBdStoreListPushesOneIDToBdQueryWispLeg(t *testing.T) {
 	fake := &idListBd{closedRows: []string{"gc-a"}}
 	s := beads.NewBdStore("/city", fake.runner)
-	if _, err := s.List(beads.ListQuery{IDs: []string{"gc-a", "gc-wisp-b"}, TierMode: beads.TierBoth, Status: "closed"}); err != nil {
+	if _, err := s.List(beads.ListQuery{IDs: []string{"gc-wisp-b"}, TierMode: beads.TierBoth, Status: "closed"}); err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	queries := fake.queryCalls()
 	if len(queries) != 1 {
 		t.Fatalf("bd query calls = %v, want 1", queries)
 	}
-	want := "ephemeral=true AND status=closed AND (id=gc-a OR id=gc-wisp-b)"
+	want := "ephemeral=true AND status=closed AND id=gc-wisp-b"
 	if !strings.Contains(queries[0], want) {
 		t.Fatalf("bd query call = %q, want the clause %q", queries[0], want)
 	}
 }
 
-// An ID bd query would read as a wildcard, or a set over the cap, is not
-// pushed to the wisp leg; the read stays unnarrowed and Go filters it.
+// An ID bd query would read as a wildcard is not pushed to the wisp leg, nor is
+// a set of several IDs, which bd evaluates in Go over every wisp anyway; the
+// read stays unnarrowed and Go filters it.
 func TestBdStoreListDoesNotPushUnsafeIDsToBdQuery(t *testing.T) {
 	big := make([]string, 501)
 	for i := range big {
 		big[i] = fmt.Sprintf("gc-%d", i)
 	}
-	for _, ids := range [][]string{{"gc-*"}, {"gc-a", "rig/agent.name"}, big} {
+	for _, ids := range [][]string{{"gc-*"}, {"gc-a", "gc-wisp-b"}, {"gc-a", "rig/agent.name"}, big} {
 		fake := &idListBd{}
 		s := beads.NewBdStore("/city", fake.runner)
 		if _, err := s.List(beads.ListQuery{IDs: ids, TierMode: beads.TierBoth, Status: "closed"}); err != nil {

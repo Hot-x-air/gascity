@@ -71,8 +71,11 @@ type closedTargetNudgeExpirer interface {
 // census missed, one the store cannot find, or one that closed in the grace
 // keeps its nudges. Every queue key of a listed session that holds a nudge fence
 // (sessionHoldsNudgeFence) marks the items queued under it as adoptable, and
-// those stay for that successor. A census that fails expires nothing.
-func expireNudgesForClosedSessions(queue any, cityPath string, cfg *config.City, sessStore beads.SessionStore, liveCensus func() ([]session.Info, error), checks *closedTargetNudgeChecks, now time.Time) (int, error) {
+// those stay for that successor. A configured named session's closed bead is
+// not final while the city still configures it (closedNamedSessionMayReopen),
+// so its nudges stay however long it has been closed. A census that fails
+// expires nothing.
+func expireNudgesForClosedSessions(queue any, cityPath, cityName string, cfg *config.City, sessStore beads.SessionStore, liveCensus func() ([]session.Info, error), checks *closedTargetNudgeChecks, now time.Time) (int, error) {
 	expirer, ok := queue.(closedTargetNudgeExpirer)
 	if !ok || beads.IsNilStore(sessStore) || liveCensus == nil || checks == nil {
 		return 0, nil
@@ -108,7 +111,8 @@ func expireNudgesForClosedSessions(queue any, cityPath string, cfg *config.City,
 		}
 		budget--
 		b, err := sessStore.Get(id)
-		if err != nil || b.Status != "closed" || now.Sub(sessionClosedAt(b)) <= nudgeClosedTargetGrace {
+		if err != nil || b.Status != "closed" || now.Sub(sessionClosedAt(b)) <= nudgeClosedTargetGrace ||
+			closedNamedSessionMayReopen(b, cfg, cityName) {
 			checks.record(id, now)
 			continue
 		}
@@ -134,7 +138,7 @@ func (cr *CityRuntime) expireClosedTargetNudges(cfg *config.City, queue any, now
 		}
 		return snap.OpenInfos(), nil
 	}
-	n, err := expireNudgesForClosedSessions(queue, cr.cityPath, cfg, sessions, census, &cr.nudgeClosedTargetChecks, now)
+	n, err := expireNudgesForClosedSessions(queue, cr.cityPath, cr.cityName, cfg, sessions, census, &cr.nudgeClosedTargetChecks, now)
 	if cr.stderr == nil {
 		return
 	}
@@ -144,6 +148,17 @@ func (cr *CityRuntime) expireClosedTargetNudges(cfg *config.City, queue any, now
 	if n > 0 {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: expired %d queued nudges for closed sessions\n", cr.logPrefix, n) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// closedNamedSessionMayReopen reports whether the closed session bead b may
+// come back under its own id: the city still configures its named session, and
+// it kept its session_name, which an explicit close clears
+// (closedConfiguredNamedSessionBeadToReopen). A suspended or drained named
+// session is closed for as long as the operator leaves it so, and at a city
+// start this check runs before the pass that reopens it. Its nudges wait for
+// their own expiry.
+func closedNamedSessionMayReopen(b beads.Bead, cfg *config.City, cityName string) bool {
+	return strings.TrimSpace(b.Metadata["session_name"]) != "" && configuredNamedSessionBeadHasSpec(b, cfg, cityName)
 }
 
 // nudgeAdoptableQueueKeys returns every queue key of the sessions in infos

@@ -36,6 +36,20 @@ ensure_metadata_tables
 
 info "using Dolt database $DOLT_DB on $DOLT_HOST:$DOLT_PORT as $DOLT_USER"
 
+in_place=$(lookup_indexes_in_place) || exit 1
+if [ "$in_place" = 1 ]; then
+    for entry in "${METADATA_INDEXES[@]}"; do
+        IFS='|' read -r table name key <<<"$entry"
+        verify_metadata_index_definition "$table" "$name" "$key"
+        verify_metadata_index_plan "$table" "$name" "$key"
+        if [ "$table" = "$VERSIONED_TABLE" ]; then
+            verify_metadata_index_definition "$table" "$name" "$key" HEAD
+        fi
+    done
+    info "every lookup index is in place already; nothing to commit, nothing changed"
+    exit 0
+fi
+
 has_rows=$(versioned_table_has_row_changes) || exit 1
 if [ "$has_rows" = 1 ]; then
     die "$VERSIONED_TABLE has uncommitted row changes; refusing to start (nothing changed)"

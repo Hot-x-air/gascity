@@ -308,6 +308,41 @@ func TestMetadataLookupIndexMigrationOnScratchDolt(t *testing.T) {
 		h.wantIndexes("issues", "HEAD", true, issuesMetadataIndexes...)
 	})
 
+	// PR 59 review F7: DOLT_COMMIT takes everything staged, so a table another
+	// session has staged stops the commit, in both scripts.
+	t.Run("another session's staged table is refused", func(t *testing.T) {
+		h := newDB(t, "other_table_staged")
+		h.use("CREATE TABLE other (id int PRIMARY KEY); CALL DOLT_ADD('other');")
+		out, err := h.run("migrate.sh", nil)
+		if err == nil || !strings.Contains(out, "has staged a table other than issues") {
+			t.Fatalf("migrate with another table staged: err=%v, want the refusal\n%s", err, out)
+		}
+		h.wantIndexes("issues", "HEAD", false, issuesMetadataIndexes...)
+		h.use("CALL DOLT_COMMIT('-m', 'the other session');")
+		h.mustRun("migrate.sh")
+		h.wantIndexes("issues", "HEAD", true, issuesMetadataIndexes...)
+
+		h.use("CREATE TABLE other2 (id int PRIMARY KEY); CALL DOLT_ADD('other2');")
+		out, err = h.run("rollback.sh", nil)
+		if err == nil || !strings.Contains(out, "has staged a table other than issues") {
+			t.Fatalf("rollback with another table staged: err=%v, want the refusal\n%s", err, out)
+		}
+		h.wantIndexes("issues", "HEAD", true, issuesMetadataIndexes...)
+	})
+
+	// PR 59 review F8: with every index in place there is nothing to do, so
+	// another writer's uncommitted row is no reason to fail.
+	t.Run("a finished migration passes beside uncommitted rows", func(t *testing.T) {
+		h := newDB(t, "finished_beside_rows")
+		h.mustRun("migrate.sh")
+		h.use("INSERT INTO issues VALUES ('writer-row', 'open', '{}');")
+		before := h.commitCount()
+		h.mustRun("migrate.sh")
+		if after := h.commitCount(); after != before {
+			t.Fatalf("rerun made a Dolt commit (dolt_log count %s, was %s)", after, before)
+		}
+	})
+
 	// P20-3: wisps stays dolt_ignore'd. Its indexes are in the working set
 	// only, never in HEAD, and a run re-creates any that are missing without
 	// a new commit.

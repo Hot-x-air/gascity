@@ -3962,6 +3962,11 @@ func TestDoltStateWriteProviderKeepsInfraScopeForSamePID(t *testing.T) {
 // that moves the state to the live port holder keeps it only when the holder
 // is that server; otherwise doctor would point at another server's journal.
 func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.T) {
+	processStart := time.Date(2026, 12, 23, 5, 37, 0, 0, time.UTC)
+	origStartedAt := doltProcessStartedAtFn
+	doltProcessStartedAtFn = func(int) (time.Time, bool) { return processStart, true }
+	t.Cleanup(func() { doltProcessStartedAtFn = origStartedAt })
+	const recordedStart = "2026-12-20T01:00:00Z"
 	cityPath := t.TempDir()
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
@@ -3974,10 +3979,13 @@ func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.
 	for _, tc := range []struct {
 		name        string
 		recordedPID int
+		startedAt   string
 		wantScope   string
+		wantStarted string
 	}{
-		{name: "recorded for the port holder", recordedPID: listener.Process.Pid, wantScope: unit},
-		{name: "recorded for a stale pid", recordedPID: 999999, wantScope: ""},
+		{name: "recorded for the port holder", recordedPID: listener.Process.Pid, startedAt: recordedStart, wantScope: unit, wantStarted: recordedStart},
+		{name: "no start recorded", recordedPID: listener.Process.Pid, wantScope: unit, wantStarted: processStart.Format(time.RFC3339)},
+		{name: "recorded for a stale pid", recordedPID: 999999, startedAt: recordedStart, wantScope: "", wantStarted: processStart.Format(time.RFC3339)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repaired, ok := repairedManagedDoltRuntimeState(cityPath, layout, doltRuntimeState{
@@ -3986,9 +3994,13 @@ func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.
 				Port:       port,
 				DataDir:    layout.DataDir,
 				InfraScope: unit,
+				StartedAt:  tc.startedAt,
 			})
 			if !ok {
 				t.Fatal("repairedManagedDoltRuntimeState = not ok, want ok")
+			}
+			if repaired.StartedAt != tc.wantStarted {
+				t.Fatalf("repaired started_at = %q, want %q", repaired.StartedAt, tc.wantStarted)
 			}
 			if repaired.PID != listener.Process.Pid || repaired.InfraScope != tc.wantScope {
 				t.Fatalf("repaired pid=%d infra_scope=%q, want pid=%d infra_scope=%q",
