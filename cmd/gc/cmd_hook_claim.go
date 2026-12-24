@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,8 @@ const (
 	hookClaimReasonAgentSuspended             = "agent_suspended"
 	hookClaimReasonRigSuspended               = "rig_suspended"
 	// hookClaimReasonDeadline: the claim reached its read deadline before it
-	// could claim (writeHookClaimDeadline); the caller runs it again.
+	// could claim (writeHookClaimDeadline), or its write did not finish inside
+	// the write cap (writeHookClaimWriteDeadline); the caller runs it again.
 	hookClaimReasonDeadline = "deadline"
 )
 
@@ -296,6 +298,11 @@ type hookClaimOps struct {
 	// candidate is skipped because its claim write failed: the controller's
 	// claim-loop guard counts these (claim_loop_guard.go). Best-effort.
 	EmitClaimFailed func(beadID string, opts hookClaimOptions, err error)
+	// CountWriteTimeout records one more claim write of this seat that ran out
+	// of time and returns how many it has had in a row
+	// (hookCountClaimWriteTimeout). An error means the streak is unknown, so
+	// the seat is not told to try again (retryClaimWrite).
+	CountWriteTimeout func(opts hookClaimOptions) (int, error)
 	// ResolveWorkBranch returns the git branch of the worker's worktree, stamped
 	// onto the bead as gc.work_branch at claim time. It is handed a tree that
 	// already carries the repository it resolved to, so the branch comes from the
@@ -748,6 +755,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.EmitClaimFailed == nil {
 		ops.EmitClaimFailed = hookEmitClaimFailed
 	}
+	if ops.CountWriteTimeout == nil {
+		ops.CountWriteTimeout = hookCountClaimWriteTimeout
+	}
 	if ops.ResolveWorkBranch == nil {
 		ops.ResolveWorkBranch = hookResolveWorkBranch
 	}
@@ -1002,7 +1012,9 @@ func resolveHookClaimReadBudget() time.Duration {
 // The default fits the 15 s provider-callback caller with the default read
 // budget. On a loaded store one claim write can take longer (the cachyos city,
 // 2026-12-24: seats found work, could not write the claim in 5 s and drained
-// with tickets waiting). GC_HOOK_CLAIM_WRITE_CAP raises it for such a city.
+// with tickets waiting). GC_HOOK_CLAIM_WRITE_CAP raises it for such a city, and
+// raises hookClaimAnswerBudget with it: the seats' tool timeouts must stay above
+// that sum.
 var hookClaimWriteCap = resolveHookClaimWriteCap()
 
 // hookClaimWriteCapDefault is hookClaimWriteCap with no override.
@@ -1029,7 +1041,8 @@ func resolveHookClaimWriteCap() time.Duration {
 // timeout of the direct agent turn that runs the claim (provider callback
 // lanes are refused before any read, so their 15 s defaultHookRunTimeout never
 // wraps a claim). With the default budget it fits 15 s; a city that raises
-// GC_HOOK_CLAIM_READ_BUDGET must keep its seats' tool timeouts above this. A
+// GC_HOOK_CLAIM_READ_BUDGET or GC_HOOK_CLAIM_WRITE_CAP must keep its seats' tool
+// timeouts above this (40 s at the largest cap and the default read budget). A
 // caller that kills the command first gets no JSON at all, and the seat drains
 // without claiming even when work was there (gc-snsf.238).
 func hookClaimAnswerBudget() time.Duration {
@@ -1156,12 +1169,88 @@ func writeHookClaimDeadline(stage string, opts hookClaimOptions, ops hookClaimOp
 	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonDeadline, opts.JSON, false, nil, stdout, stderr)
 }
 
+// hookClaimWriteTimeoutRetries is how many claim writes in a row may run out of
+// time before the seat stops being told to try again. A store that is only
+// busy takes the write on one of these; past them the seat leaves as it does on
+// any failed claim write, so the pool replaces it and the claim-loop guard,
+// which counts seats, sees the failure repeat and alerts.
+const hookClaimWriteTimeoutRetries = 3
+
+// hookClaimWriteTimeoutStreak is the longest gap between two timed-out claim
+// writes of one streak. A seat retries at once, so a later one is a new streak.
+const hookClaimWriteTimeoutStreak = 5 * time.Minute
+
+// errHookClaimWriteTimeout is the bead.claim_failed text of a claim write that
+// ran out of time. It is fixed, because the claim-loop guard compares the text
+// and the store's own error names the time that was left.
+var errHookClaimWriteTimeout = errors.New("the claim write did not finish in time")
+
+// retryClaimWrite reports whether a seat whose claim write just ran out of time
+// is told to run the claim again. It counts the timeout.
+func (ops *hookClaimOps) retryClaimWrite(opts hookClaimOptions, stderr io.Writer) bool {
+	count := ops.CountWriteTimeout
+	if count == nil {
+		count = hookCountClaimWriteTimeout
+	}
+	n, err := count(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: counting timed-out claim writes: %v; not asking for another try\n", err) //nolint:errcheck
+		return false
+	}
+	if n > hookClaimWriteTimeoutRetries {
+		fmt.Fprintf(stderr, "gc hook --claim: %d claim writes in a row ran out of time; giving up\n", n) //nolint:errcheck
+		return false
+	}
+	return true
+}
+
+// hookCountClaimWriteTimeout keeps the seat's streak of timed-out claim writes
+// in its runtime metadata, beside the drain-ack: the store is what is too slow
+// to write to. The value names the incarnation, so a seat never inherits the
+// streak of the one before it.
+func hookCountClaimWriteTimeout(opts hookClaimOptions) (int, error) {
+	target, err := currentSessionRuntimeTarget()
+	if err != nil {
+		return 0, err
+	}
+	sp, err := newSessionProvider()
+	if err != nil {
+		return 0, err
+	}
+	return countClaimWriteTimeout(sp, target.sessionName, hookClaimEnvValue(opts.Env, "GC_INSTANCE_TOKEN"), time.Now())
+}
+
+// claimWriteTimeoutsKey is the runtime metadata key of the streak:
+// "<instance token digest>|<count>|<unix time of the last one>".
+const claimWriteTimeoutsKey = "GC_CLAIM_WRITE_TIMEOUTS"
+
+func countClaimWriteTimeout(sp runtime.Provider, name, instanceToken string, now time.Time) (int, error) {
+	raw, err := sp.GetMeta(name, claimWriteTimeoutsKey)
+	if err != nil {
+		return 0, fmt.Errorf("reading %s: %w", claimWriteTimeoutsKey, err)
+	}
+	seat, n := drainAckInstanceTokenDigest(instanceToken), 0
+	if parts := strings.Split(raw, "|"); len(parts) == 3 && parts[0] == seat {
+		count, countErr := strconv.Atoi(parts[1])
+		last, lastErr := strconv.ParseInt(parts[2], 10, 64)
+		if countErr == nil && lastErr == nil && now.Sub(time.Unix(last, 0)) <= hookClaimWriteTimeoutStreak {
+			n = count
+		}
+	}
+	n++
+	err = sp.SetMeta(name, claimWriteTimeoutsKey, fmt.Sprintf("%s|%d|%d", seat, n, now.Unix()))
+	if err != nil && !runtime.OnlyMetadataNotMirrored(err) {
+		return 0, fmt.Errorf("writing %s: %w", claimWriteTimeoutsKey, err)
+	}
+	return n, nil
+}
+
 // writeHookClaimWriteDeadline answers a claim whose write of beadID ran out of
-// time (claimWriteContext). It is the same answer as writeHookClaimDeadline and
-// for the same reason: a store too slow to take the write says nothing about
-// there being no work, so the seat must not acknowledge a drain. The write may
-// have landed all the same; the next claim then finds the bead assigned to this
-// session and continues it.
+// time (claimWriteContext) and may be tried again (retryClaimWrite). It is the
+// same answer as writeHookClaimDeadline and for the same reason: a store too
+// slow to take the write says nothing about there being no work, so the seat
+// must not acknowledge a drain. The write may have landed all the same; the next
+// claim then finds the bead assigned to this session and continues it.
 func writeHookClaimWriteDeadline(beadID string, opts hookClaimOptions, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "gc hook --claim: the claim write of %s did not finish in time (write cap %s); run the claim again\n", beadID, hookClaimWriteCap) //nolint:errcheck
 	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonDeadline, opts.JSON, false, nil, stdout, stderr)
@@ -1243,6 +1332,9 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		}
 		if ctx.Err() != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: ready assignment %s claim deadline exhausted: %v\n", candidate.ID, ctx.Err()) //nolint:errcheck
+			if ops.retryClaimWrite(opts, stderr) {
+				return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+			}
 			return hookClaimResult{terminal: true, code: 1}
 		}
 		// Use the bead's current own-identity assignee as the claim actor.
@@ -1287,6 +1379,9 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
 			} else {
 				fmt.Fprintf(stderr, "gc hook --claim: promoting ready assignment %s: %v\n", candidate.ID, err) //nolint:errcheck
+				if ctx.Err() != nil && ops.retryClaimWrite(opts, stderr) {
+					return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+				}
 			}
 			// This session already owns the bead. Do not skip it and claim
 			// unrelated fresh work after an operational mutation failure.
@@ -1448,7 +1543,11 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			// than attempting the remaining ones with an already-expired context,
 			// which would only manufacture deadline-exceeded skips on ids never
 			// really tried. They are still claimable, so this is no idle drain.
-			return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+			claimsErrored = true
+			if ops.retryClaimWrite(opts, stderr) {
+				return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+			}
+			break
 		}
 		// Neither the work query nor bd ready knows a workflow stopped: a step's
 		// only link to its root is a non-blocking tracks edge, so a step under a
@@ -1479,12 +1578,17 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			// The claim-loop guard's input. Only this tier reports: its rows
 			// are the routed demand a seat was spawned for, the one count the
 			// guard can withhold a bead from (claim_loop_guard.go).
-			ops.emitClaimFailed(candidate.ID, opts, err)
-			if ctx.Err() != nil {
-				// The write ran out of time rather than being refused.
-				return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
-			}
 			claimsErrored = true
+			if ctx.Err() != nil {
+				// The write ran out of time rather than being refused. The later
+				// candidates share the spent context, so none is tried.
+				ops.emitClaimFailed(candidate.ID, opts, errHookClaimWriteTimeout)
+				if ops.retryClaimWrite(opts, stderr) {
+					return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+				}
+				break
+			}
+			ops.emitClaimFailed(candidate.ID, opts, err)
 			continue
 		}
 		if !ok {

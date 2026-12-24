@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // ackedSeat is a live pool seat that acknowledged its own drain with nobody
@@ -44,7 +47,12 @@ func ackedSeat(t *testing.T, desired bool) (*reconcilerTestEnv, beads.Bead) {
 
 func (e *reconcilerTestEnv) assignWork(t *testing.T, sessionID, status string) {
 	t.Helper()
-	work, err := e.store.Create(beads.Bead{Title: "claimed step", Type: "task", Assignee: sessionID})
+	e.assignBead(t, beads.Bead{Title: "claimed step", Type: "task", Assignee: sessionID}, status)
+}
+
+func (e *reconcilerTestEnv) assignBead(t *testing.T, bead beads.Bead, status string) {
+	t.Helper()
+	work, err := e.store.Create(bead)
 	if err != nil {
 		t.Fatalf("Create(work): %v", err)
 	}
@@ -123,12 +131,124 @@ func TestAgentDrainAck_StillStopsTheSeat(t *testing.T) {
 		},
 		"acked for it by an operator": set(drainAckRequesterInstanceTokenKey, ""),
 		"a drain was requested":       set("GC_DRAIN", "1"),
+		// The ack keeps these two on the seat, so they may be older than it.
+		"a kept named-identity claim": func(t *testing.T, env *reconcilerTestEnv, id string) {
+			if err := env.store.SetMetadata(id, sessionpkg.NamedSessionIdentityMetadata, "rig/worker"); err != nil {
+				t.Fatalf("SetMetadata: %v", err)
+			}
+			env.assignWork(t, "rig/worker", "in_progress")
+		},
+		"a kept claim no lane serves": func(t *testing.T, env *reconcilerTestEnv, id string) {
+			env.assignBead(t, beads.Bead{
+				Title: "unserved", Type: "task", Assignee: id,
+				Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "gone"},
+			}, "in_progress")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, session := ackedSeat(t, true)
 			arrange(t, env, session.ID)
-			env.tickAcked(session)
+			row, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			env.tickAcked(row)
 			assertAckedSeat(t, env, session.ID, false)
+		})
+	}
+}
+
+// supersededInputs is what agentDrainAckSupersededByClaim reads for a seat that
+// claimed after its ack.
+func supersededInputs(t *testing.T) (*reconcilerTestEnv, sessionpkg.Info, *SeatWork) {
+	t.Helper()
+	env, session := ackedSeat(t, true)
+	env.assignWork(t, session.ID, "in_progress")
+	row, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	info := sessionInfoFromBead(row)
+	legs := testWorkLegs("", env.cfg, env.store, nil)
+	return env, info, seatWorkFor(legs, releaseScope(info, env.cfg))
+}
+
+// drainDuringReadStore requests a drain while the seat's work is being read.
+type drainDuringReadStore struct {
+	beads.Store
+	request func()
+}
+
+func (s *drainDuringReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.request()
+	return s.Store.List(q)
+}
+
+// TestAgentDrainAck_DrainRequestedDuringWorkReadStands: a request that arrives
+// while the work is read still stops the seat, and one that arrives later is
+// never erased by the clear.
+func TestAgentDrainAck_DrainRequestedDuringWorkReadStands(t *testing.T) {
+	env, session := ackedSeat(t, true)
+	env.assignWork(t, session.ID, "in_progress")
+	request := func() {
+		if err := env.sp.SetMeta("worker", "GC_DRAIN", "1"); err != nil {
+			t.Errorf("SetMeta: %v", err)
+		}
+	}
+	env.store = &drainDuringReadStore{Store: env.store, request: request}
+	env.tickAcked(session)
+	assertAckedSeat(t, env, session.ID, false)
+
+	env, _ = ackedSeat(t, true)
+	request()
+	if !clearSupersededAgentDrainAck(env.sp, "worker", &env.stderr) {
+		t.Fatal("clearSupersededAgentDrainAck = false")
+	}
+	if v, _ := env.sp.GetMeta("worker", "GC_DRAIN"); v == "" {
+		t.Fatal("clearing the ack erased an operator's drain request")
+	}
+}
+
+// failingRemoveProvider refuses to remove the metadata keys in refuse.
+type failingRemoveProvider struct {
+	runtime.Provider
+	refuse map[string]bool
+}
+
+func (p failingRemoveProvider) RemoveMeta(name, key string) error {
+	if p.refuse[key] {
+		return errors.New("remove refused")
+	}
+	return p.Provider.RemoveMeta(name, key)
+}
+
+// TestAgentDrainAck_FailedClear: an ack that cannot be removed is honored in
+// both halves, with no revert; residue beside a removed ack is not.
+func TestAgentDrainAck_FailedClear(t *testing.T) {
+	for name, tc := range map[string]struct {
+		refuse map[string]bool
+		want   bool
+	}{
+		"the ack stays":      {map[string]bool{"GC_DRAIN_ACK": true}, false},
+		"only residue stays": {map[string]bool{reconcilerDrainAckSourceKey: true, drainAckRequesterInstanceTokenKey: true}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, info, sw := supersededInputs(t)
+			sp := failingRemoveProvider{Provider: env.sp, refuse: tc.refuse}
+			marked, stop, ok := markDrainAckStopPending(legacyAct{cityPath: t.TempDir(), store: env.store, sp: sp, cfg: env.cfg, stderr: &env.stderr}, info, newDrainOps(sp), nil, env.clk)
+			if !ok {
+				t.Fatalf("mark did not land: %s", env.stderr.String())
+			}
+			if _, got := abandonAgentStopPendingOnClaim(sessionFrontDoor(env.store), sp, newDrainOps(sp), nil, sw, info, marked, stop, "worker", &env.stderr); got != tc.want {
+				t.Fatalf("stop abandoned = %v, want %v; stderr=%s", got, tc.want, env.stderr.String())
+			}
+			row, err := env.store.Get(info.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if reverted := row.Metadata["state"] != "draining"; reverted != tc.want {
+				t.Fatalf("mark reverted = %v, want %v", reverted, tc.want)
+			}
 		})
 	}
 }
