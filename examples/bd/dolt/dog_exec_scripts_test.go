@@ -6862,6 +6862,11 @@ func TestDoctorScriptAdvisorySweepPrecedesFreshSend(t *testing.T) {
 		t.Fatalf("doctor should report server ok when probe succeeds, output:\n%s", out)
 	}
 	gcLog := readDogGCLog(t, gcLogPath)
+	if gcLog == "" {
+		// Failed once in CI with nothing to say why (gc-snsf.396). The exit code
+		// is 0 here: runDogScript already fails on any other.
+		t.Fatalf("fake gc log is empty; script exit code 0, output:\n%s", out)
+	}
 	sweepAt := strings.Index(gcLog, dogAdvisorySweepInvocation)
 	sendAt := strings.Index(gcLog, "mail send human -s Dolt health advisory [MEDIUM]")
 	if sweepAt < 0 {
@@ -6872,6 +6877,43 @@ func TestDoctorScriptAdvisorySweepPrecedesFreshSend(t *testing.T) {
 	}
 	if sweepAt > sendAt {
 		t.Fatalf("sweep must precede the fresh send (or it would archive the new advisory), log:\n%s", gcLog)
+	}
+}
+
+// TestDoctorScriptBrokenFakeGCRunsNoOtherGC is the gc-snsf.397 guard. A fake gc
+// with a bad interpreter cannot run, and the escalation sends through timeout,
+// whose execvp would run the next gc on PATH: there must be none.
+func TestDoctorScriptBrokenFakeGCRunsNoOtherGC(t *testing.T) {
+	cityPath := t.TempDir()
+	dataDir := filepath.Join(cityPath, "dolt-data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("mkdir data dir: %v", err)
+	}
+
+	// A recording gc standing in for the operator's, first on the host PATH.
+	hostBin := t.TempDir()
+	hostLog := writeDogFakeGC(t, hostBin)
+	hostPath := hostBin + string(os.PathListSeparator) + os.Getenv("PATH")
+
+	if _, err := isolatedToolPath(hostPath, toolLinkDir, append(slices.Clone(systemToolDirs), hostBin)); err == nil {
+		t.Fatal("a gc in a searched directory must be refused")
+	}
+	path, err := isolatedToolPath(hostPath, toolLinkDir, systemToolDirs)
+	if err != nil {
+		t.Fatalf("isolate PATH: %v", err)
+	}
+	t.Setenv("PATH", path)
+
+	binDir := t.TempDir()
+	writeExecutable(t, filepath.Join(binDir, "gc"), "#!/nonexistent/interpreter\n")
+	writeDogHealthyFakeDolt(t, binDir)
+
+	out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir, "GC_DOCTOR_LATENCY_WARN_S=0")
+	if !strings.Contains(out, "doctor: escalation failed") {
+		t.Fatalf("the broken fake should fail the escalation, output:\n%s", out)
+	}
+	if log, err := os.ReadFile(hostLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a gc behind the broken fake ran (read error %v), log:\n%s\noutput:\n%s", err, log, out)
 	}
 }
 

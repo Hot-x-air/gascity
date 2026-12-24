@@ -5,6 +5,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 exports_files(glob(
     [
         "pack.toml",
+        "docs/**",
         "doctor/**",
         "commands/**",
         "formulas/**",
@@ -20,6 +21,7 @@ filegroup(
     srcs = glob(
         [
             "pack.toml",
+            "docs/**",
             "doctor/**",
             "commands/**",
             "formulas/**",
@@ -77,6 +79,7 @@ go_library(
         "commands/status/run.sh",
         "commands/sync/command.toml",
         "commands/sync/run.sh",
+        "docs/journal-corruption-recovery.md",
         "doctor/check-dolt/doctor.toml",
         "doctor/check-dolt/run.sh",
         "formulas/mol-dog-stale-db.toml",
