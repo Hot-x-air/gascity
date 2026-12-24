@@ -908,8 +908,9 @@ generated-artifact and policy targets stay CI-only until you can run Bazel.
 A check that cannot run on this host at all, such as a `cmd/gc` build killed
 at the memory cap, goes through CI: `GC_PRECOMMIT_LINT=ci git commit ...` skips
 only the nogo lint and vet, and `GC_PREPUSH_SUITE=ci git push ...` only the
-test suite. Do not merge until the bazel CI has passed on that exact head, and
-say in the PR which checks ran only there.
+test suite. Do not merge until CI has passed on that exact head (on the fork:
+the `nogo` job of `fork-verify`, for the lint), and say in the PR which checks
+ran only there.
 
 For a platform detection failure, check `uname -s` and `uname -m`. To select
 Bazel explicitly, use `GC_PREPUSH_SUITE=cache` and `GC_PRECOMMIT_DOCS=bazel`.

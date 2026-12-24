@@ -32,7 +32,7 @@ if [ -n "$staged_go_files" ]; then
   ci)
     {
       echo "pre-commit: GC_PRECOMMIT_LINT=ci: nogo lint and vet NOT run here."
-      echo "pre-commit: do not merge until bazel CI (.github/workflows/bazel.yml) has passed on the exact head."
+      echo "pre-commit: do not merge until CI nogo has passed on the exact head (fork: fork-verify, job nogo)."
     } >&2
     ;;
   *)
