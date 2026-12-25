@@ -192,6 +192,10 @@ var nonEnvGCConstantNames = map[string]string{
 	// gc hook's stderr token; its doc in cmd/gc/cmd_hook.go states the exit-2
 	// contract and its scope. It is printed, never read from the environment.
 	"hookStoreUnavailableToken": "stderr token, not an env var",
+	// tmux session metadata keys, read through runtime.Provider, never with
+	// os.Getenv.
+	"drainAckMetaKey":         "session metadata key, not an env var",
+	"restartRequestedMetaKey": "session metadata key, not an env var",
 }
 
 func nonEnvGCConstant(names []*ast.Ident) bool {

@@ -721,7 +721,16 @@ func workerSessionTargetPeekWithConfig(cityPath string, store beads.Store, sp ru
 }
 
 func workerSessionTargetPendingWithConfig(cityPath string, store beads.Store, sp runtime.Provider, cfg *config.City, target string) (*worker.PendingInteraction, error) {
-	handle, err := workerHandleForSessionTargetWithConfig(cityPath, store, sp, cfg, target)
+	var handle worker.Handle
+	var err error
+	if store == nil && sp != nil && strings.TrimSpace(target) != "" {
+		// With no store the target is a runtime name. Pending reads no
+		// provider name, so skip the resolver's GC_PROVIDER read, one
+		// subprocess per seat per pass on tmux.
+		handle, err = runtimeWorkerHandleWithConfig(cityPath, store, sp, cfg, strings.TrimSpace(target), strings.TrimSpace(target), "", nil)
+	} else {
+		handle, err = workerHandleForSessionTargetWithConfig(cityPath, store, sp, cfg, target)
+	}
 	if err != nil {
 		return nil, err
 	}
