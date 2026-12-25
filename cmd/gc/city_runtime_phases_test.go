@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1481,21 +1482,23 @@ func TestHonorDrainAcksStopsAtShutdown(t *testing.T) {
 
 // fleetReadFake is a runtime that answers one fleet read of metadata: every
 // seat lacks every key while unset is true, and no seat can be ruled out after.
+// A non-nil err fails the read, whatever it answered.
 type fleetReadFake struct {
 	*runtime.Fake
 	unset bool
+	err   error
 	reads int
 }
 
 func (f *fleetReadFake) SnapshotUnset(...string) (func(string, string) bool, error) {
 	f.reads++
 	unset := f.unset
-	return func(string, string) bool { return unset }, nil
+	return func(string, string) bool { return unset }, f.err
 }
 
 // Kills a drain-ack step that reads GC_DRAIN_ACK seat by seat though one fleet
 // read ruled the seat out, or that does not read a seat it could not rule out
-// (gc-fbsosm).
+// or whose fleet read failed (gc-fbsosm).
 func TestHonorDrainAcksReadsOnlySeatsTheFleetReadCannotRuleOut(t *testing.T) {
 	cr, _, fake, _, ack := selfAckFixture(t)
 	shortDrainAckStop(t, cr, 50*time.Millisecond, nil)
@@ -1515,6 +1518,12 @@ func TestHonorDrainAcksReadsOnlySeatsTheFleetReadCannotRuleOut(t *testing.T) {
 	if sp.reads != 1 || ackReads() != before {
 		t.Fatalf("fleet reads = %d, per-seat ack reads = %d; want 1 and 0", sp.reads, ackReads()-before)
 	}
+	sp.err = errors.New("list-sessions failed")
+	cr.tickHonorDrainAcks(drainAckStepPass(context.Background(), cr))
+	if ackReads() == before {
+		t.Fatal("per-seat ack reads = 0 after a failed fleet read; want the seat read")
+	}
+	sp.err, before = nil, ackReads()
 	ack()
 	sp.unset = false
 	cr.tickHonorDrainAcks(drainAckStepPass(context.Background(), cr))

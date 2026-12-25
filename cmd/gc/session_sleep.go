@@ -222,13 +222,6 @@ func pendingInteractionProbe(sp runtime.Provider, name string) (pendingInteracti
 	return answer, &pendingInteractionUnknownError{name: name, cause: err}
 }
 
-// pendingInteractionReady is the fail-closed pending read for gates that defer
-// a kill, drain or sleep: an unknown answer counts as pending.
-func pendingInteractionReady(sp runtime.Provider, name string) bool {
-	answer, _ := pendingInteractionProbe(sp, name)
-	return answer != pendingInteractionNo
-}
-
 // pendingInteractionKeepsAwakeInfo reports whether a pending interaction, or a
 // probe that could not answer, holds the session awake. See
 // pendingInteractionHoldInfo.
