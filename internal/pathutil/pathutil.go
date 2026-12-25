@@ -113,3 +113,5 @@ func PathWithin(root, candidate string) bool {
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
+
+// gc-lyk8zf live proof of GC_PRECOMMIT_LINT=ci; throwaway, never pushed to a real branch.
