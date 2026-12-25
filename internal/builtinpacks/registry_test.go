@@ -2,6 +2,7 @@ package builtinpacks
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"path"
@@ -169,6 +170,33 @@ func TestMaterializeSyntheticRepoRoundTripReplacesDestination(t *testing.T) {
 	}
 	if err := ValidateSyntheticRepo(dst, Repository, testCommit); err != nil {
 		t.Fatalf("ValidateSyntheticRepo: %v", err)
+	}
+}
+
+func TestReadSyntheticRepoFileMatchesMaterializedRepo(t *testing.T) {
+	for _, repository := range []string{Repository, PublicRepository} {
+		dst := filepath.Join(t.TempDir(), "cache")
+		if err := MaterializeSyntheticRepo(dst, repository, testCommit); err != nil {
+			t.Fatalf("MaterializeSyntheticRepo(%s): %v", repository, err)
+		}
+		for _, layout := range layoutsForRepository(repository) {
+			name := path.Join(layout.Subpath, "pack.toml")
+			want, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadSyntheticRepoFile(repository, name)
+			if err != nil {
+				t.Errorf("ReadSyntheticRepoFile(%s): %v", name, err)
+			} else if !bytes.Equal(got, want) {
+				t.Errorf("ReadSyntheticRepoFile(%s) differs from the materialized file", name)
+			}
+		}
+		for _, name := range []string{"pack.toml", "examples/bd/missing/pack.toml", "../pack.toml"} {
+			if _, err := ReadSyntheticRepoFile(repository, name); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("ReadSyntheticRepoFile(%s) error = %v, want fs.ErrNotExist", name, err)
+			}
+		}
 	}
 }
 

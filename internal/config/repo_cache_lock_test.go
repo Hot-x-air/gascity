@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -24,6 +25,43 @@ func TestWithRepoCacheReadLockDoesNotCreateMissingRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("root stat err = %v, want not exist", err)
+	}
+}
+
+func TestWithRepoCacheObserverLockDoesNotCreateLockFile(t *testing.T) {
+	root := t.TempDir()
+	calls := 0
+	if err := WithRepoCacheObserverLock(root, func() error {
+		calls++
+		return nil
+	}); err != nil {
+		t.Fatalf("WithRepoCacheObserverLock: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("callback ran %d times, want 1", calls)
+	}
+	if _, err := os.Stat(filepath.Join(root, repoCacheLockName)); !os.IsNotExist(err) {
+		t.Fatalf("lock file stat err = %v, want not exist", err)
+	}
+}
+
+func TestWithRepoCacheObserverLockRerunsWhenWriterAppears(t *testing.T) {
+	root := t.TempDir()
+	calls := 0
+	if err := WithRepoCacheObserverLock(root, func() error {
+		calls++
+		if calls > 1 {
+			return nil
+		}
+		if _, err := WithRepoCacheWriteLock(root, func() (string, error) { return "", nil }); err != nil {
+			t.Fatalf("WithRepoCacheWriteLock: %v", err)
+		}
+		return errors.New("saw a half-written cache")
+	}); err != nil {
+		t.Fatalf("WithRepoCacheObserverLock = %v, want the locked rerun's result", err)
+	}
+	if calls != 2 {
+		t.Errorf("callback ran %d times, want 2", calls)
 	}
 }
 

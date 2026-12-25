@@ -1511,6 +1511,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc import check` writes nothing and accepts an absent embedded pack
+  slot.** The check created the repo-cache lock file and so failed on a
+  read-only cache, and its `git status` could rewrite a cached repository's
+  index. It also reported `invalid-synthetic-cache` for a bundled pack at its
+  canonical pin whose cache entry does not exist yet, which the loader rebuilds
+  offline. A present but invalid entry, and a missing entry for any other pin,
+  still fail.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an

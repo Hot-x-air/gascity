@@ -13,18 +13,44 @@ const repoCacheLockName = ".packman-cache.lock"
 // lock. Only a non-blocking acquisition returns it; the rest wait instead.
 var ErrRepoCacheBusy = errors.New("repo cache is busy")
 
+// errRepoCacheLockMissing reports that an existingOnly acquisition found a
+// cache root without a lock file.
+var errRepoCacheLockMissing = errors.New("repo cache lock file does not exist")
+
 // repoCacheLockOptions selects which repo-cache lock an acquisition takes and
 // how it behaves under contention.
 type repoCacheLockOptions struct {
 	mode        int
 	createRoot  bool
 	nonBlocking bool
+	// existingOnly opens the lock file read-only and never creates it.
+	existingOnly bool
 }
 
 // WithRepoCacheReadLock runs fn while holding the shared repo-cache lock if
-// the cache root exists. It does not create cache files or directories.
+// the cache root exists. It never creates the root, but it does create a missing
+// lock file; use WithRepoCacheObserverLock where the cache must not be written.
 func WithRepoCacheReadLock(root string, fn func() error) error {
 	return withRepoCacheLock(root, repoCacheLockOptions{mode: repoCacheLockShared}, fn)
+}
+
+// WithRepoCacheObserverLock runs fn while holding the shared repo-cache lock
+// without writing to the cache, so it also works on a read-only one.
+//
+// A cache without a lock file has had no locking writer yet, so fn runs
+// unlocked. If a writer created the lock file in the meantime, fn runs again
+// under the lock and only that run counts: fn must be safe to run twice and
+// must not carry results over from an earlier run.
+func WithRepoCacheObserverLock(root string, fn func() error) error {
+	opts := repoCacheLockOptions{mode: repoCacheLockShared, existingOnly: true}
+	if err := withRepoCacheLock(root, opts, fn); !errors.Is(err, errRepoCacheLockMissing) {
+		return err
+	}
+	unlockedErr := fn()
+	if err := withRepoCacheLock(root, opts, fn); !errors.Is(err, errRepoCacheLockMissing) {
+		return err
+	}
+	return unlockedErr
 }
 
 // TryWithRepoCacheReadLock runs fn while holding the shared repo-cache lock,

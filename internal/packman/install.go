@@ -624,6 +624,10 @@ func readPackImports(packDir string) (map[string]config.Import, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading pack.toml: %w", err)
 	}
+	return parsePackImports(data)
+}
+
+func parsePackImports(data []byte) (map[string]config.Import, error) {
 	var cfg packConfig
 	if _, err := toml.Decode(string(data), &cfg); err != nil {
 		return nil, fmt.Errorf("parsing pack.toml: %w", err)

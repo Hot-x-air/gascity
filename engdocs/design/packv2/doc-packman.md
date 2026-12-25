@@ -201,7 +201,10 @@ hint to run `gc import install`.
 ### `gc import check`
 
 - validate declared imports against `packs.lock` without fetching
-- validate the locked cache entries and cached pack roots already exist
+- validate the locked cache entries and cached pack roots already exist; an
+  absent entry for a bundled pack at its canonical pin passes, because the
+  loader rebuilds it offline from the packs embedded in `gc`
+- write nothing to the cache or the city, so it works on a read-only cache
 - report stale lock/cache drift with `gc import install` as the repair
   path
 
