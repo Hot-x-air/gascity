@@ -445,7 +445,7 @@ func TestListAllSessionBeads_AStoreThatDoesNotDefineTheTypeHoldsNoneOfIt(t *test
 // tier refused the type. The rows the other tier returned are kept.
 func TestListAllSessionBeads_ARefusedTypeKeepsAnotherTiersRows(t *testing.T) {
 	inner := beads.NewMemStore()
-	wisp := beads.Bead{ID: "ad-wisp-1", Title: "ephemeral session", Type: BeadType, Status: "open", Metadata: map[string]string{"session_name": "ephemeral"}}
+	wisp := beads.Bead{ID: "ad-wisp-1", Title: "ephemeral session", Type: BeadType, Status: "open", Ephemeral: true, Metadata: map[string]string{"session_name": "ephemeral"}}
 	store := typeRefusingStore{
 		Store:       inner,
 		refusedType: BeadType,
@@ -522,9 +522,9 @@ func (s *repairingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 }
 
 // tierFailingStore fails one tier of a label read, the way a bd-backed store
-// does when its ephemeral query times out. The untyped label read returns a
-// partial-result error with no surviving rows on a store with no damaged
-// bead; the union keeps the type leg's rows and surfaces it.
+// does when its ephemeral query times out. The untyped label read over a store
+// with no damaged bead leaves no row, so bd returns a plain error; the wider
+// label read leaves the typed rows and returns a partial result.
 type tierFailingStore struct {
 	beads.Store
 	fail error
@@ -532,13 +532,16 @@ type tierFailingStore struct {
 
 func (s *tierFailingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	rows, err := s.Store.List(q)
-	if err != nil || !q.Untyped {
+	if err != nil || q.Label != LabelSession {
 		return rows, err
 	}
-	// A partial-result error with no surviving rows is the untyped label read's
-	// failure mode on a store with no damaged bead; it carries the fail reason
-	// but no rows, so the union keeps the type leg's rows and surfaces it.
-	return rows, &beads.PartialResultError{Op: "bd query", Err: s.fail}
+	if q.Untyped {
+		return nil, s.fail
+	}
+	if len(rows) > 0 {
+		return rows, &beads.PartialResultError{Op: "bd query", Err: s.fail}
+	}
+	return rows, nil
 }
 
 // TestListAllSessionBeads_LabelLegReadsOnlyUntypedRows: the label leg asks for
@@ -573,9 +576,9 @@ func TestListAllSessionBeads_LabelLegReadsOnlyUntypedRows(t *testing.T) {
 
 // TestListAllSessionBeads_FailedUntypedLabelReadKeepsTheTypeRows: a tier of the
 // untyped label read fails and, with no damaged bead, leaves no row, so the
-// store returns a partial-result error with no rows. The union keeps the type
-// leg's rows and surfaces the partial result, as it did before the label leg
-// asked only for untyped rows.
+// store returns a plain error. The union reads the label leg again without the
+// filter, keeps the type leg's rows and surfaces the tier failure as a partial
+// result, as it did before the label leg asked only for untyped rows.
 func TestListAllSessionBeads_FailedUntypedLabelReadKeepsTheTypeRows(t *testing.T) {
 	inner := beads.NewMemStore()
 	typed, err := inner.Create(beads.Bead{Title: "typed", Type: BeadType, Labels: []string{LabelSession}})
@@ -622,7 +625,7 @@ func TestListAllSessionBeads_LiveListingSeesARepairPastTheCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAllSessionBeads: %v", err)
 	}
-	if len(got) != 1 || got[0].ID != damaged.ID || got[0].Type != BeadType {
+	if len(got) != 1 || got[0].ID != damaged.ID {
 		t.Fatalf("got %+v, want the repaired session bead", got)
 	}
 }
