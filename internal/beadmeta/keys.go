@@ -567,7 +567,8 @@ const (
 const (
 	// CurrentClaimBeadIDMetadataKey records, on the CLAIMING SESSION's bead, the
 	// id of the work bead that session most recently claimed through
-	// `gc hook --claim`. It is the durable back-channel that makes the claimed
+	// `gc hook --claim`, or of the workflow step it claimed by id with
+	// `gc bd update <id> --claim`. It is the durable back-channel that makes the claimed
 	// step id readable from the step's own shell: GC_BEAD_ID exists only in the
 	// dispatch condition-script environment (internal/convergence/condition.go),
 	// and no session shell carries a trigger bead id (see

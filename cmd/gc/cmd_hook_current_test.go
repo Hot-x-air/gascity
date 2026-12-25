@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -186,5 +187,94 @@ func TestHookCurrentDocNamesNoTriggerEnv(t *testing.T) {
 	long := newHookCurrentCmd(io.Discard, io.Discard).Long
 	if strings.Contains(long, "GC_TRIGGER_") {
 		t.Errorf("help text still documents a GC_TRIGGER_* shell variable; got:\n%s", long)
+	}
+}
+
+// claimingFakeBdScript is a bd whose workflow step demo-step and plain work bead
+// demo-work are open until `bd update --claim` lands, and then held by
+// $FAKE_BD_CLAIMANT.
+const claimingFakeBdScript = `#!/bin/sh
+state="${FAKE_BD_CLAIMED:?}"
+case "$1" in
+show)
+  st=open; who=''; meta='{}'
+  if [ -f "$state" ]; then st=in_progress; who="$FAKE_BD_CLAIMANT"; fi
+  case "$*" in *demo-step*) id=demo-step; meta='{"gc.step_ref":"mol-do-work.do-work"}' ;; *) id=demo-work ;; esac
+  printf '[{"id":"%s","title":"t","status":"%s","issue_type":"task","assignee":"%s","metadata":%s}]\n' "$id" "$st" "$who" "$meta"
+  ;;
+update)
+  : > "$state"
+  ;;
+*)
+  echo "fake bd: unexpected invocation: $*" >&2
+  exit 1
+  ;;
+esac
+`
+
+// TestTargetedStepClaimMovesHookCurrent pins that a step claimed by id is what
+// `gc hook current` names next, instead of the closed step the last
+// `gc hook --claim` took. A work bead, or a step claimed for somebody else,
+// leaves the stamp alone: the formula closes the step the stamp names.
+func TestTargetedStepClaimMovesHookCurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, claimant, want string
+	}{
+		{"step held under the session id", "demo-step", hookCurrentSessionID, "demo-step"},
+		{"input work bead", "demo-work", hookCurrentSessionID, "demo-old"},
+		{"step claimed for another actor", "demo-step", "someone-else", "demo-old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			silentFallbackTestSetup(t, claimingFakeBdScript)
+			t.Setenv("FAKE_BD_CLAIMED", filepath.Join(t.TempDir(), "claimed"))
+			t.Setenv("FAKE_BD_CLAIMANT", tc.claimant)
+			stubHookCurrentSession(t)
+
+			var stdout, stderr bytes.Buffer
+			if code := doBd([]string{"update", tc.id, "--claim"}, &stdout, &stderr); code != 0 {
+				t.Fatalf("doBd(update --claim) = %d, want 0; stderr=%s", code, stderr.String())
+			}
+			requireHookCurrent(t, tc.want)
+		})
+	}
+}
+
+// TestTargetedStepClaimInTheClassBindingMovesHookCurrent is the same contract
+// for a step served in process from a relocated class binding.
+func TestTargetedStepClaimInTheClassBindingMovesHookCurrent(t *testing.T) {
+	cityPath, classStore := foreignProviderCity(t)
+	step := mustCreateClassBead(t, classStore, beads.Bead{
+		Title: "the step", Type: "task",
+		Metadata: map[string]string{beadmeta.StepRefMetadataKey: "mol-do-work.do-work"},
+	})
+	stubHookCurrentSession(t)
+	t.Setenv("BEADS_ACTOR", "by-id-tester")
+
+	var stdout, stderr bytes.Buffer
+	if code, handled := maybeRouteBdByID(cityPath, "", []string{"update", step.ID, "--claim"}, &stdout, &stderr); !handled || code != 0 {
+		t.Fatalf("claiming %s = (%d, %t): %s", step.ID, code, handled, stderr.String())
+	}
+	requireHookCurrent(t, step.ID)
+}
+
+// stubHookCurrentSession makes the test process a session whose last hook claim
+// was demo-old.
+func stubHookCurrentSession(t *testing.T) {
+	t.Helper()
+	t.Setenv("GC_SESSION_ID", hookCurrentSessionID)
+	sessFront := hookCurrentFrontDoor(t, "demo-old")
+	restore := hookCurrentSessionFrontDoor
+	t.Cleanup(func() { hookCurrentSessionFrontDoor = restore })
+	hookCurrentSessionFrontDoor = func() (*session.Store, error) { return sessFront, nil }
+}
+
+func requireHookCurrent(t *testing.T, want string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if code := cmdHookCurrent(true, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdHookCurrent = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != want {
+		t.Fatalf("gc hook current = %q, want %q", got, want)
 	}
 }
