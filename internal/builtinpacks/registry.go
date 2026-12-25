@@ -4,6 +4,7 @@ package builtinpacks
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -390,6 +391,26 @@ func MaterializeSyntheticRepo(dst, repository, commit string) error {
 		return fmt.Errorf("writing bundled pack cache marker: %w", err)
 	}
 	return nil
+}
+
+// ReadSyntheticRepoFile returns the content MaterializeSyntheticRepo would write
+// at name, a slash-separated path below the cache root, without touching disk.
+// A path no bundled pack provides returns an error matching fs.ErrNotExist.
+func ReadSyntheticRepoFile(repository, name string) ([]byte, error) {
+	clean := path.Clean(name)
+	for _, layout := range layoutsForRepository(repository) {
+		rel, ok := strings.CutPrefix(clean, layout.Subpath+"/")
+		if !ok {
+			continue
+		}
+		data, err := fs.ReadFile(layout.Pack.FS, rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Subpaths nest (examples/bd and examples/bd/dolt).
+			continue
+		}
+		return data, err
+	}
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 }
 
 // ValidateSyntheticRepoFast verifies that dir is a synthetic bundled-pack cache

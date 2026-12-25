@@ -61,8 +61,11 @@ func (r *CheckReport) HasIssues() bool {
 }
 
 // CheckInstalled validates that declared remote imports are represented by
-// packs.lock and by already-materialized local cache entries. It does not
-// resolve versions, clone repositories, fetch, or mutate disk state.
+// packs.lock and by already-materialized local cache entries. An absent cache
+// entry for a bundled source at its canonical pin is valid too: the config
+// loader rebuilds it offline from this binary's embedded packs, and the check
+// reads those packs instead. It does not resolve versions, clone repositories,
+// fetch, or mutate disk state.
 func CheckInstalled(cityRoot string, imports map[string]config.Import) (*CheckReport, error) {
 	report := &CheckReport{}
 
@@ -86,7 +89,9 @@ func CheckInstalled(cityRoot string, imports map[string]config.Import) (*CheckRe
 	}
 
 	if countRemoteImports(imports) > 0 || len(lock.Packs) > 0 {
-		if err := withRepoCacheReadLock(func() error {
+		if err := withRepoCacheObserverLock(func() error {
+			// This can run twice; report only what the last run found.
+			report = &CheckReport{}
 			checkLockedImports(report, lock, imports, cityRoot)
 			return nil
 		}); err != nil {
@@ -107,6 +112,7 @@ func checkLockedImports(report *CheckReport, lock *Lockfile, imports map[string]
 		reachable:         make(map[string]struct{}),
 		seen:              make(map[string]bool),
 		reportedIssueKeys: make(map[string]struct{}),
+		embeddedSlots:     make(map[string]string),
 	}
 
 	names := sortedImportNames(imports)
@@ -126,6 +132,26 @@ type importCheckState struct {
 	seen              map[string]bool
 	reportedIssueKeys map[string]struct{}
 	closureIncomplete bool
+	// embeddedSlots maps each absent cache path that the loader would rebuild
+	// from embedded packs to its bundled repository.
+	embeddedSlots map[string]string
+}
+
+// readImports reads the imports declared in dir's pack.toml. A dir inside an
+// absent embedded slot is read from the packs embedded in this binary.
+func (s *importCheckState) readImports(dir string) (map[string]config.Import, error) {
+	for slot, repository := range s.embeddedSlots {
+		rel, err := filepath.Rel(slot, dir)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		data, err := builtinpacks.ReadSyntheticRepoFile(repository, filepath.ToSlash(filepath.Join(rel, "pack.toml")))
+		if err != nil {
+			return nil, fmt.Errorf("reading embedded pack.toml: %w", err)
+		}
+		return parsePackImports(data)
+	}
+	return readPackImports(dir)
 }
 
 // walkImport walks one import. declDir is the directory a relative local-path
@@ -195,7 +221,7 @@ func (s *importCheckState) walkImport(name string, imp config.Import, declDir st
 	if !ok {
 		return
 	}
-	nested, err := readPackImports(packDir)
+	nested, err := s.readImports(packDir)
 	if err != nil {
 		s.closureIncomplete = true
 		s.addIssue(CheckIssue{
@@ -241,7 +267,7 @@ func (s *importCheckState) walkLocalImport(name string, imp config.Import, declD
 		return
 	}
 	s.seen[srcDir] = true
-	nested, err := readPackImports(srcDir)
+	nested, err := s.readImports(srcDir)
 	if err != nil {
 		// A local path source that isn't materialized on disk yet has no
 		// transitive imports to discover -- not a hard error. Only a
@@ -280,6 +306,12 @@ func (s *importCheckState) validateCachedPack(name, source, commit string) (stri
 	}
 
 	if repository, known := builtinpacks.RepositoryForSource(source); known && config.IsBundledSourceAtCanonicalPin(source, commit) {
+		// Only a slot with nothing in it is rebuilt by the loader; anything
+		// present must validate.
+		if _, err := os.Lstat(cachePath); os.IsNotExist(err) {
+			s.embeddedSlots[cachePath] = repository
+			return cachedPackDir(source, cachePath), true
+		}
 		if err := builtinpacks.ValidateSyntheticRepo(cachePath, repository, commit); err != nil {
 			gitInfo, gitErr := os.Stat(filepath.Join(cachePath, ".git"))
 			if gitErr == nil && !gitutil.MissingCheckoutMarker(gitInfo, gitErr) {

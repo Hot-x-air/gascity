@@ -29,8 +29,15 @@ func withRepoCacheLock(root string, opts repoCacheLockOptions, fn func() error) 
 		}
 		return fmt.Errorf("opening repo cache lock root: %w", err)
 	}
-	lockFile, err := os.OpenFile(filepath.Join(root, repoCacheLockName), os.O_CREATE|os.O_RDWR, 0o644)
+	openFlags := os.O_CREATE | os.O_RDWR
+	if opts.existingOnly {
+		openFlags = os.O_RDONLY
+	}
+	lockFile, err := os.OpenFile(filepath.Join(root, repoCacheLockName), openFlags, 0o644)
 	if err != nil {
+		if opts.existingOnly && os.IsNotExist(err) {
+			return errRepoCacheLockMissing
+		}
 		return fmt.Errorf("opening repo cache lock: %w", err)
 	}
 	defer lockFile.Close() //nolint:errcheck

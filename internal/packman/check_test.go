@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -305,6 +306,154 @@ func TestCheckInstalledAcceptsBundledSyntheticCache(t *testing.T) {
 	if report.CheckedSources != 1 {
 		t.Fatalf("CheckedSources = %d, want 1", report.CheckedSources)
 	}
+}
+
+// treeSnapshot maps every path under root to its mode, size, mtime and content.
+func treeSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	snapshot := make(map[string]string)
+	if err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		var data []byte
+		if info.Mode().IsRegular() {
+			if data, err = os.ReadFile(path); err != nil {
+				return err
+			}
+		}
+		snapshot[path] = fmt.Sprintf("%v %d %d %q", info.Mode(), info.Size(), info.ModTime().UnixNano(), data)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDir(%s): %v", root, err)
+	}
+	return snapshot
+}
+
+func TestCheckInstalledAcceptsReadOnlyCache(t *testing.T) {
+	for _, lockFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lock file %v", lockFile), func(t *testing.T) {
+			useNeutralGitTestEnv(t)
+			home := t.TempDir()
+			city := t.TempDir()
+			t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+
+			// The cache key does not depend on the commit existing, so seed the
+			// repository first and lock whatever commit it got.
+			source := "https://example.com/tools.git"
+			seed := filepath.Join(t.TempDir(), "seed")
+			commit := seedCacheRepo(t, seed)
+			cachePath, err := RepoCachePath(source, commit)
+			if err != nil {
+				t.Fatalf("RepoCachePath: %v", err)
+			}
+			cacheRoot := filepath.Dir(cachePath)
+			if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(seed, cachePath); err != nil {
+				t.Fatal(err)
+			}
+			// Same content with a new mtime makes a plain git status rewrite
+			// the index, which .git still allows here.
+			later := time.Now().Add(2 * time.Hour)
+			if err := os.Chtimes(filepath.Join(cachePath, "pack.toml"), later, later); err != nil {
+				t.Fatal(err)
+			}
+			if lockFile {
+				writeFixtureFile(t, cacheRoot, ".packman-cache.lock", "", 0o444)
+			}
+			writeTestLockfile(t, city, map[string]LockedPack{
+				source: {Version: "sha:" + commit, Commit: commit},
+			})
+			if err := os.Chmod(cacheRoot, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(cacheRoot, 0o755) })
+			cacheBefore, cityBefore := treeSnapshot(t, cacheRoot), treeSnapshot(t, city)
+
+			report, err := CheckInstalled(city, map[string]config.Import{
+				"pack:tools": {Source: source, Version: "sha:" + commit},
+			})
+			if err != nil {
+				t.Fatalf("CheckInstalled: %v", err)
+			}
+			if report.HasIssues() || report.CheckedSources != 1 {
+				t.Fatalf("report = %#v, want 1 checked source and no issues", report)
+			}
+			if got := treeSnapshot(t, cacheRoot); !reflect.DeepEqual(got, cacheBefore) {
+				t.Errorf("check changed the cache:\n got %v\nwant %v", got, cacheBefore)
+			}
+			if got := treeSnapshot(t, city); !reflect.DeepEqual(got, cityBefore) {
+				t.Errorf("check changed the city:\n got %v\nwant %v", got, cityBefore)
+			}
+		})
+	}
+}
+
+func TestCheckInstalledAcceptsColdEmbeddedSlot(t *testing.T) {
+	// bd also imports ./dolt, which must resolve inside the same absent slot.
+	for _, name := range []string{"gastown", "bd"} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			city := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+			source := builtinpacks.MustSource(name)
+			commit := canonicalBundledCommit(source)
+			writeTestLockfile(t, city, map[string]LockedPack{
+				source: {Version: "sha:" + commit, Commit: commit},
+			})
+			cityBefore := treeSnapshot(t, city)
+
+			report, err := CheckInstalled(city, map[string]config.Import{
+				"pack:" + name: {Source: source, Version: "sha:" + commit},
+			})
+			if err != nil {
+				t.Fatalf("CheckInstalled: %v", err)
+			}
+			if report.HasIssues() || report.CheckedSources != 1 {
+				t.Fatalf("report = %#v, want 1 checked source and no issues", report)
+			}
+			if got := treeSnapshot(t, home); len(got) != 1 {
+				t.Errorf("check wrote to the cache: %v", got)
+			}
+			if got := treeSnapshot(t, city); !reflect.DeepEqual(got, cityBefore) {
+				t.Errorf("check changed the city:\n got %v\nwant %v", got, cityBefore)
+			}
+		})
+	}
+}
+
+func TestCheckInstalledRejectsEmptyEmbeddedSlot(t *testing.T) {
+	home := t.TempDir()
+	city := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	source := builtinpacks.MustSource("gastown")
+	commit := canonicalBundledCommit(source)
+	writeTestLockfile(t, city, map[string]LockedPack{
+		source: {Version: "sha:" + commit, Commit: commit},
+	})
+	cachePath, err := RepoCachePath(source, commit)
+	if err != nil {
+		t.Fatalf("RepoCachePath: %v", err)
+	}
+	if err := os.MkdirAll(cachePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := CheckInstalled(city, map[string]config.Import{
+		"pack:gastown": {Source: source, Version: "sha:" + commit},
+	})
+	if err != nil {
+		t.Fatalf("CheckInstalled: %v", err)
+	}
+	assertSingleIssue(t, report, "invalid-synthetic-cache")
 }
 
 func TestCheckInstalledFallsBackToGitCheckoutForBundledSource(t *testing.T) {

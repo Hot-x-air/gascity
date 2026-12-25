@@ -219,12 +219,12 @@ func materializeBundledRepoInCacheLocked(source, commit, cachePath string) error
 	return materializeSyntheticRepo(cachePath, repository, commit)
 }
 
-func withRepoCacheReadLock(fn func() error) error {
+func withRepoCacheObserverLock(fn func() error) error {
 	root, err := RepoCacheRoot()
 	if err != nil {
 		return err
 	}
-	return config.WithRepoCacheReadLock(root, fn)
+	return config.WithRepoCacheObserverLock(root, fn)
 }
 
 func checkoutExistingCache(cachePath, commit string) error {
@@ -323,7 +323,13 @@ func normalizeRemoteSource(source string) remoteSource {
 // invocation still carries baseHardeningGitArgs, so the transport allowlist
 // and SSRF hardening apply to anything that reaches a remote through here.
 func defaultRunGit(dir string, args ...string) (string, error) {
-	return config.RunRepoCacheGit(dir, baseHardeningGitArgs(), args...)
+	gitArgs := baseHardeningGitArgs()
+	if len(args) > 0 && args[0] == "status" {
+		// Without this, status rewrites .git/index to refresh its stat data,
+		// and CheckInstalled must not write to the cache.
+		gitArgs = append(gitArgs, "--no-optional-locks")
+	}
+	return config.RunRepoCacheGit(dir, gitArgs, args...)
 }
 
 // baseHardeningGitArgs returns the leading `-c` flags every network git
