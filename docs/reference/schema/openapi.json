@@ -9457,7 +9457,7 @@
         "additionalProperties": false,
         "properties": {
           "detail": {
-            "description": "The failed look's error, for turn_unreadable.",
+            "description": "The error of the failed look or the refused send.",
             "type": "string"
           },
           "oldest_age_seconds": {
@@ -9474,7 +9474,8 @@
             "description": "Why the queue is held.",
             "enum": [
               "turn_running",
-              "turn_unreadable"
+              "turn_unreadable",
+              "send_refused"
             ],
             "type": "string"
           },

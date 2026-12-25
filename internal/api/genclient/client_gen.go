@@ -830,6 +830,7 @@ func (e RunStepStatus) Valid() bool {
 
 // Defines values for SessionNudgeQueueStarvedPayloadReason.
 const (
+	SendRefused    SessionNudgeQueueStarvedPayloadReason = "send_refused"
 	TurnRunning    SessionNudgeQueueStarvedPayloadReason = "turn_running"
 	TurnUnreadable SessionNudgeQueueStarvedPayloadReason = "turn_unreadable"
 )
@@ -837,6 +838,8 @@ const (
 // Valid indicates whether the value is a known member of the SessionNudgeQueueStarvedPayloadReason enum.
 func (e SessionNudgeQueueStarvedPayloadReason) Valid() bool {
 	switch e {
+	case SendRefused:
+		return true
 	case TurnRunning:
 		return true
 	case TurnUnreadable:
@@ -5676,7 +5679,7 @@ type SessionMessageSucceededPayload struct {
 
 // SessionNudgeQueueStarvedPayload defines model for SessionNudgeQueueStarvedPayload.
 type SessionNudgeQueueStarvedPayload struct {
-	// Detail The failed look's error, for turn_unreadable.
+	// Detail The error of the failed look or the refused send.
 	Detail *string `json:"detail,omitempty"`
 
 	// OldestAgeSeconds Seconds since the oldest of them was queued.

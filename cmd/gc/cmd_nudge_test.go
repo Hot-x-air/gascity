@@ -3088,6 +3088,80 @@ func TestTryDeliverQueuedNudgesByPollerDeliversStarvedNudgeEdges(t *testing.T) {
 	})
 }
 
+// TestTryDeliverQueuedNudgesByPollerStarvedNudgeOnUnreadableTurn: the tmux
+// leaf cannot read a Pi turn (runtime.ErrIdleIndeterminate), and Pi queues
+// input typed into a running turn, so a starved nudge goes to a busy Pi
+// session on the default path. Held instead, it waited for as long as the pane
+// kept drawing, one not-delivered-error a tick. The leaf judges the family of
+// the live pane, so its answer decides and the configured provider, which may
+// have changed under the pane, does not. A look that failed holds.
+func TestTryDeliverQueuedNudgesByPollerStarvedNudgeOnUnreadableTurn(t *testing.T) {
+	indeterminate := fmt.Errorf("turn of pane: %w", runtime.ErrIdleIndeterminate)
+	for _, tc := range []struct {
+		name     string
+		resolved config.ResolvedProvider
+		look     error
+		want     bool
+	}{
+		{"pi", config.ResolvedProvider{Name: "pi"}, indeterminate, true},
+		{"provider built on pi", config.ResolvedProvider{Name: "pi-custom", BuiltinAncestor: "pi"}, indeterminate, true},
+		{"gemini", config.ResolvedProvider{Name: "gemini"}, indeterminate, true},
+		{"pane unreadable, config names claude", config.ResolvedProvider{Name: "claude"}, indeterminate, true},
+		{"pi look failed", config.ResolvedProvider{Name: "pi"}, errors.New("capture failed"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "file")
+			dir := t.TempDir()
+			if err := enqueueQueuedNudge(dir, newQueuedNudge("worker", "review the deploy logs", time.Now().Add(-10*time.Minute))); err != nil {
+				t.Fatalf("enqueueQueuedNudge: %v", err)
+			}
+			store := openNudgeBeadStore(dir)
+			fake := runtime.NewFake()
+			sp := &liveTurnProvider{Fake: fake, err: tc.look}
+			mgr := newSessionManagerWithConfig(dir, store, sp, nil)
+			info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "agent", WorkDir: dir, Provider: tc.resolved.Name, Hints: runtime.Config{WorkDir: dir}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if err := mgr.Start(context.Background(), testOperatorIn(t, dir), info.ID, "", runtime.Config{WorkDir: dir}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			busyAt := time.Now()
+			fake.Activity = map[string]time.Time{info.SessionName: busyAt}
+			target := nudgeTarget{
+				cityPath:    dir,
+				agent:       config.Agent{Name: "worker"},
+				sessionID:   info.ID,
+				resolved:    &tc.resolved,
+				sessionName: info.SessionName,
+			}
+			obs := worker.LiveObservation{Running: true, Alive: true, LastActivity: &busyAt}
+
+			delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, sp, time.Hour, obs)
+			if delivered != tc.want || (err == nil) != tc.want {
+				t.Fatalf("delivered %t err %v, want delivered %t and an error only when held", delivered, err, tc.want)
+			}
+			wantSends, wantPending := 0, 1
+			if tc.want {
+				wantSends, wantPending = 1, 0
+			}
+			if got := fake.CountCalls("Nudge", info.SessionName); got != wantSends {
+				t.Fatalf("Nudge calls = %d, want %d on the default path", got, wantSends)
+			}
+			if got := fake.CountCalls("NudgeNow", info.SessionName); got != 0 {
+				t.Fatalf("NudgeNow calls = %d, want 0: an unread turn is no idle reading", got)
+			}
+			pending, inFlight, dead, err := listQueuedNudges(dir, "worker", time.Now())
+			if err != nil {
+				t.Fatalf("listQueuedNudges: %v", err)
+			}
+			if len(pending) != wantPending || len(inFlight) != 0 || len(dead) != 0 {
+				t.Fatalf("pending/inFlight/dead = %d/%d/%d, want %d/0/0", len(pending), len(inFlight), len(dead), wantPending)
+			}
+		})
+	}
+}
+
 // TestTryDeliverQueuedNudgesByPollerKeepsFreshNudgeQueuedWhileBusy guards
 // the quiet-session courtesy the starvation bypass must not erode: a due item
 // younger than queuedNudgeStarvedAfter on a continuously busy session stays

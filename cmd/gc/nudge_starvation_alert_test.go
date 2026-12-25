@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -126,8 +129,47 @@ func TestStarvedNudgeHoldsOnAFailedLookOrARunningTurn(t *testing.T) {
 	}
 }
 
+// ageHold moves the start of the session's holds back past
+// starvedNudgeQueueAlertAfter.
+func (f *starvedPollFixture) ageHold(t *testing.T) {
+	t.Helper()
+	nudgeQueueHolds.mu.Lock()
+	defer nudgeQueueHolds.mu.Unlock()
+	h := nudgeQueueHolds.sessions[f.target.cityPath+"\x00"+f.target.sessionName]
+	if h == nil || len(h.since) == 0 {
+		t.Fatal("no hold noted")
+	}
+	for id, at := range h.since {
+		h.since[id] = at.Add(-starvedNudgeQueueAlertAfter - time.Minute)
+	}
+}
+
+// makeDue clears every pending item's backoff.
+func (f *starvedPollFixture) makeDue(t *testing.T) {
+	t.Helper()
+	if err := withNudgeQueueState(f.target.cityPath, "test", func(state *nudgeQueueState) error {
+		for i := range state.Pending {
+			state.Pending[i].DeliverAfter = time.Time{}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("clearing the backoff: %v", err)
+	}
+}
+
+func starvedPayload(t *testing.T, e events.Event) events.SessionNudgeQueueStarvedPayload {
+	t.Helper()
+	var p events.SessionNudgeQueueStarvedPayload
+	if err := json.Unmarshal(e.Payload, &p); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	return p
+}
+
 // A queue held for more than starvedNudgeQueueAlertAfter is reported once,
-// with what holds it, however many passes hold it within the hour.
+// with what holds it, however many passes hold it within the hour. The item's
+// own age is no hold: an old nudge on a session that has just woken busy is
+// not reported on its first pass, nor does it use up the hour's report.
 func TestStarvedNudgeQueueHoldIsReportedOnce(t *testing.T) {
 	broken := errors.New("tmux: capture failed")
 	for _, tc := range []struct {
@@ -140,12 +182,21 @@ func TestStarvedNudgeQueueHoldIsReportedOnce(t *testing.T) {
 		{name: "failed look", err: broken, reason: events.NudgeQueueHeldTurnUnreadable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newStarvedPollFixture(t, starvedNudgeQueueAlertAfter+time.Minute)
+			f := newStarvedPollFixture(t, time.Hour)
 			f.sp.running, f.sp.err = tc.running, tc.err
-			for range 3 {
+			held := func() {
+				t.Helper()
 				if delivered, err := f.pass(); delivered || !errors.Is(err, tc.err) {
 					t.Fatalf("delivered %t, err %v; want held with err %v", delivered, err, tc.err)
 				}
+			}
+			held()
+			if got := f.alerts(t); len(got) != 0 {
+				t.Fatalf("alerts = %+v on the first held pass, want none", got)
+			}
+			f.ageHold(t)
+			for range 3 {
+				held()
 			}
 			got := f.alerts(t)
 			if len(got) != 1 {
@@ -154,14 +205,126 @@ func TestStarvedNudgeQueueHoldIsReportedOnce(t *testing.T) {
 			if got[0].Subject != f.target.sessionName || got[0].SessionID != f.target.sessionID {
 				t.Fatalf("alert subject %q, session %q; want %q, %q", got[0].Subject, got[0].SessionID, f.target.sessionName, f.target.sessionID)
 			}
-			var p events.SessionNudgeQueueStarvedPayload
-			if err := json.Unmarshal(got[0].Payload, &p); err != nil {
-				t.Fatalf("payload: %v", err)
-			}
-			if p.SessionName != f.target.sessionName || p.QueueLength != 1 || p.OldestAgeSeconds < 660 || p.OldestAgeSeconds > 720 || p.Reason != tc.reason || (p.Detail != "") != (tc.err != nil) {
-				t.Fatalf("payload = %+v, want session %q, 1 item about 660 s old, reason %q", p, f.target.sessionName, tc.reason)
+			p := starvedPayload(t, got[0])
+			if p.SessionName != f.target.sessionName || p.QueueLength != 1 || p.OldestAgeSeconds < 3600 || p.OldestAgeSeconds > 3660 || p.Reason != tc.reason || (p.Detail != "") != (tc.err != nil) {
+				t.Fatalf("payload = %+v, want session %q, 1 item about an hour old, reason %q", p, f.target.sessionName, tc.reason)
 			}
 		})
+	}
+}
+
+// A hold starts over with the session's launch: what an item waited while the
+// session was down, or under the launch before, is no hold of this one.
+func TestStarvedNudgeQueueHoldStartsOverWithTheLaunch(t *testing.T) {
+	f := newStarvedPollFixture(t, time.Hour)
+	f.sp.running = true
+	for _, token := range []string{"launch-1", "launch-2"} {
+		if err := f.sp.SetMeta(f.target.sessionName, runtime.InstanceTokenEnv, token); err != nil {
+			t.Fatalf("SetMeta: %v", err)
+		}
+		if token == "launch-2" {
+			f.ageHold(t)
+		}
+		if delivered, err := f.pass(); delivered || err != nil {
+			t.Fatalf("delivered %t, err %v; want held", delivered, err)
+		}
+	}
+	if got := f.alerts(t); len(got) != 0 {
+		t.Fatalf("alerts = %+v for a launch that has held the queue for one pass, want none", got)
+	}
+	f.ageHold(t)
+	if _, err := f.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	if got := f.alerts(t); len(got) != 1 {
+		t.Fatalf("alerts = %d once the new launch has held it, want 1", len(got))
+	}
+}
+
+// Kills a queue that waits unseen behind a send the runtime keeps refusing:
+// each refusal hands the items back uncharged, so no dead letter shows it. The
+// report counts every nudge due for the session, not only the pinned batch
+// that is claimed alone, and takes the oldest age from the same set.
+func TestRefusedStarvedNudgeQueueIsReported(t *testing.T) {
+	f := newStarvedPollFixture(t, 20*time.Minute)
+	f.sp.err = runtime.ErrIdleIndeterminate
+	f.sp.NudgeErrors = map[string]error{f.target.sessionName: fmt.Errorf("%w: a permission prompt", runtime.ErrPendingInteraction)}
+	refused := func(sends int) {
+		t.Helper()
+		if delivered, err := f.pass(); delivered || err != nil {
+			t.Fatalf("delivered %t, err %v; want the send refused and the items handed back", delivered, err)
+		}
+		if got := f.sp.CountCalls("Nudge", f.target.sessionName); got != sends {
+			t.Fatalf("Nudge calls = %d, want %d", got, sends)
+		}
+	}
+	refused(1)
+	for _, age := range []time.Duration{2 * time.Hour, time.Minute} {
+		if err := enqueueQueuedNudge(f.target.cityPath, newQueuedNudge("worker", "queued later", time.Now().Add(-age))); err != nil {
+			t.Fatalf("enqueueQueuedNudge: %v", err)
+		}
+	}
+	f.makeDue(t)
+	f.ageHold(t)
+	refused(2)
+	got := f.alerts(t)
+	if len(got) != 1 {
+		t.Fatalf("alerts = %d, want 1", len(got))
+	}
+	p := starvedPayload(t, got[0])
+	if p.Reason != events.NudgeQueueHeldSendRefused || p.Detail == "" || p.QueueLength != 3 || p.OldestAgeSeconds < 7200 || p.OldestAgeSeconds > 7260 {
+		t.Fatalf("payload = %+v, want 3 items, the oldest about 2 h, reason %q", p, events.NudgeQueueHeldSendRefused)
+	}
+}
+
+// A turn that starts between the gate's look and the send holds the delivery
+// at the send look, and that hold is reported as the gate's is.
+func TestStarvedNudgeHeldAtTheSendLookIsReported(t *testing.T) {
+	f := newStarvedPollFixture(t, time.Hour)
+	f.sp.script = []bool{false, true, false, true}
+	for i := range 2 {
+		if delivered, err := f.pass(); delivered || err != nil {
+			t.Fatalf("delivered %t, err %v; want held at the send look", delivered, err)
+		}
+		if i == 0 {
+			f.ageHold(t)
+		}
+	}
+	if got := f.alerts(t); len(got) != 1 || starvedPayload(t, got[0]).Reason != events.NudgeQueueHeldTurnRunning {
+		t.Fatalf("alerts = %+v, want one for a running turn", got)
+	}
+}
+
+// A report that could not be written does not use up the hour: the next held
+// pass writes it.
+func TestUnwrittenStarvedNudgeQueueReportIsRetried(t *testing.T) {
+	f := newStarvedPollFixture(t, time.Hour)
+	f.sp.running = true
+	held := func() {
+		t.Helper()
+		if delivered, err := f.pass(); delivered || err != nil {
+			t.Fatalf("delivered %t, err %v; want held", delivered, err)
+		}
+	}
+	held()
+	f.ageHold(t)
+	// A directory where the log belongs fails every write to it.
+	logPath := filepath.Join(f.target.cityPath, citylayout.RuntimeRoot, "events.jsonl")
+	if err := os.RemoveAll(logPath); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	if err := os.MkdirAll(logPath, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	held()
+	if err := os.Remove(logPath); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	for range 2 {
+		held()
+	}
+	if got := f.alerts(t); len(got) != 1 {
+		t.Fatalf("alerts = %d after the log came back, want 1", len(got))
 	}
 }
 
@@ -176,24 +339,39 @@ func TestDeliveredStarvedNudgeQueueReportsNothing(t *testing.T) {
 	}
 }
 
-func TestNudgeQueueAlertLatch(t *testing.T) {
-	l := nudgeQueueAlertLatch{at: make(map[string]time.Time)}
+func TestNudgeHoldLedger(t *testing.T) {
+	l := nudgeHoldLedger{sessions: make(map[string]*nudgeQueueHold)}
 	base := time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC)
+	launch := func() string { return "launch" }
+	a, b := []queuedNudge{{ID: "a"}}, []queuedNudge{{ID: "b"}}
+	due := starvedNudgeQueueAlertAfter + time.Second
 	for _, tc := range []struct {
-		key   string
-		after time.Duration
-		want  bool
+		name   string
+		key    string
+		items  []queuedNudge
+		after  time.Duration
+		want   bool
+		report bool
 	}{
-		{key: "mayor", after: 0, want: true},
-		{key: "mayor", after: starvedNudgeQueueAlertEvery - time.Second, want: false},
-		{key: "worker", after: starvedNudgeQueueAlertEvery - time.Second, want: true},
-		{key: "mayor", after: starvedNudgeQueueAlertEvery, want: true},
+		{name: "first hold", key: "mayor", items: a, after: 0},
+		{name: "not yet due", key: "mayor", items: a, after: starvedNudgeQueueAlertAfter},
+		{name: "due, not written", key: "mayor", items: a, after: due, want: true},
+		{name: "due again, written", key: "mayor", items: a, after: due, want: true, report: true},
+		{name: "within the hour", key: "mayor", items: a, after: due + time.Minute},
+		{name: "another session", key: "worker", items: a, after: due + time.Minute},
+		{name: "after the hour", key: "mayor", items: a, after: due + starvedNudgeQueueAlertEvery, want: true, report: true},
+		{name: "another item after a delivery", key: "worker", items: b, after: due + starvedNudgeQueueAlertEvery},
 	} {
-		if got := l.take(tc.key, base.Add(tc.after)); got != tc.want {
-			t.Fatalf("take(%s, +%v) = %t, want %t", tc.key, tc.after, got, tc.want)
+		now := base.Add(tc.after)
+		if got := l.note(tc.key, tc.items, launch, now); got != tc.want {
+			t.Fatalf("%s: note = %t, want %t", tc.name, got, tc.want)
+		}
+		if tc.report {
+			l.reported(tc.key, now)
 		}
 	}
-	if len(l.at) != 2 {
-		t.Fatalf("marks = %v, want the two live ones", l.at)
+	l.note("late", a, launch, base.Add(due+3*starvedNudgeQueueAlertEvery))
+	if len(l.sessions) != 1 {
+		t.Fatalf("sessions = %v, want only the one still held", l.sessions)
 	}
 }

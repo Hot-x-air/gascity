@@ -4154,7 +4154,7 @@ export type SessionMessageSucceededPayload = {
 
 export type SessionNudgeQueueStarvedPayload = {
     /**
-     * The failed look's error, for turn_unreadable.
+     * The error of the failed look or the refused send.
      */
     detail?: string;
     /**
@@ -4168,7 +4168,7 @@ export type SessionNudgeQueueStarvedPayload = {
     /**
      * Why the queue is held.
      */
-    reason: 'turn_running' | 'turn_unreadable';
+    reason: 'turn_running' | 'turn_unreadable' | 'send_refused';
     /**
      * Runtime name of the session whose queue is held.
      */

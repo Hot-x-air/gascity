@@ -2134,7 +2134,11 @@ export const zSessionNudgeQueueStarvedPayload = z.object({
     detail: z.string().optional(),
     oldest_age_seconds: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     queue_length: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
-    reason: z.enum(['turn_running', 'turn_unreadable']),
+    reason: z.enum([
+        'turn_running',
+        'turn_unreadable',
+        'send_refused'
+    ]),
     session_name: z.string()
 });
 

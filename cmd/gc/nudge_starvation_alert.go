@@ -2,17 +2,20 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 const (
-	// starvedNudgeQueueAlertAfter is how old the oldest due item of a held
-	// queue must be before the hold is reported. A turn may well outlast
+	// starvedNudgeQueueAlertAfter is how long a delivery must have been held
+	// before the hold is reported. A turn may well outlast
 	// queuedNudgeStarvedAfter; one that outlasts this is worth a look.
 	starvedNudgeQueueAlertAfter = 10 * time.Minute
 
@@ -21,75 +24,205 @@ const (
 	starvedNudgeQueueAlertEvery = time.Hour
 )
 
-// starvedNudgeQueueAlerts is when this process last reported each session's
-// held queue. One process delivers a session's queue at a time (its poller,
-// under a lease, or the controller's dispatcher), so memory is enough: a
-// restart of that process costs at most one report early.
-var starvedNudgeQueueAlerts = nudgeQueueAlertLatch{at: make(map[string]time.Time)}
+// nudgeQueueHolds is what this process has seen held of each session's queue.
+// One process delivers a session's queue at a time (its poller, under a lease,
+// or the controller's dispatcher), so memory is enough: a restart of that
+// process starts the holds over, and costs at most one report late or one
+// early.
+var nudgeQueueHolds = nudgeHoldLedger{sessions: make(map[string]*nudgeQueueHold)}
 
-// nudgeQueueAlertLatch lets one alert through per key every
-// starvedNudgeQueueAlertEvery.
-type nudgeQueueAlertLatch struct {
-	mu sync.Mutex
-	at map[string]time.Time
+// nudgeHoldLedger times each session's held deliveries, and lets one report
+// through per session every starvedNudgeQueueAlertEvery.
+type nudgeHoldLedger struct {
+	mu       sync.Mutex
+	sessions map[string]*nudgeQueueHold
 }
 
-// take reports whether key may alert at now, and if so marks it alerted. It
-// drops the marks that no longer hold anything back, so sessions that are gone
-// leave nothing behind.
-func (l *nudgeQueueAlertLatch) take(key string, now time.Time) bool {
+// nudgeQueueHold is one session's held delivery.
+type nudgeQueueHold struct {
+	// launch is the launch the holds were seen under (runtime.ReadLaunchID),
+	// empty when it could not be read.
+	launch string
+	// since is when each item of the last held delivery was first held.
+	since map[string]time.Time
+	// seen is the last held pass, reported the last report that was written.
+	seen, reported time.Time
+}
+
+// note records at now that items were held for the session key, and reports
+// whether that is due a report: one of them has been held longer than
+// starvedNudgeQueueAlertAfter under the launch that runs now, and no report was
+// written within starvedNudgeQueueAlertEvery. A hold is an item's, so one that
+// was delivered, withdrawn or expired ends its own, whoever took it. launch
+// reads the running launch; it is asked only as a hold starts and as it comes
+// due. A launch that replaced the one held starts the hold over: an item's
+// wait while its session was down is no hold. A caller whose report was
+// written says so (reported).
+func (l *nudgeHoldLedger) note(key string, items []queuedNudge, launch func() string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for k, at := range l.at {
-		if now.Sub(at) >= starvedNudgeQueueAlertEvery {
-			delete(l.at, k)
+	for k, h := range l.sessions {
+		if k != key && now.Sub(h.seen) >= starvedNudgeQueueAlertEvery {
+			delete(l.sessions, k)
 		}
 	}
-	if _, held := l.at[key]; held {
+	h := l.sessions[key]
+	if h == nil {
+		h = &nudgeQueueHold{}
+		l.sessions[key] = h
+	}
+	h.seen = now
+	first := now
+	since := make(map[string]time.Time, len(items))
+	for _, item := range items {
+		at, held := h.since[item.ID]
+		if !held {
+			at = now
+		}
+		since[item.ID] = at
+		if at.Before(first) {
+			first = at
+		}
+	}
+	if first.Equal(now) {
+		h.launch = launch()
+	}
+	h.since = since
+	if now.Sub(first) <= starvedNudgeQueueAlertAfter || (!h.reported.IsZero() && now.Sub(h.reported) < starvedNudgeQueueAlertEvery) {
 		return false
 	}
-	l.at[key] = now
+	if running := launch(); running != h.launch {
+		h.launch = running
+		for id := range h.since {
+			h.since[id] = now
+		}
+		return false
+	}
 	return true
 }
 
-// reportStarvedNudgeQueue records session.nudge_queue_starved for target when
-// the quiescence gate holds its starved queue and the oldest item in batch,
-// what the pass's claim would have taken, has waited longer than
-// starvedNudgeQueueAlertAfter: at most once per starvedNudgeQueueAlertEvery
-// for one session. lookErr is the turn look's failure, nil when the look saw a
-// turn running. The poller's stderr goes to a pipe nobody reads, so without
-// this a queue can sit undelivered for hours unseen (gc-snsf.123).
-func reportStarvedNudgeQueue(target nudgeTarget, batch []queuedNudge, lookErr error, now time.Time) {
-	var oldest time.Duration
-	for _, item := range batch {
-		oldest = max(oldest, now.Sub(item.CreatedAt))
+// reported marks key's report written at now.
+func (l *nudgeHoldLedger) reported(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if h := l.sessions[key]; h != nil {
+		h.reported = now
 	}
-	if oldest <= starvedNudgeQueueAlertAfter || !starvedNudgeQueueAlerts.take(target.cityPath+"\x00"+target.sessionName, now) {
+}
+
+// noteHeldNudges notes that a pass for target, whose session runs, held items,
+// and records session.nudge_queue_starved once they have been held for longer
+// than starvedNudgeQueueAlertAfter: at most once per
+// starvedNudgeQueueAlertEvery for one session (nudgeHoldLedger). The event
+// counts every nudge due for the session, not only items, and gives the age of
+// the oldest. A report that could not be written is tried again by the next
+// held pass. The poller's stderr goes to a pipe nobody reads, so without this
+// a queue can sit undelivered for hours unseen (gc-snsf.123).
+//
+// The passes that hold are the quiescence gate's (queuedNudgeGateFor), the look
+// right before the send (queuedNudgeGate.admit) and a send the runtime refuses
+// and that is handed back uncharged. reason is why (events.NudgeQueueHeld*) and
+// cause the error behind it, nil for a running turn.
+func noteHeldNudges(target nudgeTarget, sp runtime.Provider, items []queuedNudge, reason string, cause error, now time.Time) {
+	key := target.cityPath + "\x00" + target.sessionName
+	launch := func() string {
+		id, _ := runtime.ReadLaunchID(sp, target.sessionName)
+		return id
+	}
+	if !nudgeQueueHolds.note(key, items, launch, now) {
 		return
+	}
+	due := dueNudgesForTarget(target, items, now)
+	var oldest time.Duration
+	for _, item := range due {
+		oldest = max(oldest, now.Sub(item.CreatedAt))
 	}
 	p := events.SessionNudgeQueueStarvedPayload{
 		SessionName:      target.sessionName,
-		QueueLength:      len(batch),
+		QueueLength:      len(due),
 		OldestAgeSeconds: int64(oldest / time.Second),
-		Reason:           events.NudgeQueueHeldTurnRunning,
+		Reason:           reason,
 	}
-	if lookErr != nil {
-		p.Reason, p.Detail = events.NudgeQueueHeldTurnUnreadable, lookErr.Error()
+	if cause != nil {
+		p.Detail = cause.Error()
 	}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		return
 	}
-	rec := openCityRecorderAt(target.cityPath, io.Discard)
-	if closer, ok := rec.(io.Closer); ok {
-		defer closer.Close() //nolint:errcheck // the alert is best-effort
+	log, err := openCityEventsLog(target.cityPath, io.Discard)
+	if err != nil {
+		return
 	}
-	rec.Record(events.Event{
+	defer log.Close() //nolint:errcheck // the append is acknowledged below
+	if err := log.RecordAck(events.Event{
 		Type:      events.SessionNudgeQueueStarved,
 		Actor:     "gc",
 		Subject:   target.sessionName,
 		SessionID: target.sessionID,
 		Message:   fmt.Sprintf("%d queued nudges for %s undelivered, the oldest for %s: %s", p.QueueLength, target.sessionName, oldest.Round(time.Second), p.Reason),
 		Payload:   payload,
-	})
+	}); err != nil {
+		return
+	}
+	nudgeQueueHolds.reported(key, now)
+}
+
+// nudgeQueueHeldReason is why a turn look held a queue
+// (starvedQueuedNudgeBypass): lookErr is its error, nil for a running turn.
+func nudgeQueueHeldReason(lookErr error) string {
+	switch {
+	case lookErr == nil:
+		return events.NudgeQueueHeldTurnRunning
+	case errors.Is(lookErr, runtime.ErrPendingInteraction):
+		return events.NudgeQueueHeldSendRefused
+	default:
+		return events.NudgeQueueHeldTurnUnreadable
+	}
+}
+
+// dueNudgesForTarget returns the queued nudges due for target's session at now,
+// held among them wherever they lie (a pass's own claim, or backed off after a
+// refusal): every pending item, and every in-flight one whose lease ran out,
+// that the session may claim (queuedNudgeClaimableForTarget). A claim's batch
+// is less: a batch handed back keeps its pin and is claimed alone. A queue that
+// cannot be read yields held.
+func dueNudgesForTarget(target nudgeTarget, held []queuedNudge, now time.Time) []queuedNudge {
+	state, err := openNudgeQueue(target.cityPath, beads.NudgesStore{}).Queue.Snapshot()
+	if err != nil {
+		return held
+	}
+	if target.starvationCensus != nil {
+		target.fenceCensus = target.starvationCensus
+	}
+	census := target.claimTarget(target.cityPath, nil).LiveFenceSessions
+	live := func() map[string]struct{} {
+		ids, ok := census()
+		if !ok {
+			return nil
+		}
+		return ids
+	}
+	due := append([]queuedNudge(nil), held...)
+	isHeld := make(map[string]bool, len(held))
+	for _, item := range held {
+		isHeld[item.ID] = true
+	}
+	add := func(item queuedNudge) {
+		if isHeld[item.ID] || item.DeliverAfter.After(now) || (!item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now)) {
+			return
+		}
+		if queuedNudgeClaimableForTarget(target, item, live) {
+			due = append(due, item)
+		}
+	}
+	for _, item := range state.Pending {
+		add(item)
+	}
+	for _, item := range state.InFlight {
+		if !item.LeaseUntil.After(now) {
+			add(item)
+		}
+	}
+	return due
 }
