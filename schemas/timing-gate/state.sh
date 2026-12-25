@@ -13,6 +13,5 @@ creates=$(for name in $names; do printf 'SHOW CREATE TABLE `%s`;' "$name"; done)
 q "$creates" | sed -E 's/ AUTO_INCREMENT=[0-9]+//'
 q "SHOW TRIGGERS"
 for tool in gc bd; do
-    path=$(readlink -f "$dir/bin/$tool")
-    printf '%s %s %s\n' "$tool" "$path" "$(sha256sum <"$path")"
+    printf '%s %s\n' "$tool" "$(sha256sum <"$dir/bin/$tool")"
 done

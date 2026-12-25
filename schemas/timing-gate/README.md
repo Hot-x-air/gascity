@@ -16,7 +16,7 @@ It needs `dolt`, `gc`, `bd`, `jq` and `python3`, and the network once per copy f
    LIVE_CITY=/path/to/city GATE_DIR=/path/to/new/folder GATE_PORT=30877 ./make-copy.sh
    ```
 
-   Put the folder on disk, not on a RAM disk. `GATE_DB`, `GC`, `BD` and `DOLT` can be set here; `gc` and `bd` should be the builds that will run the change. `gate.sh` itself always runs the copy's own `bin/gc` and `bin/bd`.
+   Put the folder on disk, not on a RAM disk. `GATE_DB`, `GC`, `BD` and `DOLT` can be set here; `gc` and `bd` should be the builds that will run the change. They are copied into the copy, and `gate.sh` itself always runs the copy's own `bin/gc` and `bin/bd`, so a build installed during a run does not change them.
 
    The copy's server has the statistics settings of the live one. It is read back after the fill: a row that differs from what was read stops `make-copy.sh`, which then stops its server.
 

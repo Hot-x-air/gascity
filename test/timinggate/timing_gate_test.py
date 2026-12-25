@@ -21,7 +21,7 @@ GATE = ROOT / "schemas" / "timing-gate"
 
 STAND_IN = r'''#!/usr/bin/env python3
 import json, os, re, socket, sys, time
-HERE = os.path.dirname(os.path.realpath(__file__))
+HERE = os.environ.get('STAND_DIR') or __import__('pathlib').Path(__file__).resolve().parent.parent.parent / 'stand'
 NAME = os.path.basename(sys.argv[0])
 REAL = os.path.basename(os.path.realpath(sys.argv[0]))
 ARGS = sys.argv[1:]
@@ -177,7 +177,8 @@ class TimingGateTest(unittest.TestCase):
         self.stand.mkdir()
         for name in ("dolt", "gc", "bd", "bd-slow"):
             path = self.stand / name
-            path.write_text(STAND_IN)
+            text = STAND_IN.replace("os.environ.get('STAND_DIR') or __import__('pathlib').Path(__file__).resolve().parent.parent.parent / 'stand'", repr(str(self.stand)))
+            path.write_text(text + ("# the new build\n" if name == "bd-slow" else ""))
             path.chmod(0o755)
         self.live = socket.socket()
         self.live.bind(("127.0.0.1", 0))

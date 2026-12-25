@@ -59,8 +59,9 @@ for unit_tool in systemctl systemd-run; do
     printf '#!/bin/sh\necho "timing gate: %s is blocked" >&2\nexit 1\n' "$unit_tool" >"$GATE_DIR/bin/$unit_tool"
 done
 chmod +x "$GATE_DIR"/bin/*
-ln -s "$(readlink -f "$GC")" "$GATE_DIR/bin/gc"
-ln -s "$(readlink -f "$BD")" "$GATE_DIR/bin/bd"
+# Copies, not links: a build installed on the machine during a run does not change the builds the gate times.
+cp -p "$(readlink -f "$GC")" "$GATE_DIR/bin/gc"
+cp -p "$(readlink -f "$BD")" "$GATE_DIR/bin/bd"
 ln -s "$(readlink -f "$DOLT")" "$GATE_DIR/bin/dolt"
 
 jq -n --arg db "$GATE_DB" --argjson port "$GATE_PORT" --arg project "$(jq -r '.project_id' "$LIVE_CITY/.beads/metadata.json")" \
