@@ -231,47 +231,27 @@ func queuedNudgeIDsAt(cityPath string, now time.Time) (map[string]bool, bool) {
 	return ids, true
 }
 
-// dueNudgesForTarget returns the queued nudges due for target's session at now,
-// held among them wherever they lie (a pass's own claim, or backed off after a
-// refusal): every pending item, and every in-flight one whose lease ran out,
-// that the session may claim (queuedNudgeClaimableForTarget). A claim's batch
-// is less: a batch handed back keeps its pin and is claimed alone. A queue that
-// cannot be read yields held.
+// dueNudgesForTarget returns the queued nudges due for target's session at now
+// (nudgeClaimProber.DueItems), held among them wherever they lie (a pass's own
+// claim, or backed off after a refusal). A claim's batch is less: a batch
+// handed back keeps its pin and is claimed alone. A queue that cannot be read
+// yields held.
 func dueNudgesForTarget(target nudgeTarget, held []queuedNudge, now time.Time) []queuedNudge {
-	state, err := openNudgeQueue(target.cityPath, beads.NudgesStore{}).Queue.Snapshot()
-	if err != nil {
-		return held
-	}
 	if target.starvationCensus != nil {
 		target.fenceCensus = target.starvationCensus
 	}
-	census := target.claimTarget(target.cityPath, nil).LiveFenceSessions
-	live := func() map[string]struct{} {
-		ids, ok := census()
-		if !ok {
-			return nil
-		}
-		return ids
+	items, err := openNudgeQueue(target.cityPath, beads.NudgesStore{}).Probe.DueItems(target.claimTarget(target.cityPath, nil), now)
+	if err != nil {
+		return held
 	}
 	due := append([]queuedNudge(nil), held...)
 	isHeld := make(map[string]bool, len(held))
 	for _, item := range held {
 		isHeld[item.ID] = true
 	}
-	add := func(item queuedNudge) {
-		if isHeld[item.ID] || item.DeliverAfter.After(now) || (!item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now)) {
-			return
-		}
-		if queuedNudgeClaimableForTarget(target, item, live) {
+	for _, item := range items {
+		if !isHeld[item.ID] {
 			due = append(due, item)
-		}
-	}
-	for _, item := range state.Pending {
-		add(item)
-	}
-	for _, item := range state.InFlight {
-		if !item.LeaseUntil.After(now) {
-			add(item)
 		}
 	}
 	return due

@@ -1473,6 +1473,39 @@ func (q *fileNudgeQueue) NextBatch(ct storebinding.ClaimTarget, now time.Time) (
 	return r.claimed, nil
 }
 
+// DueItems returns, from a lock-free snapshot, every item due at now that ct
+// may claim, in whatever batch: the pending items, then the in-flight ones
+// whose lease ran out. It judges no startup turn.
+func (q *fileNudgeQueue) DueItems(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error) {
+	state, err := q.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	match := fileClaimMatcher(ct)
+	live := func() map[string]struct{} {
+		ids, ok := ct.LiveFenceSessions()
+		if !ok {
+			return nil
+		}
+		return ids
+	}
+	var due []nudgequeue.Item
+	add := func(item nudgequeue.Item) {
+		if !item.DeliverAfter.After(now) && (item.ExpiresAt.IsZero() || item.ExpiresAt.After(now)) && match(item, live) {
+			due = append(due, item)
+		}
+	}
+	for _, item := range state.Pending {
+		add(item)
+	}
+	for _, item := range state.InFlight {
+		if !item.LeaseUntil.After(now) {
+			add(item)
+		}
+	}
+	return due, nil
+}
+
 // previewBatch is ClaimBatch's dry run for ct at now.
 func (q *fileNudgeQueue) previewBatch(ct storebinding.ClaimTarget, now time.Time) (*nudgeClaimRun, error) {
 	target := fileClaimTarget(ct)
