@@ -1044,7 +1044,7 @@ func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, bac
 			return routeRestoreOutcome{err: err}
 		}
 		if held {
-			return l.keepHeld(store, live)
+			return l.keepHeld(beads.HandlesFor(store).Writer, live)
 		}
 		// A sling may have started during those reads, and it leaves
 		// gc.routed_to empty too: write only over an unchanged row.
@@ -1133,7 +1133,7 @@ func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, bac
 // keepHeld records a bead an open workflow holds. Its re-check passed, so no
 // failure stands and a quarantine mark is stale. The end of the workflow does
 // not name the bead, so the off-tick poller looks at it again on its next poll.
-func (l *routeRecoveryLane) keepHeld(store beads.Store, live beads.Bead) routeRestoreOutcome {
+func (l *routeRecoveryLane) keepHeld(writer beads.Writer, live beads.Bead) routeRestoreOutcome {
 	l.mu.Lock()
 	delete(l.consecutiveRecheckFailures, live.ID)
 	l.mu.Unlock()
@@ -1141,7 +1141,7 @@ func (l *routeRecoveryLane) keepHeld(store beads.Store, live beads.Bead) routeRe
 	if !isRouteRecoveryQuarantined(live) {
 		return routeRestoreOutcome{}
 	}
-	if err := store.SetMetadataBatch(live.ID, map[string]string{
+	if err := writer.SetMetadataBatch(live.ID, map[string]string{
 		beadmeta.RouteQuarantineMetadataKey:       "",
 		beadmeta.RouteQuarantineReasonMetadataKey: "",
 	}); err != nil {
