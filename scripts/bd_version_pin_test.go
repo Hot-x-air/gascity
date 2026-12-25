@@ -60,6 +60,9 @@ func TestBDVersionPins(t *testing.T) {
 	// BD_CURRENT_VERSION verbatim (BD_CURRENT_REF is then that tag's commit, which
 	// only the network could confirm -- the same trust boundary the pseudo-version
 	// form already had for its timestamp).
+	// This reads the require line, which is the CLI pin. gc links the replace
+	// line's fork on top of it (internal/beads
+	// TestPinnedBeadsMigrationsMatchCLIPin keeps their migrations identical).
 	goMod := readFile(t, root, "go.mod")
 	goModMatch := regexp.MustCompile(`(?m)^\s*github\.com/steveyegge/beads\s+(v\S+)\s*$`).FindStringSubmatch(goMod)
 	if goModMatch == nil {
