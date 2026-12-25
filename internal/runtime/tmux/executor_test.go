@@ -1556,3 +1556,44 @@ func TestRunPinsCallerServerFromTMUX(t *testing.T) {
 		})
 	}
 }
+
+// Kills a fleet read that calls a set key unset, trusts a row without the
+// session's GC_SESSION_ID, loses the last row's trimmed fields, or keeps
+// calling a session unset after this process wrote to it.
+func TestSnapshotUnsetAnswersOnlyTheNegative(t *testing.T) {
+	fe := &fakeExecutor{out: "idle\tgc-1\t\t\nacked\tgc-2\t1\t\nbare\t\t\t\nlast\tgc-3"}
+	p := &Provider{tm: &Tmux{cfg: DefaultConfig(), exec: fe}}
+	unset, err := p.SnapshotUnset("GC_DRAIN_ACK", "GC_RESTART_REQUESTED")
+	if err != nil {
+		t.Fatalf("SnapshotUnset: %v", err)
+	}
+	if len(fe.calls) != 1 || !slices.Contains(fe.calls[0], "#{session_name}\t#{GC_SESSION_ID}\t#{GC_DRAIN_ACK}\t#{GC_RESTART_REQUESTED}") {
+		t.Fatalf("calls = %q, want one list-sessions of the witness and both keys", fe.calls)
+	}
+	for _, tc := range []struct {
+		session, key string
+		want         bool
+	}{
+		{"idle", "GC_DRAIN_ACK", true},
+		{"idle", "GC_RESTART_REQUESTED", true},
+		{"idle", "GC_PROVIDER", false}, // not read
+		{"acked", "GC_DRAIN_ACK", false},
+		{"acked", "GC_RESTART_REQUESTED", true},
+		{"bare", "GC_DRAIN_ACK", false}, // no witness
+		{"last", "GC_DRAIN_ACK", true},
+		{"gone", "GC_DRAIN_ACK", false},
+	} {
+		if got := unset(tc.session, tc.key); got != tc.want {
+			t.Errorf("unset(%q, %q) = %v, want %v", tc.session, tc.key, got, tc.want)
+		}
+	}
+	if err := p.SetMeta("idle", "GC_DRAIN_ACK", "1"); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	if unset("idle", "GC_DRAIN_ACK") {
+		t.Error("idle still reads unset after this process wrote to it")
+	}
+	if !unset("last", "GC_DRAIN_ACK") {
+		t.Error("a write to one session voided another's answer")
+	}
+}
