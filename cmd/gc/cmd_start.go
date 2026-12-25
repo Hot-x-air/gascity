@@ -42,7 +42,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 	cityName, cityPath string,
 	beaconTime time.Time,
 	stderr io.Writer,
-) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 	return func(
 		c *config.City,
 		currentSP runtime.Provider,
@@ -50,8 +50,9 @@ func standaloneBuildAgentsFnWithSessionBeads(
 		rigStores map[string]beads.Store,
 		sessionBeads *sessionBeadSnapshot,
 		trace *sessionReconcilerTraceCycle,
+		readyReads *passReadyReads,
 	) DesiredStateResult {
-		return buildDesiredStateWithSessionBeadsAt(
+		return buildDesiredStateWithSessionBeadsAtOpts(
 			cityName,
 			cityPath,
 			beaconTime,
@@ -63,6 +64,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 			sessionBeads,
 			trace,
 			stderr,
+			desiredStateOptions{readyReads: readyReads},
 		)
 	}
 }
