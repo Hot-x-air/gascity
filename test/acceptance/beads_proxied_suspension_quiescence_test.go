@@ -311,7 +311,14 @@ func TestProxiedSuspensionIsQuiescenceSuspendedCity(t *testing.T) {
 	for _, root := range []string{cityRoot, rigDir} {
 		if leaked := waitForNoDoltProcesses(t, root, suspendDrainWait); len(leaked) > 0 {
 			sessions, _ := city.GC("session", "list")
-			t.Fatalf("a suspended city's pair under %s is still running:\n%s\nsessions:\n%s", root, strings.Join(leaked, "\n"), sessions)
+			// Who kept the pair up: the latest bd calls with their callers,
+			// and what the controller logged.
+			calls := shim.callsUnder(t, root)
+			data, _ := os.ReadFile(filepath.Join(city.Env.Get("GC_HOME"), "supervisor.log"))
+			logged := strings.Split(string(data), "\n")
+			t.Fatalf("a suspended city's pair under %s is still running:\n%s\nsessions:\n%s\nlast bd calls:\n%s\nsupervisor log:\n%s",
+				root, strings.Join(leaked, "\n"), sessions,
+				strings.Join(calls[max(0, len(calls)-30):], "\n"), strings.Join(logged[max(0, len(logged)-60):], "\n"))
 		}
 	}
 	shim.reset(t)
