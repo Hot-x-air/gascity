@@ -681,13 +681,19 @@ func tierThreeReaderArgs(t *testing.T, query, target string) []string {
 // subject would silently degrade into testing nothing.
 func readerArgsForMarker(t *testing.T, query, marker, target string) []string {
 	t.Helper()
-	idx := strings.Index(query, marker)
-	if idx < 0 {
-		t.Fatalf("tier carrying %s not found in the generated query:\n%s", marker, query)
-	}
-	head := strings.LastIndex(query[:idx], "ready ")
-	if head < 0 {
-		t.Fatalf("no reader command precedes %s:\n%s", marker, query)
+	// A `bd list` gate may carry the same marker ahead of its ready read, so
+	// take the first occurrence whose nearest command is a reader.
+	idx, head := -1, -1
+	for from := 0; ; from = idx + len(marker) {
+		at := strings.Index(query[from:], marker)
+		if at < 0 {
+			t.Fatalf("no reader command carrying %s in the generated query:\n%s", marker, query)
+		}
+		idx = from + at
+		head = strings.LastIndex(query[:idx], "ready ")
+		if head >= 0 && head > strings.LastIndex(query[:idx], "bd list ") {
+			break
+		}
 	}
 	rest := query[head+len("ready "):]
 	end := strings.Index(rest, " --json")

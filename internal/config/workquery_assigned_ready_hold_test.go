@@ -233,8 +233,14 @@ func TestAssignedReadyHeldOnlyFallsThroughToRoutedTier(t *testing.T) {
 						routedOpenRow(),
 					})
 					assertServed(t, got, "routed")
-					if !strings.Contains(log, "--assignee="+identity+" --exclude-label hold:mayor --exclude-label hold:external --json --limit=1") {
-						t.Errorf("assigned-ready read for %s does not exclude the dispatch holds before its limit; reads:\n%s", identity, log)
+					// A single-store city leaves the holds out at the gate
+					// already, so no ready read runs for a held-only seat.
+					want := "--assignee=" + identity + " --exclude-label hold:mayor --exclude-label hold:external --json --limit=1"
+					if !topo.FederatedReady {
+						want = "list --status open --assignee=" + identity + " --exclude-type message --exclude-label hold:mayor --exclude-label hold:external "
+					}
+					if !strings.Contains(log, want) {
+						t.Errorf("assigned-ready tier for %s does not exclude the dispatch holds before its limit; reads:\n%s", identity, log)
 					}
 				})
 			}

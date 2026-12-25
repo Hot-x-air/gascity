@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -406,6 +407,10 @@ func renormalizeFederatedCommand(federated string) string {
 	return federated
 }
 
+// openRowsGate matches the gate readyReadBehindOpenRowsScript wraps round a
+// ready read, capturing the read itself.
+var openRowsGate = regexp.MustCompile(`gc_open=\$\(bd list --status open [^)]*\) \|\| gc_open=""; \w+="\[\]"; if \[ "\$gc_open" != "\[\]" \]; then (.*?exit "\$gc_rc"; \}; )fi; `)
+
 func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 	for _, shape := range parityAgentShapes() {
 		for _, v := range parityVariants() {
@@ -429,8 +434,11 @@ func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 			// Everything outside the reader words, their failure handling, and the
 			// crash-recovery presence key must be untouched. Normalizing the
 			// federated form back onto the single-store one is what proves it.
-			if renormalized := renormalizeFederatedCommand(federated); renormalized != single {
-				t.Errorf("%s/%s: the federated command differs from the single-store one by more than the reader, its failure clause, and the crash-recovery presence key\n federated(normalized)=%q\n      single-store=%q", shape.name, v.name, renormalized, single)
+			// The open-rows gate is single-store only: `bd list` cannot
+			// speak for the stores a federated read covers.
+			ungated := openRowsGate.ReplaceAllString(single, "$1")
+			if renormalized := renormalizeFederatedCommand(federated); renormalized != ungated {
+				t.Errorf("%s/%s: the federated command differs from the single-store one by more than the reader, its failure clause, and the crash-recovery presence key\n federated(normalized)=%q\n      single-store=%q", shape.name, v.name, renormalized, ungated)
 			}
 		}
 	}
