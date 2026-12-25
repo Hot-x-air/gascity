@@ -301,7 +301,11 @@ func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Age
 	if strings.TrimSpace(workDir) == "" {
 		return false
 	}
-	failedAt, found, err := sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
+	history := sessionFrontDoor(bp.beadStore)
+	if bp.createHistory != nil {
+		history = bp.createHistory()
+	}
+	failedAt, found, err := history.LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
 	if err != nil {
 		fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
 		return false
@@ -4285,7 +4289,9 @@ const (
 	poolCreateSegmentPreLock poolCreateSegment = iota
 	// poolCreateSegmentLockWait is acquiring the city identifier locks.
 	poolCreateSegmentLockWait
-	// poolCreateSegmentCensus is the live session census read under the locks.
+	// poolCreateSegmentCensus is the session store reads under the locks: the
+	// live census and the closed rows, with any wait for a shared read. The
+	// alias and availability checks after it read no store.
 	poolCreateSegmentCensus
 	// poolCreateSegmentAlias is the public alias reservation checks.
 	poolCreateSegmentAlias
@@ -4451,6 +4457,10 @@ func realizePoolsDesiredSessionsAt(
 	desired map[string]TemplateParams,
 	stderr io.Writer,
 ) poolRealizeStats {
+	bp.createHistory = sync.OnceValue(func() *session.Store {
+		return session.NewStore(sessionFrontDoor(bp.beadStore).ReadAvailabilityRows())
+	})
+	defer func() { bp.createHistory = nil }()
 	var total poolRealizeStats
 	pools := make([]*poolRealization, 0, len(targets))
 	var wave []*poolRealization
@@ -6277,9 +6287,12 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 }
 
 // freshPoolAvailabilityInfos re-reads every configured session-census leg
-// while the caller holds all derived identifier locks, then conservatively
+// while the caller holds all derived identifier locks (sharing the read with
+// other creates of the build, poolAvailabilityReads), then conservatively
 // unions that current view with the original complete census the create was
-// planned against and the mutable primary snapshot. A holder that disappeared
+// planned against and the mutable primary snapshot. It also returns the
+// primary store's session rows from the same read, for the exact alias and
+// name checks. A holder that disappeared
 // after planning therefore cannot open a name during the same build, while a
 // holder created in any foreign leg after planning is visible before mutation.
 //
@@ -6287,17 +6300,12 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 // stable bead ID with different alias/name/identity fields are deliberately
 // retained: either spelling may still be observed by a concurrent runtime and
 // must continue to reserve its namespace for this build.
-func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, error) {
-	fresh, err := collectAllOpenSessionAvailabilityInfos(
-		v.cityPath,
-		v.city,
-		v.store,
-		v.rigStores,
-		v.suspendedRigPaths,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("refreshing complete pool session availability: %w", err)
+func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, beads.SessionStore, error) {
+	availability := v.reads.get(v.readAvailability)
+	if availability.err != nil {
+		return nil, beads.SessionStore{}, fmt.Errorf("refreshing complete pool session availability: %w", availability.err)
 	}
+	fresh := availability.open
 	primary := v.primary.OpenInfos()
 	infos := make([]session.Info, 0, len(fresh)+len(v.planning)+len(primary))
 	seen := make(map[string]bool, cap(infos))
@@ -6323,7 +6331,7 @@ func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, error) {
 	for _, info := range primary {
 		appendInfo(info)
 	}
-	return infos, nil
+	return infos, availability.sessions, nil
 }
 
 // poolAliasCollisionFromInfos mirrors the live-session half of
@@ -6593,6 +6601,9 @@ type poolCreateView struct {
 	// segments, when set, times the create's segments for the realize_pools
 	// trace record.
 	segments *poolCreateSegments
+	// reads, when set, shares the lock-time availability reads with the other
+	// creates of the build or create pass; nil reads for this create alone.
+	reads *poolAvailabilityReads
 }
 
 // poolCreateViewOf is legacy's view: its build params, unchanged.
@@ -6609,6 +6620,7 @@ func poolCreateViewOf(bp *agentBuildParams) poolCreateView {
 			return validateAgentSessionTransportForBuild(bp, cfgAgent, qualifiedName)
 		},
 		tmuxAlias: bp.resolveTmuxAliasForAgent,
+		reads:     bp.availabilityReads,
 		startedAt: func() time.Time { return poolSessionCreateStartedAt(bp) },
 	}
 	if bp.sp != nil {
@@ -6743,17 +6755,18 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		// but the pre-lock planning census is not current enough to prove absence.
 		// Re-read the full session topology under the lock. Any partial leg makes
 		// both alias and runtime-name answers unprovable, so fail before mutation.
-		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v)
+		availabilityInfos, availabilityRows, availabilityErr := freshPoolAvailabilityInfos(v)
 		lockedStart = seg.since(poolCreateSegmentCensus, lockedStart)
 		if availabilityErr != nil {
 			return fmt.Errorf("checking locked pool availability for template %q: %w", template, availabilityErr)
 		}
+		createIdentity.AvailabilityRows = availabilityRows
 		if alias != "" {
 			// A proven collision retains the long-standing alias-deferral contract:
 			// the pool bead is created without a public alias and sync records
 			// pool_alias_conflict. An unanswerable reservation query is different:
 			// it is not proof of a collision and must fail the entire create closed.
-			aliasErr := session.EnsureAliasAvailableWithConfig(beads.SessionStore{Store: v.store}, v.city, alias, "")
+			aliasErr := session.EnsureAliasAvailableWithConfig(availabilityRows, v.city, alias, "")
 			if aliasErr == nil {
 				aliasErr = poolAliasCollisionFromInfos(availabilityInfos, alias)
 			}
