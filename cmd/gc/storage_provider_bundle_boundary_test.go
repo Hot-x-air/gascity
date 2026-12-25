@@ -207,7 +207,7 @@ func TestStorageSurfaceCompilesIdenticallyWithAndWithoutCGO(t *testing.T) {
 var sanctionedReplace = replaceDirective{
 	oldPath:    "github.com/steveyegge/beads",
 	newPath:    "github.com/Hot-x-air/beads",
-	newVersion: "v1.4.4",
+	newVersion: "v1.4.5",
 }
 
 // replaceViolations returns every directive but one sanctionedReplace.
@@ -227,16 +227,16 @@ func replaceViolations(directives []replaceDirective) []replaceDirective {
 }
 
 func TestReplaceViolationsAllowOnlyTheBeadsFork(t *testing.T) {
-	const fork = "replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.4\n"
+	const fork = "replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.5\n"
 	for name, tc := range map[string]struct {
 		goMod string
 		want  int
 	}{
 		"no replace":                {"module m\n", 0},
 		"the beads fork":            {fork, 0},
-		"another owner":             {"replace github.com/steveyegge/beads => github.com/evil/beads v1.4.4\n", 1},
+		"another owner":             {"replace github.com/steveyegge/beads => github.com/evil/beads v1.4.5\n", 1},
 		"another version":           {"replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v9.9.9\n", 1},
-		"one version of beads only": {"replace github.com/steveyegge/beads v1.4.0 => github.com/Hot-x-air/beads v1.4.4\n", 1},
+		"one version of beads only": {"replace github.com/steveyegge/beads v1.4.0 => github.com/Hot-x-air/beads v1.4.5\n", 1},
 		"a second replace":          {fork + "replace example.com/a => ./a\n", 1},
 		"the fork twice":            {fork + fork, 1},
 	} {

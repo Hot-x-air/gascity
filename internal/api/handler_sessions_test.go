@@ -357,8 +357,10 @@ func TestSessionReadModelInfosFallsBackAfterPartialCachePrime(t *testing.T) {
 	if len(partialErrors) != 1 {
 		t.Fatalf("partialErrors = %v, want exactly one folded partial error", partialErrors)
 	}
-	if backing.labelListCalls != 1 {
-		t.Fatalf("label List calls = %d, want 1 backing fallback after partial prime", backing.labelListCalls)
+	// The untyped label read, then the full one: a partial type leg may have
+	// lost typed rows that only the full label leg can still supply.
+	if backing.labelListCalls != 2 {
+		t.Fatalf("label List calls = %d, want 2 backing reads after a partial type leg", backing.labelListCalls)
 	}
 	if len(infos) != 1 || infos[0].ID != survivor.ID {
 		t.Fatalf("infos = %+v, want partial survivor %s", infos, survivor.ID)

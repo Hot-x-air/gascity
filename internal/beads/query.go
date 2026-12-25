@@ -131,6 +131,11 @@ type ListQuery struct {
 	// caller does not need labels for change detection. Stores that cannot
 	// omit labels may ignore it.
 	SkipLabels bool
+	// Untyped matches only beads whose type is empty, which Type cannot say
+	// because its empty value means any type. The result is exact on every
+	// store (Matches), and a store that cannot push it reads the wider set and
+	// sends no limit of its own.
+	Untyped bool
 	// Live bypasses CachingStore and reads from the backing store. Use it only
 	// for lifecycle gates that must observe external mutations immediately.
 	// A Live Status "open" is the backing's own answer, which on a bd-backed
@@ -295,6 +300,9 @@ func (q ListQuery) Matches(b Bead) bool {
 		return false
 	}
 	if q.Type != "" && b.Type != q.Type {
+		return false
+	}
+	if q.Untyped && b.Type != "" {
 		return false
 	}
 	if q.Label != "" && !beadHasLabel(b, q.Label) {

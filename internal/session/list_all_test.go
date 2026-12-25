@@ -501,3 +501,51 @@ func TestResolveSessionID_ResolvesOnAStoreThatRefusesTheSessionType(t *testing.T
 		t.Fatalf("got %q, want %q", id, target.ID)
 	}
 }
+
+// repairingStore gives an untyped session bead its type back between the
+// union's two reads, as RepairEmptyType does in another process.
+type repairingStore struct {
+	beads.Store
+	id      string
+	queries []beads.ListQuery
+}
+
+func (s *repairingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	s.queries = append(s.queries, q)
+	if len(s.queries) == 1 && err == nil {
+		sessionType := BeadType
+		err = s.Update(s.id, beads.UpdateOpts{Type: &sessionType})
+	}
+	return rows, err
+}
+
+// TestListAllSessionBeads_LabelLegReadsOnlyUntypedRows: the label leg asks for
+// the untyped rows alone, since the type leg supplies the typed ones
+// (gc-snsf.252), and a bead repaired between the two reads is still listed.
+func TestListAllSessionBeads_LabelLegReadsOnlyUntypedRows(t *testing.T) {
+	inner := beads.NewMemStore()
+	if _, err := inner.Create(beads.Bead{Title: "typed", Type: BeadType, Labels: []string{LabelSession}}); err != nil {
+		t.Fatalf("create typed: %v", err)
+	}
+	damaged, err := inner.Create(beads.Bead{Title: "damaged", Labels: []string{LabelSession}})
+	if err != nil {
+		t.Fatalf("create damaged: %v", err)
+	}
+	empty := ""
+	if err := inner.Update(damaged.ID, beads.UpdateOpts{Type: &empty}); err != nil {
+		t.Fatalf("clear type: %v", err)
+	}
+	store := &repairingStore{Store: inner, id: damaged.ID}
+
+	got, err := ListAllSessionBeads(beadstest.Sessions(store), beads.ListQuery{})
+	if err != nil {
+		t.Fatalf("ListAllSessionBeads: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d beads %+v, want the typed one and the repaired one", len(got), got)
+	}
+	if len(store.queries) != 2 || !store.queries[0].Untyped || store.queries[1].Type != BeadType {
+		t.Fatalf("queries = %+v, want an untyped label leg, then the type leg", store.queries)
+	}
+}

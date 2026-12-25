@@ -1318,6 +1318,9 @@ func (s *DoltliteReadStore) buildDoltliteTableQuery(query ListQuery, tables dolt
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
 	}
+	if query.Untyped {
+		where = append(where, "COALESCE(i.issue_type, '') = ''")
+	}
 	if query.Assignee != "" {
 		where = append(where, "i.assignee = ?")
 		args = append(args, query.Assignee)

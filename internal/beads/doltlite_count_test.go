@@ -85,6 +85,7 @@ func TestDoltliteCountMatchesList(t *testing.T) {
 		{name: "by assignee", query: ListQuery{Assignee: "rig/worker"}},
 		{name: "by no-history assignee", query: ListQuery{Assignee: "rig/nohistory-worker"}},
 		{name: "by label", query: ListQuery{Label: "tier-test"}},
+		{name: "untyped", query: ListQuery{AllowScan: true, Untyped: true}},
 		{name: "exclude session", query: ListQuery{AllowScan: true, IncludeClosed: true}, exclude: []string{"session"}},
 		{name: "exclude session+task", query: ListQuery{AllowScan: true, IncludeClosed: true}, exclude: []string{"session", "task"}},
 	}

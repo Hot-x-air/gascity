@@ -103,8 +103,8 @@ func TestParseLinkedBeadsModuleFollowsReplace(t *testing.T) {
 	const require = "require (\n\tgithub.com/steveyegge/beads v1.4.0\n)\n"
 	for goMod, want := range map[string]string{
 		require: "github.com/steveyegge/beads@v1.4.0",
-		require + "replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.3\n":         "github.com/!hot-x-air/beads@v1.4.3",
-		require + "replace (\n\tgithub.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.3\n)\n": "github.com/!hot-x-air/beads@v1.4.3",
+		require + "replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.5\n":         "github.com/!hot-x-air/beads@v1.4.5",
+		require + "replace (\n\tgithub.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.5\n)\n": "github.com/!hot-x-air/beads@v1.4.5",
 	} {
 		modulePath, version := parseLinkedBeadsModule(goMod)
 		if got := escapeModulePath(modulePath) + "@" + version; got != want {
