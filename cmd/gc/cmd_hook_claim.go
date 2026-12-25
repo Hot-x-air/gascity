@@ -663,10 +663,12 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		return hookClaimResult{}
 	}
 
-	// Retire, before any tier looks at them, the candidates whose workflow has
+	// Set aside, before any tier looks at them, the candidates whose workflow has
 	// nothing left to do because its input convoy work is already settled or no
-	// longer exists anywhere.
-	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
+	// longer exists anywhere. The deferred call retires those workflows once the
+	// claim has run.
+	candidates, retireSettled := retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
+	defer retireSettled()
 	if len(candidates) == 0 {
 		return hookClaimResult{}
 	}
@@ -2689,11 +2691,12 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 	return assigned, nil
 }
 
-// retireDoneWorkflowCandidates drops every candidate this session would serve
-// (an adoptable/ready assignment of its own, or a claimable routed row) whose
-// workflow's input convoy work is already settled (terminal, handed off, or
-// settled in place by a configured settled stage), closing that workflow so the pool stops
-// re-dispatching it. A workflow poured for a bead that is
+// retireDoneWorkflowCandidates looks at every candidate this session would serve
+// (an adoptable/ready assignment of its own, or a claimable routed row) for a
+// workflow whose input convoy work is already settled (terminal, handed off, or
+// settled in place by a configured settled stage) or gone. It returns the
+// candidates left to claim, none of them from such a workflow, and a retire call
+// that closes those workflows so the pool stops re-dispatching them. A workflow poured for a bead that is
 // already closed — merged and closed by a refinery after the pour, or slung
 // twice — otherwise loops forever: the worker finds nothing to do, drain-acks
 // while still holding its step, the reconciler wakes the same seat (holding
@@ -2706,18 +2709,20 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 //
 // The scan is housekeeping that runs BEFORE any claim, so its reads share one
 // budget across every candidate (gc-snsf.95), bounded by the invocation's read
-// deadline (hookRetireScanContext), and the checks read the store in batches
-// (hookInputChecks). Once the budget is spent the rest of the candidates are
-// kept unchecked, the same fail-open a lookup error already takes, and a later
-// invocation retires them. Each settled workflow is retired as soon as its
-// check lands, before the next check starts, so a scan that runs out of time
-// still retires what it checked and every claim makes progress under load.
+// deadline (hookRetireScanContext) and capped at the claim's write cap so the
+// claim keeps its share of the read budget. The checks read the store in
+// batches (hookInputChecks). Once the budget is spent no further read starts:
+// the rest of the candidates are kept unchecked, the same fail-open a lookup
+// error already takes, and a later invocation checks them. The retirements run
+// after the claim, on a budget of their own (retireSettledHookWorkflows), so a
+// slow check or a slow retirement cannot starve the claim (gc-snsf.268).
 // Candidates that share a workflow root are checked once: the root's verdict
 // is the same for every step. A candidate outside any workflow is not checked
 // at all: there is no root to retire.
-func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) []beads.Bead {
+func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (kept []beads.Bead, retire func()) {
+	retire = func() {}
 	if (ops.InputVerdict == nil && ops.InputVerdicts == nil) || ops.RetireWorkflow == nil {
-		return candidates
+		return candidates, retire
 	}
 	// toCheck holds the first served candidate of each workflow root, the one
 	// whose check answers for the root.
@@ -2735,28 +2740,36 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 		toCheck = append(toCheck, candidate)
 	}
 	if len(toCheck) == 0 {
-		return candidates
+		return candidates, retire
 	}
 
 	scan, cancel, budget := hookRetireScanContext(ops)
 	defer cancel()
-	// retiredRoot records each workflow root that was retired: every candidate
-	// under it is dropped. A root kept (pending, its check failed, or the
-	// budget did not reach it) has no entry.
-	retiredRoot := map[string]bool{}
+	// settledRoot records each workflow root found finished: no candidate under
+	// it is claimed or adopted, whether or not its retirement then succeeds. A
+	// root kept (pending, its check failed, or the budget did not reach it) has
+	// no entry.
+	settledRoot := map[string]bool{}
+	var due []hookSettledWorkflow
 	checked := 0
 	settle := func(i int, check hookInputCheck) {
 		checked++
-		if hookRetireCheckedWorkflow(toCheck[i], check, opts, ops, dir, stderr) {
-			retiredRoot[workflowRootIDForInputCheck(toCheck[i])] = true
+		if check.Err != nil {
+			fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", toCheck[i].ID, check.Err) //nolint:errcheck
+			return
 		}
+		if state := check.Verdict.State; state != workflowInputComplete && state != workflowInputPurged {
+			return
+		}
+		settledRoot[workflowRootIDForInputCheck(toCheck[i])] = true
+		due = append(due, hookSettledWorkflow{candidateID: toCheck[i].ID, verdict: check.Verdict})
 	}
 	hookInputChecks(scan, toCheck, opts, ops, dir, settle, stderr)
 	unchecked := len(toCheck) - checked
 
-	kept := candidates[:0:0]
+	kept = candidates[:0:0]
 	for _, candidate := range candidates {
-		if hookRetireScanServes(candidate, opts, ops) && retiredRoot[workflowRootIDForInputCheck(candidate)] {
+		if !hookClaimCandidateIsMessage(candidate) && settledRoot[workflowRootIDForInputCheck(candidate)] {
 			continue
 		}
 		kept = append(kept, candidate)
@@ -2764,7 +2777,7 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 	if unchecked > 0 {
 		fmt.Fprintf(stderr, "gc hook --claim: input-convoy check budget %s spent after %d candidate(s); %d left unchecked for a later claim\n", budget.Round(time.Millisecond), checked, unchecked) //nolint:errcheck
 	}
-	return kept
+	return kept, func() { retireSettledHookWorkflows(due, opts, ops, dir, stderr) }
 }
 
 // hookRetireScanServes reports whether the done-workflow scan considers
@@ -2778,26 +2791,29 @@ func hookRetireScanServes(candidate beads.Bead, opts hookClaimOptions, ops hookC
 		hookCandidateClaimable(candidate, opts.RouteTargets, ops.nowOrWallClock())
 }
 
-// hookRetireScanBudget bounds the reads of the whole done-workflow retirement
-// scan (retireDoneWorkflowCandidates), not each candidate in it.
-var hookRetireScanBudget = hookClaimMutationTimeout
+// hookRetireScanBudget bounds the reads of the whole done-workflow scan
+// (retireDoneWorkflowCandidates), and separately all the retirements it leaves
+// (retireSettledHookWorkflows), not each candidate. Both are capped to
+// hookClaimWriteCap: the reads so the claim keeps the rest of its read budget,
+// the retirements so the command ends inside hookClaimAnswerBudget (15 s).
+var hookRetireScanBudget = hookClaimWriteCap
 
 // hookRetireScanReserve is how long before the invocation's read deadline the
-// done-workflow scan stops reading. It leaves the retirements the scan settled
-// at its end, and the claim after them, time to start before the deadline.
-// Under the loaded store that measured about 0.4 to 0.7 s a read
-// (gc-snsf.238), a retirement is a few reads.
+// done-workflow scan stops reading. It leaves the claim after the
+// scan time to start before the read deadline. Under the loaded store that
+// measured about 0.4 to 0.7 s a read (gc-snsf.238), a retirement is a few
+// reads.
 var hookRetireScanReserve = 3 * time.Second
 
-// hookRetireScanContext bounds the done-workflow scan's reads by
-// hookRetireScanBudget from now and by the invocation's read deadline less
-// hookRetireScanReserve, whichever ends first. The scan is housekeeping: what
-// it cannot reach in time is deferred to a later claim, never paid for with
-// the caller's patience. An invocation with no InvokedAt has only the scan
-// budget. It also returns the budget the scan got, zero when the scan's time
-// has already passed.
+// hookRetireScanContext bounds the done-workflow scan's reads
+// by hookRetireScanBudget (never more than hookClaimWriteCap) from now and by
+// the invocation's read deadline less hookRetireScanReserve, whichever ends
+// first. The scan is housekeeping: what it cannot reach in time is deferred to
+// a later claim, never paid for with the claim's read budget. An invocation
+// with no InvokedAt has only the scan budget. It also returns the budget the
+// scan got, zero when the scan's time has already passed.
 func hookRetireScanContext(ops hookClaimOps) (context.Context, context.CancelFunc, time.Duration) {
-	budget := hookRetireScanBudget
+	budget := min(hookRetireScanBudget, hookClaimWriteCap)
 	if left, bounded := ops.readTimeLeft(); bounded {
 		budget = max(0, min(budget, left-hookRetireScanReserve))
 	}
@@ -2805,50 +2821,63 @@ func hookRetireScanContext(ops hookClaimOps) (context.Context, context.CancelFun
 	return ctx, cancel, budget
 }
 
-// hookRetireCheckedWorkflow acts on one root's input check and reports whether
-// it retired the workflow: when the input convoy work is already settled, or
-// proven to exist in no store, the root and its open steps are closed (as
-// skipped, or as a hard failure for purged input). Lookup and close failures,
-// and an absence proof that could not finish (a store that could hold the
-// input left unread), are logged and keep the candidate so a store hiccup can
-// never suppress real work.
+// hookSettledWorkflow is a workflow the scan found finished: the candidate that
+// named it and the check's verdict.
+type hookSettledWorkflow struct {
+	candidateID string
+	verdict     workflowInputVerdict
+}
+
+// retireSettledHookWorkflows closes the workflows the scan set aside (as
+// skipped, or as a hard failure for purged input). It runs after the claim with
+// a budget of its own, so neither the checks nor the claim use up its time and a
+// later claim finds less to retire. The budget is one total for all of them; no
+// retirement starts once it is spent or once the read deadline has passed, so
+// every one ends inside the answer budget. A workflow left over, or whose close
+// failed, is found again by a later claim.
 //
-// A retirement is a write on the claim path: it starts only before the
-// invocation's read deadline, and runs inside claimWriteContext, the write cap
-// cut to the answer deadline, so a verdict that lands as the scan's reads end
-// is still retired whole and the result still prints in time. Once the read
-// deadline has passed the workflow is left for a later claim.
-func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
-	verdict, err := check.Verdict, check.Err
-	if err != nil {
-		fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", candidate.ID, err) //nolint:errcheck
-		return false
+// The budget stops the next close from starting. It cannot interrupt a call
+// already running on a store that takes no context, such as a separate graph
+// store (claim_class_route.go).
+func retireSettledHookWorkflows(due []hookSettledWorkflow, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) {
+	if len(due) == 0 {
+		return
 	}
-	if verdict.State != workflowInputComplete && verdict.State != workflowInputPurged {
-		return false
+	budget := min(hookRetireScanBudget, hookClaimWriteCap)
+	// Cut to the answer deadline when the invocation has one, so the command ends inside it.
+	ctx, cancel := ops.answerBoundContext(budget)
+	defer cancel()
+	for _, workflow := range due {
+		hookRetireSettledWorkflow(ctx, budget, workflow, opts, ops, dir, stderr)
 	}
+}
+
+// hookRetireSettledWorkflow retires one finished workflow, unless the read
+// deadline has passed or the retirement budget is spent.
+func hookRetireSettledWorkflow(ctx context.Context, budget time.Duration, workflow hookSettledWorkflow, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) {
+	verdict := workflow.verdict
 	if ops.readDeadlinePassed() {
 		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the %s read deadline has passed\n", verdict.RootID, hookClaimReadBudget) //nolint:errcheck
-		return false
+		return
 	}
-	ctx, cancel := ops.claimWriteContext()
-	defer cancel()
+	if ctx.Err() != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the %s retirement budget is spent\n", verdict.RootID, budget) //nolint:errcheck
+		return
+	}
 	switch verdict.State {
 	case workflowInputComplete:
 		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already settled: %v\n", verdict.RootID, err) //nolint:errcheck
-			return false
+			return
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured settled stage, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
-		return true
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured settled stage, or handed off); root and open steps closed as skipped\n", workflow.candidateID, verdict.RootID) //nolint:errcheck
 	default:
 		missing := strings.Join(verdict.MissingIDs, ", ")
 		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input %s no longer exists in any store: %v\n", verdict.RootID, missing, err) //nolint:errcheck
-			return false
+			return
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input %s no longer exists in any store; root and open steps closed as failed (%s)\n", candidate.ID, verdict.RootID, missing, workflowInputPurgedFailureReason) //nolint:errcheck
-		return true
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input %s no longer exists in any store; root and open steps closed as failed (%s)\n", workflow.candidateID, verdict.RootID, missing, workflowInputPurgedFailureReason) //nolint:errcheck
 	}
 }
 
@@ -3110,9 +3139,10 @@ func workflowStepSeatQuery(rootID string) beads.ListQuery {
 }
 
 // skipDoneWorkflow closes rootID and every open/in_progress step under it
-// with gc.outcome=skipped so pool demand and continuation claims drop.
-func skipDoneWorkflow(store beads.Store, rootID string) error {
-	return retireWorkflowSubtree(context.Background(), store, rootID, skipDoneWorkflowMetadata())
+// with gc.outcome=skipped so pool demand and continuation claims drop. Nothing
+// is written once ctx is done.
+func skipDoneWorkflow(ctx context.Context, store beads.Store, rootID string) error {
+	return retireWorkflowSubtree(ctx, store, rootID, skipDoneWorkflowMetadata())
 }
 
 // skipDoneWorkflowMetadata is the close metadata a settled input's workflow

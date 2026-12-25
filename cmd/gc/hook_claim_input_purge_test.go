@@ -224,7 +224,7 @@ func purgeClaimOps(t *testing.T, cityDir string, cfg *config.City, store beads.S
 			if verdict.State == workflowInputPurged {
 				return failPurgedWorkflow(ctx, store, verdict.RootID)
 			}
-			return skipDoneWorkflow(store, verdict.RootID)
+			return skipDoneWorkflow(context.Background(), store, verdict.RootID)
 		},
 		ProveInputAbsent: city.claimOps().ProveInputAbsent,
 		DrainAck:         func(io.Writer) error { return nil },
@@ -1070,14 +1070,14 @@ func TestHookDoneWorkflowRetirementListsMembershipOnceAndNeverProves(t *testing.
 			if verdict.State == workflowInputPurged {
 				return failPurgedWorkflow(ctx, store, verdict.RootID)
 			}
-			return skipDoneWorkflow(store, verdict.RootID)
+			return skipDoneWorkflow(context.Background(), store, verdict.RootID)
 		},
 		ProveInputAbsent: prover.prove,
 	}
 	opts := hookClaimOptions{Assignee: "worker-1", IdentityCandidates: []string{"worker-1"}, RouteTargets: []string{"worker"}}
 
 	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates([]beads.Bead{w.open}, opts, ops, "/work", &stderr)
+	kept := scanAndRetire([]beads.Bead{w.open}, opts, ops, &stderr)
 	if len(kept) != 0 {
 		t.Fatalf("candidate %s kept (stderr=%q); its input work is terminal", w.open.ID, stderr.String())
 	}
@@ -1119,8 +1119,8 @@ func (s *partialCloseStore) CloseAll(ids []string, metadata map[string]string) (
 	return n, errors.New("injected close failure")
 }
 
-// A purge retirement whose write fails keeps the candidate and logs the
-// workflow, the missing input and the error; the retry after the store
+// A purge retirement whose write fails does not serve the candidate, whose input
+// is gone, and logs the workflow, the missing input and the error; the retry after the store
 // recovers retires the rest and keeps every outcome already recorded,
 // including the one the failed write left and one a worker recorded since.
 func TestHookInputPurgeRetirementFailure(t *testing.T) {
@@ -1136,16 +1136,16 @@ func TestHookInputPurgeRetirementFailure(t *testing.T) {
 			if verdict.State == workflowInputPurged {
 				return failPurgedWorkflow(ctx, store, verdict.RootID)
 			}
-			return skipDoneWorkflow(store, verdict.RootID)
+			return skipDoneWorkflow(context.Background(), store, verdict.RootID)
 		},
 		ProveInputAbsent: prover.prove,
 	}
 	opts := hookClaimOptions{Assignee: "worker-1", IdentityCandidates: []string{"worker-1"}, RouteTargets: []string{"worker"}}
 
 	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates([]beads.Bead{w.open}, opts, ops, "/work", &stderr)
-	if len(kept) != 1 || kept[0].ID != w.open.ID {
-		t.Fatalf("kept = %v after a failed retirement write, want [%s]", kept, w.open.ID)
+	kept := scanAndRetire([]beads.Bead{w.open}, opts, ops, &stderr)
+	if len(kept) != 0 {
+		t.Fatalf("kept = %v after a failed retirement write, want none: the input is gone", kept)
 	}
 	for _, want := range []string{w.root.ID, "gc-gone", "injected close failure"} {
 		if !strings.Contains(stderr.String(), want) {
@@ -1168,7 +1168,7 @@ func TestHookInputPurgeRetirementFailure(t *testing.T) {
 
 	store.fail = false
 	stderr.Reset()
-	if kept := retireDoneWorkflowCandidates([]beads.Bead{w.open}, opts, ops, "/work", &stderr); len(kept) != 0 {
+	if kept := scanAndRetire([]beads.Bead{w.open}, opts, ops, &stderr); len(kept) != 0 {
 		t.Fatalf("candidate %s kept on retry (stderr=%q), want retired", w.open.ID, stderr.String())
 	}
 	assertPurgeRetired(t, mem, w.root.ID, w.open.ID)
@@ -1188,19 +1188,18 @@ func (s *refusingPurgeCloseStore) CloseAll([]string, map[string]string) (int, er
 	return 0, errors.New("store is read-only")
 }
 
-// TestDoHookClaimKeepsCandidateWhenPurgeRetirementWriteFails: a purge verdict
-// whose subtree close fails outright is logged and the candidate stays in the
-// pool, so the claim loop still hands it out — a store hiccup must not
-// silently drop real work, and the next poll's retirement retries it.
-func TestDoHookClaimKeepsCandidateWhenPurgeRetirementWriteFails(t *testing.T) {
+// TestDoHookClaimServesNothingWhenPurgeRetirementWriteFails: a purge verdict
+// whose subtree close fails outright is logged, closes nothing and still does
+// not hand the step out: its input is gone. The next poll's retirement retries it.
+func TestDoHookClaimServesNothingWhenPurgeRetirementWriteFails(t *testing.T) {
 	cityDir, cfg := purgeProofCity(t, "")
 	mem := openPurgeProofStore(t, cityDir)
 	w := seedPurgedInputWorkflow(t, mem, "OP-purged")
 
 	claimed, stderr := runPurgeClaim(t, cityDir, cfg, &refusingPurgeCloseStore{Store: mem}, w.open)
 
-	if len(claimed) != 1 || claimed[0] != w.open.ID {
-		t.Fatalf("claimed %v, want [%s]; a retirement that could not write must leave the candidate in the pool", claimed, w.open.ID)
+	if len(claimed) != 0 {
+		t.Fatalf("claimed %v, want none; a step whose input is gone is never served", claimed)
 	}
 	for _, id := range []string{w.root.ID, w.active.ID} {
 		if got, err := mem.Get(id); err != nil || got.Status == "closed" {
