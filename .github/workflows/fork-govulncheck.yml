@@ -1,0 +1,55 @@
+name: fork-govulncheck
+
+# govulncheck.yml for this fork: it asks for a Blacksmith runner, which the
+# fork has never had. Same pinned scanner and same verdict (exit 3, a called
+# vulnerable symbol, fails the run), on a GitHub-hosted runner. Scheduled
+# workflows run from main, but the fork builds from live, so live is scanned.
+# A pull request runs it only when it changes this file.
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/fork-govulncheck.yml"
+
+permissions:
+  contents: read
+
+env:
+  GOVULNCHECK_VERSION: "v1.7.0"
+
+jobs:
+  govulncheck:
+    name: Go module vulnerabilities (live)
+    if: ${{ github.repository != 'gastownhall/gascity' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout live
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: live
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Scan
+        run: |
+          set -uo pipefail
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" || exit 1
+          status=0
+          "$(go env GOPATH)/bin/govulncheck" -show verbose ./... > "$RUNNER_TEMP/govulncheck.txt" 2>&1 || status=$?
+          {
+            echo "## govulncheck of live at $(git rev-parse HEAD): exit $status"
+            echo '```'
+            cat "$RUNNER_TEMP/govulncheck.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/govulncheck.txt"
+          exit "$status"
