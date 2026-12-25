@@ -403,6 +403,12 @@ esac
 	if len(calls) != 1 || !strings.HasPrefix(calls[0], "ready ") || !strings.Contains(calls[0], "--include-ephemeral") {
 		t.Fatalf("bd calls = %q, want exactly one `bd ready --include-ephemeral` call per scan", calls)
 	}
+	// Never the whole ready list with every column: only control beads, brief.
+	for _, flag := range []string{"--has-metadata-key gc.kind", "--brief"} {
+		if !strings.Contains(calls[0], flag) {
+			t.Fatalf("bd call = %q, want %q", calls[0], flag)
+		}
+	}
 }
 
 // TestControlReadyLegReadyLogsWhenResultHitsLimit is ga-bbj6wv Finding 1: a
