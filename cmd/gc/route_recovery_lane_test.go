@@ -85,9 +85,9 @@ func (s *countingRouteStore) GetExactBatch(ids []string) (map[string]beads.Bead,
 	return found, unresolved, nil
 }
 
-// GuardedBatcherHandle forwards guarded-batch discovery to the wrapped store,
-// as the production wrappers do, so callers testing guarded updates see the
-// leaf's capability instead of the counting wrapper hiding it.
+// GuardedBatcherHandle forwards the wrapped store's guarded batches, as the
+// production work store has them. Embedding beads.Store alone hides them, and
+// the workflow input sweep leaves a workflow open on a store without them.
 func (s *countingRouteStore) GuardedBatcherHandle() (beads.GuardedBatcher, bool) {
 	return beads.GuardedBatcherFor(s.Store)
 }
