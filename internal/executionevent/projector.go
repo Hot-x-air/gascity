@@ -574,6 +574,23 @@ func ReconcileCompletedRoots(recorder events.Provider, graphStores []beads.Graph
 // restated recovery fact, never a lost repair.
 const completedFactIndexGrowthCap = 50000
 
+const (
+	// completionChangeLookback is how far before the last fact a previous
+	// controller recorded the first sweep of a process looks for changed steps.
+	// It covers that controller's last sweep interval (an hour, plus the sweep).
+	completionChangeLookback = 2 * time.Hour
+
+	// completionChangeOverlap is how far one sweep's window of changed steps
+	// reaches back into the previous sweep's. Stores compare updated_at in whole
+	// seconds, so windows that only touch could drop a step between them.
+	completionChangeOverlap = time.Minute
+
+	// completionChangeMaxCarry bounds the window a sweep hands on because a
+	// store could not be read, so a store that stays dark does not make every
+	// sweep list a longer history of the others.
+	completionChangeMaxCarry = 24 * time.Hour
+)
+
 // CompletedFactIndex is the journal-derived idempotency record for completion
 // facts, held ACROSS passes instead of rebuilt on each one.
 //
@@ -642,6 +659,18 @@ type CompletedFactIndex struct {
 	// survives Invalidate and warm errors by design: only what was READ is
 	// behind it, so resuming from it can never skip an unseen fact.
 	maxSeq uint64
+	// bootAt, when set, is when this controller started, and lastFactAt is the
+	// newest journaled fact from before it: the last sign of life the previous
+	// controller left behind.
+	bootAt     time.Time
+	lastFactAt time.Time
+}
+
+// lastFactBeforeBoot returns lastFactAt, zero when the journal holds no fact.
+func (idx *CompletedFactIndex) lastFactBeforeBoot() time.Time {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	return idx.lastFactAt
 }
 
 // Absorb records a completion fact the journal named, so the next pass does not
@@ -711,7 +740,8 @@ func (idx *CompletedFactIndex) ReconcileRoots(recorder events.Provider, graphSto
 			continue
 		}
 		sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
-		emitted += reconcileRoots(recorder, graphStore, roots, idx, actor)
+		n, _ := reconcileRoots(recorder, graphStore, roots, idx, actor)
+		emitted += n
 	}
 	return emitted
 }
@@ -803,6 +833,9 @@ func (idx *CompletedFactIndex) mergeFromJournal(existing []events.Event, rebuild
 		if event.Type == events.ExecutionStepCompleted {
 			// Read back from the journal: journal-confirmed, a convergence witness.
 			idx.facts[completedFactKeyFor(event)] = true
+			if event.Ts.After(idx.lastFactAt) && (idx.bootAt.IsZero() || event.Ts.Before(idx.bootAt)) {
+				idx.lastFactAt = event.Ts
+			}
 		}
 		if event.Seq > maxSeq {
 			maxSeq = event.Seq
@@ -869,10 +902,14 @@ func (idx *CompletedFactIndex) add(key completedFactKey) {
 type CompletionBackstop struct {
 	// ChunkSize caps the roots one Pass visits. Zero means the whole sweep.
 	ChunkSize int
+	// BootAt is when this controller started. It keeps the facts this process
+	// recorded before its first sweep from hiding how long the previous one has
+	// been gone. Zero counts every journaled fact.
+	BootAt time.Time
 
 	storeIndex  int
 	afterRootID string
-	// storeRoots holds the current store's UNSTAMPED roots, listed and sorted
+	// storeRoots holds the current store's roots still to visit, listed and sorted
 	// once when the cursor enters the store and reused by every chunk of the
 	// same sweep. The old shape re-listed and re-sorted the store's whole root
 	// set on every chunk — O(roots^2) listing per sweep — and a mid-sweep list
@@ -883,14 +920,23 @@ type CompletionBackstop struct {
 	// skippedConverged accumulates the stamped-root skips of the store
 	// currently being traversed so each chunk reports only its own share.
 	skippedConverged int
-	// VisitStamped makes the NEXT sweep traverse stamped roots too. The
-	// completions lane sets it for startup sweeps: converged stamps are a
-	// cadence optimization, and the per-boot full traversal is what re-examines
-	// them (clearing stale ones — a hand-reopened step, a vacuous stamp from a
-	// past store wedge) so a wrong stamp is bounded by one boot, not forever.
-	VisitStamped bool
-	// sweepVisitsStamped latches VisitStamped for the life of one sweep.
-	sweepVisitsStamped bool
+	// changedSince starts the window in which this sweep looks for changed steps.
+	// A stamp says every step was closed and journaled when it was written, so
+	// it can only go stale through a step that changed afterwards: hand-reopened,
+	// or closed again by a controller that died before it recorded the fact. One
+	// query per store names those steps, and only their roots are visited again.
+	// Reading every stamped root's steps instead cost a restart 3061 reads over
+	// 1 h 45 min to find the same roots (gc-mhtsc2).
+	//
+	// Zero means no sweep has finished in this process yet: the window then
+	// starts completionChangeLookback before the previous controller's last
+	// fact, and with no fact in the journal every stamped root is visited.
+	changedSince time.Time
+	// sweepStartedAt becomes the next sweep's changedSince, less the overlap,
+	// unless a store or a root could not be read (sweepUnread): the next sweep then covers
+	// this one's window too (closeWindow).
+	sweepStartedAt time.Time
+	sweepUnread    bool
 	// sweepStores latches a copy of the store fan, in order, at sweep start; a
 	// copy, because the caller may reuse its slice. The caller re-resolves its
 	// store set every chunk, and the cursor is an INDEX into it: if any
@@ -915,7 +961,8 @@ type CompletionBackstopResult struct {
 	// SweepComplete reports that this Pass finished a full traversal, so the
 	// cursor has wrapped and the next Pass begins a new sweep.
 	SweepComplete bool
-	// ListErrors names the stores whose root list this chunk could not read. A
+	// ListErrors names the stores whose roots, or whose changed steps, this
+	// chunk could not list. A
 	// store that cannot be listed is silently skipped by the traversal so one
 	// dark store does not stall the sweep — which is correct, and is exactly why
 	// it has to be REPORTED: a convergence lane that quietly converges nothing
@@ -941,6 +988,7 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 		return result
 	}
 	b.prepareSweep(graphStores)
+	b.index.bootAt = b.BootAt
 	if !b.index.warm(recorder) {
 		result.WarmFailed = true
 		return result
@@ -959,8 +1007,11 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 			// sweep retries it. The caller is told, so a lane converging nothing
 			// cannot look like a lane with nothing to converge.
 			result.ListErrors = append(result.ListErrors, err)
-			b.advanceStore()
-			continue
+			b.sweepUnread = true
+			if !b.storeRootsLoaded {
+				b.advanceStore()
+				continue
+			}
 		}
 		// Report the converged roots the load filtered out once, when the store's
 		// roots are first held; skippedConverged is 0 on the store's later chunks.
@@ -979,7 +1030,11 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 			}
 		}
 		chunk := remaining[:budget]
-		result.Emitted += reconcileRoots(recorder, graphStore, chunk, &b.index, actor)
+		emitted, allRead := reconcileRoots(recorder, graphStore, chunk, &b.index, actor)
+		result.Emitted += emitted
+		if !allRead {
+			b.sweepUnread = true
+		}
 		result.RootsVisited += len(chunk)
 		if len(chunk) > 0 {
 			b.afterRootID = chunk[len(chunk)-1].ID
@@ -990,22 +1045,53 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 	}
 	b.storeIndex = 0
 	b.afterRootID = ""
+	b.closeWindow()
 	result.SweepComplete = true
 	return result
+}
+
+// windowStart is where this sweep's window of changed steps begins: at
+// changedSince, or for a process's first sweep completionChangeLookback before
+// the previous controller's last fact. Zero means the journal holds no fact.
+func (b *CompletionBackstop) windowStart() time.Time {
+	if !b.changedSince.IsZero() {
+		return b.changedSince
+	}
+	lastFact := b.index.lastFactBeforeBoot()
+	if lastFact.IsZero() {
+		return time.Time{}
+	}
+	return lastFact.Add(-completionChangeLookback)
+}
+
+// closeWindow sets where the next sweep's window begins.
+func (b *CompletionBackstop) closeWindow() {
+	next := b.sweepStartedAt.Add(-completionChangeOverlap)
+	if b.sweepUnread {
+		since := b.windowStart()
+		if oldest := b.sweepStartedAt.Add(-completionChangeMaxCarry); !since.IsZero() && since.Before(oldest) {
+			since = oldest
+		}
+		if since.Before(next) {
+			next = since
+		}
+	}
+	b.changedSince = next
 }
 
 // prepareSweep readies the sweep for this Pass. At a fresh sweep start it
 // re-derives the completion record — nothing feeds this index between sweeps, so
 // a warm one would only know the facts it emitted itself and would re-emit
 // everything the delta lane or the close path recorded — and latches the sweep's
-// VisitStamped choice and a copy of its store fan. Mid-sweep, a changed store fan (a
+// start and a copy of its store fan. Mid-sweep, a changed store fan (a
 // store added, removed, replaced, or reordered, even at unchanged length) means
 // the cursor's store index no longer names the store its held roots came from, so
 // the sweep restarts against the current fan.
 func (b *CompletionBackstop) prepareSweep(graphStores []beads.GraphStore) {
 	if b.storeIndex == 0 && b.afterRootID == "" && !b.storeRootsLoaded {
 		b.index.Invalidate()
-		b.sweepVisitsStamped = b.VisitStamped
+		b.sweepStartedAt = time.Now()
+		b.sweepUnread = false
 		b.sweepStores = slices.Clone(graphStores)
 		return
 	}
@@ -1017,7 +1103,8 @@ func (b *CompletionBackstop) prepareSweep(graphStores []beads.GraphStore) {
 	b.storeRoots = nil
 	b.storeRootsLoaded = false
 	b.skippedConverged = 0
-	b.sweepVisitsStamped = b.VisitStamped
+	b.sweepStartedAt = time.Now()
+	b.sweepUnread = false
 	b.sweepStores = slices.Clone(graphStores)
 }
 
@@ -1025,7 +1112,9 @@ func (b *CompletionBackstop) prepareSweep(graphStores []beads.GraphStore) {
 // still owing a completion pass, sorted by ID, for the rest of the sweep. It is a
 // no-op once those roots are held, so the store is listed once per sweep and its
 // later chunks reuse the held list (ga-wevcl). The count of converged roots it
-// filtered out is recorded on the cursor so the caller can report it.
+// filtered out is recorded on the cursor so the caller can report it. An error
+// that leaves the roots held (storeRootsLoaded) means only the changed steps
+// could not be listed: the unstamped roots are still worth visiting.
 func (b *CompletionBackstop) ensureStoreRoots(graphStore beads.GraphStore) error {
 	if b.storeRootsLoaded {
 		return nil
@@ -1042,29 +1131,85 @@ func (b *CompletionBackstop) ensureStoreRoots(graphStore beads.GraphStore) error
 	// Converged roots leave the traversal here: the stamp rides the listing
 	// already in hand, so skipping one costs a map lookup where visiting it costs
 	// a per-root step listing (ga-wevcl).
-	unstamped, skipped := partitionUnstampedRoots(roots, b.sweepVisitsStamped)
+	changed, changedErr := b.changedStampedRoots(graphStore, roots)
+	unstamped, skipped := partitionUnstampedRoots(roots, changed)
 	sort.Slice(unstamped, func(i, j int) bool { return unstamped[i].ID < unstamped[j].ID })
 	b.storeRoots = unstamped
 	b.storeRootsLoaded = true
 	b.skippedConverged = skipped
-	return nil
+	return changedErr
+}
+
+// changedStampedRoots names the converged roots (stampedConverged) with a step
+// that changed since their stamp was written, from one query for every row the
+// store changed in this sweep's window.
+func (b *CompletionBackstop) changedStampedRoots(graphStore beads.GraphStore, roots []beads.Bead) (map[string]bool, error) {
+	stampedAt := map[string]time.Time{}
+	changed := map[string]bool{}
+	for _, root := range roots {
+		if stampedConverged(root) {
+			// A stamp that does not parse stays zero: any change is after it.
+			at, _ := time.Parse(time.RFC3339, strings.TrimSpace(root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey]))
+			stampedAt[root.ID] = at
+		}
+	}
+	if len(stampedAt) == 0 {
+		return changed, nil
+	}
+	since := b.windowStart()
+	if since.IsZero() {
+		// No journaled fact backs any of these stamps.
+		for id := range stampedAt {
+			changed[id] = true
+		}
+		return changed, nil
+	}
+	rows, err := graphStore.List(beads.ListQuery{
+		UpdatedAfter:  since,
+		IncludeClosed: true,
+		Live:          true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		return changed, fmt.Errorf("listing changed steps in graph store %d: %w", b.storeIndex, err)
+	}
+	for _, row := range rows {
+		rootID := strings.TrimSpace(row.Metadata[beadmeta.RootBeadIDMetadataKey])
+		at, stamped := stampedAt[rootID]
+		if !stamped || row.ID == rootID {
+			continue
+		}
+		updated := row.UpdatedAt
+		if updated.Nanosecond() == 0 {
+			// Truncated to its second by the store: take the latest it can mean.
+			updated = updated.Add(time.Second)
+		}
+		if updated.After(at) {
+			changed[rootID] = true
+		}
+	}
+	return changed, nil
+}
+
+// stampedConverged reports a closed root that carries the converged stamp.
+func stampedConverged(root beads.Bead) bool {
+	return strings.TrimSpace(root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey]) != "" &&
+		strings.EqualFold(strings.TrimSpace(root.Status), "closed")
 }
 
 // partitionUnstampedRoots splits roots into the ones a sweep must still visit
 // (returned, filtered in place) and a count of the converged ones it may skip. A
-// root is skipped only when it is STILL converged: closed AND stamped, and only
-// when this is not a visitStamped (per-boot full re-examination) sweep. A stamped
+// root is skipped only when it is STILL converged: closed AND stamped, with no
+// step changed since the stamp (changed, from changedStampedRoots). A stamped
 // root that has REOPENED (Status != closed) is no longer converged — it can emit
 // again — so it stays in the traversal to be revisited and to have its stale
 // stamp cleared, exactly like any other open root. Skipping a reopened-but-stamped
 // root would leave the stamp uncleared forever (the clear branch only runs for
 // visited roots), permanently voiding the backstop's recovery guarantee for it.
-func partitionUnstampedRoots(roots []beads.Bead, visitStamped bool) (unstamped []beads.Bead, skipped int) {
+func partitionUnstampedRoots(roots []beads.Bead, changed map[string]bool) (unstamped []beads.Bead, skipped int) {
 	unstamped = roots[:0]
 	for _, root := range roots {
-		if !visitStamped &&
-			strings.TrimSpace(root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey]) != "" &&
-			strings.EqualFold(strings.TrimSpace(root.Status), "closed") {
+		if stampedConverged(root) && !changed[root.ID] {
 			skipped++
 			continue
 		}
@@ -1114,23 +1259,28 @@ func sameStoreFan(a, b []beads.GraphStore) bool {
 // reconcileRoots projects the closed steps of the supplied roots and records the
 // completion facts the journal is missing. The index is updated as it goes so
 // one pass cannot emit the same fact twice across stores. Each root's converged
-// stamp is written or cleared from the signals its step pass gathered.
-func reconcileRoots(recorder events.Recorder, graphStore beads.GraphStore, roots []beads.Bead, completed *CompletedFactIndex, actor string) int {
-	emitted := 0
+// stamp is written or cleared from the signals its step pass gathered. allRead is
+// false when the steps of some root could not be listed.
+func reconcileRoots(recorder events.Recorder, graphStore beads.GraphStore, roots []beads.Bead, completed *CompletedFactIndex, actor string) (emitted int, allRead bool) {
+	allRead = true
 	for _, root := range roots {
 		if root.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindWorkflow ||
 			root.Metadata[beadmeta.FormulaContractMetadataKey] != beadmeta.FormulaContractGraphV2 {
 			continue
 		}
+		// The stamp carries the time before the read: a step that changes while
+		// this pass runs is then a change since the stamp.
+		readAt := time.Now()
 		rows, err := currentStepRows(graphStore, root.ID)
 		if err != nil {
+			allRead = false
 			continue
 		}
 		emittedForRoot, unconfirmedForRoot, everyStepClosed := reconcileRootSteps(recorder, root, rows, completed, actor)
 		emitted += emittedForRoot
-		applyConvergenceStamp(graphStore, root, len(rows), emittedForRoot, unconfirmedForRoot, everyStepClosed)
+		applyConvergenceStamp(graphStore, root, readAt, len(rows), emittedForRoot, unconfirmedForRoot, everyStepClosed)
 	}
-	return emitted
+	return emitted, allRead
 }
 
 // reconcileRootSteps records the completion facts the journal is missing for one
@@ -1177,7 +1327,7 @@ func reconcileRootSteps(recorder events.Recorder, root beads.Bead, rows []stepRo
 // applyConvergenceStamp writes or clears root's converged stamp from the signals
 // reconcileRootSteps gathered. Both writes are best-effort: a failed stamp
 // re-proves and a failed clear re-heals on the next sweep.
-func applyConvergenceStamp(graphStore beads.GraphStore, root beads.Bead, rowCount, emittedForRoot, unconfirmedForRoot int, everyStepClosed bool) {
+func applyConvergenceStamp(graphStore beads.GraphStore, root beads.Bead, readAt time.Time, rowCount, emittedForRoot, unconfirmedForRoot int, everyStepClosed bool) {
 	stamped := strings.TrimSpace(root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey]) != ""
 	// VERIFIED convergence only: this pass emitted NOTHING for the root AND every
 	// surviving witness was JOURNAL-CONFIRMED (read back by the warm index), not a
@@ -1194,7 +1344,7 @@ func applyConvergenceStamp(graphStore beads.GraphStore, root beads.Bead, rowCoun
 		strings.EqualFold(strings.TrimSpace(root.Status), "closed")
 	switch {
 	case converged && !stamped:
-		_ = graphStore.SetMetadata(root.ID, beadmeta.CompletionFactsConvergedMetadataKey, time.Now().UTC().Format(time.RFC3339))
+		_ = graphStore.SetMetadata(root.ID, beadmeta.CompletionFactsConvergedMetadataKey, readAt.UTC().Format(time.RFC3339Nano))
 	case stamped && !converged:
 		// A stamped root this pass could still emit for — one with an unconfirmed
 		// witness, open steps, or an invisible listing — carries a STALE stamp (a
@@ -1203,9 +1353,8 @@ func applyConvergenceStamp(graphStore beads.GraphStore, root beads.Bead, rowCoun
 		// (root.Status != closed) while its step rows stayed closed (a converged
 		// root re-driven/retried). The stamp only ever applies to a closed root, so
 		// a stamped non-closed root is always stale. Clear it so the sweeps resume
-		// visiting: the cadence filter keeps a reopened root in the traversal, and a
-		// startup sweep re-examines every stamped root, so both paths reach here and
-		// heal it.
+		// visiting: every sweep keeps a reopened root, and a stamped root with a
+		// step changed since its stamp, in the traversal, so both reach here.
 		_ = graphStore.SetMetadata(root.ID, beadmeta.CompletionFactsConvergedMetadataKey, "")
 	}
 }

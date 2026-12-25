@@ -381,12 +381,9 @@ func TestCompletionsSweepReportsWhyItWasDue(t *testing.T) {
 
 // TestCompletionsLaneForceBeforeFirstSweepStaysStartup pins Finding 2's fix: a
 // feed-gap force that arrives BEFORE the lane's first sweep must not demote that
-// boot sweep from startup to cursor-gap. Only a startup-labeled sweep sets
-// VisitStamped (executionevent's per-boot pass that re-examines converged
-// stamps), so a cursor-gap-labeled first sweep would skip stamped roots and the
-// stale-stamp heal would never run on the one sweep that could — nullifying the
-// "startup sweeps heal stale stamps" property. sweepDue keeps startup ahead of
-// forced until the first full sweep completes.
+// boot sweep from startup to cursor-gap: the summary line and the trace field
+// would then report a gap for every boot. sweepDue keeps startup ahead of forced
+// until the first full sweep completes.
 func TestCompletionsLaneForceBeforeFirstSweepStaysStartup(t *testing.T) {
 	now := time.Now()
 	lane := newCompletionsLane()
@@ -397,7 +394,7 @@ func TestCompletionsLaneForceBeforeFirstSweepStaysStartup(t *testing.T) {
 
 	reason, due := lane.sweepDue(now)
 	if !due || reason != backstopReasonStartup {
-		t.Fatalf("a force before the first sweep left it due=%t reason=%q, want due with reason %q — a cursor-gap boot sweep suppresses VisitStamped and skips stamped roots", due, reason, backstopReasonStartup)
+		t.Fatalf("a force before the first sweep left it due=%t reason=%q, want due with reason %q", due, reason, backstopReasonStartup)
 	}
 
 	// Once the first full traversal completes, sweepRan latches and the force is

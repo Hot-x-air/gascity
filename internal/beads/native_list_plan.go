@@ -230,6 +230,7 @@ func NativeListRequestKeyed(req issueops.ListRequest) bool {
 		len(req.Labels) > 0 ||
 		len(req.MetadataFields) > 0 ||
 		req.CreatedBefore != nil ||
+		req.UpdatedAfter != nil ||
 		req.Status != "" ||
 		req.IssueType != ""
 }

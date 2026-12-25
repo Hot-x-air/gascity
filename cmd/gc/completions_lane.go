@@ -197,17 +197,11 @@ func (l *completionsLane) takePending() []string {
 // The reason is not decoration. A sweep running because the event feed declared
 // a gap and a sweep running on its hourly cadence are different events with
 // different follow-ups, and the trace field they both land in cannot tell them
-// apart unless the lane says which. The reason also selects VisitStamped (only
-// a startup sweep re-examines converged-stamped roots), so the ORDER of these
-// cases is load-bearing.
+// apart unless the lane says which.
 //
-// Startup is checked BEFORE forced, and must be: a startup sweep visits stamped
-// AND unstamped roots, a strict superset of the cursor-gap sweep's unstamped
-// walk, so answering "startup" for a boot that was also forced loses no
-// coverage. The reverse order does lose: the delta-feed gap callback can
-// force() the lane before its first sweep, and if forced won that race the boot
-// sweep would be cursor-gap-labeled with VisitStamped=false — skipping stamped
-// roots so the per-boot stale-stamp heal never runs on the one sweep that could.
+// Startup is checked BEFORE forced, so the first sweep of a boot that was also
+// forced (the delta-feed gap callback can force() the lane before it) reports
+// itself as what it is. Every sweep covers the same roots, whatever its reason.
 // Once the first full traversal completes, noteSweepChunk sets sweepRan and
 // clears forced together, so this case stops firing and a later force is
 // correctly reported as a cursor gap.
@@ -343,7 +337,7 @@ func (cr *CityRuntime) runCompletionsSweepLoop(ctx context.Context, lane *comple
 	if cr.cs == nil {
 		return
 	}
-	backstop := &executionevent.CompletionBackstop{ChunkSize: completionsBackstopChunk}
+	backstop := &executionevent.CompletionBackstop{ChunkSize: completionsBackstopChunk, BootAt: time.Now()}
 	ticker := time.NewTicker(lane.pollEvery())
 	defer ticker.Stop()
 	for {
@@ -377,10 +371,6 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 	if ep == nil {
 		return executionevent.CompletionBackstopResult{}
 	}
-	// Startup sweeps re-examine stamped roots; the converged stamp is a
-	// cadence optimization whose stale entries (hand-reopened steps, vacuous
-	// stamps from a past wedge) are healed by the per-boot full traversal.
-	backstop.VisitStamped = reason == backstopReasonStartup
 	result := backstop.Pass(ep, graphStores, "execution-reconcile")
 	if result.WarmFailed {
 		// The chunk read nothing: its idempotency record could not be loaded.
