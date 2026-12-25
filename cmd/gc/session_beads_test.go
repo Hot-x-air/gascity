@@ -6880,18 +6880,18 @@ func TestLoadSessionBeadSnapshotUsesActiveOnlyQuery(t *testing.T) {
 		t.Fatalf("loadSessionBeadSnapshot: %v", err)
 	}
 	// Loader delegates to session.ListAllSessionBeads, which fires two
-	// indexed queries (Type and Label) and unions the results so
+	// indexed queries (Label, then Type) and unions the results so
 	// configured_named_session beads that have lost their gc:session
 	// label still surface. Neither query may include closed history —
 	// that scan-on-close cost is the regression this test guards.
 	if len(store.queries) != 2 {
-		t.Fatalf("List query count = %d, want 2 (Type + Label)", len(store.queries))
+		t.Fatalf("List query count = %d, want 2 (Label + Type)", len(store.queries))
 	}
-	if store.queries[0].Type != sessionBeadType {
-		t.Fatalf("first query Type = %q, want %q", store.queries[0].Type, sessionBeadType)
+	if store.queries[0].Label != sessionBeadLabel || !store.queries[0].Untyped {
+		t.Fatalf("first query = %+v, want Label %q, Untyped", store.queries[0], sessionBeadLabel)
 	}
-	if store.queries[1].Label != sessionBeadLabel {
-		t.Fatalf("second query Label = %q, want %q", store.queries[1].Label, sessionBeadLabel)
+	if store.queries[1].Type != sessionBeadType {
+		t.Fatalf("second query Type = %q, want %q", store.queries[1].Type, sessionBeadType)
 	}
 	for i, q := range store.queries {
 		if q.IncludeClosed {

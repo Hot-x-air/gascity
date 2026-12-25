@@ -149,8 +149,8 @@ func TestV2SessionMigrationCheckNeverOpensWritable(t *testing.T) {
 		t.Fatalf("ListAll: %v", err)
 	}
 	want := []string{
-		"bd --readonly list --json --type=session --include-infra --include-gates --limit 0",
 		"bd --readonly list --json --label=gc:session --include-infra --include-gates --limit 0",
+		"bd --readonly list --json --type=session --include-infra --include-gates --limit 0",
 	}
 	if !slices.Equal(argv, want) {
 		t.Errorf("bd argv = %q, want %q", argv, want)
