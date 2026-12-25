@@ -714,6 +714,13 @@ func (m *memoryOrderDispatcher) prefetchConditionResults(candidates []*orderDisp
 }
 
 func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, now time.Time) {
+	m.dispatchUntil(ctx, cityPath, now, nil)
+}
+
+// dispatchUntil checks for a replacement at safe boundaries, without
+// interrupting a candidate's writes or any already launched work.
+func (m *memoryOrderDispatcher) dispatchUntil(ctx context.Context, cityPath string, now time.Time, replaced func() bool) {
+	shouldStop := func() bool { return replaced != nil && replaced() }
 	// Skip all order dispatch when the city is suspended. Use the
 	// dispatcher's in-scope city path so suspension state resolves
 	// against the controlled city rather than the process cwd.
@@ -776,6 +783,9 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	// reads the scope's metadata and, when that names none, city.toml.
 	scopeBackends := make(map[string]string)
 	for offset := 0; offset < total; offset++ {
+		if shouldStop() {
+			return
+		}
 		idx := (start + offset) % total
 		a := m.aa[idx]
 		// Skip orders targeting suspended rigs.
@@ -868,6 +878,9 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		candidates = append(candidates, cand)
 	}
 
+	if shouldStop() {
+		return
+	}
 	m.prefetchConditionResults(candidates, now)
 
 	// Phase 2: the fire loop, in two passes over the same rotation order.
@@ -897,9 +910,15 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		}
 	}
 	for _, cand := range unbudgeted {
+		if shouldStop() {
+			return
+		}
 		m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now)
 	}
 	for i, cand := range budgeted {
+		if shouldStop() {
+			return
+		}
 		if !m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
 			continue
 		}
