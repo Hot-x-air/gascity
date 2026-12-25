@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -1592,17 +1593,27 @@ func materializeCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 	}
 	SlingTracef("instantiate done formula=%s dur=%s root=%s created=%d graph=%t", formulaName, time.Since(instantiateStart), result.RootID, result.Created, result.GraphWorkflow)
 	if graphWorkflow {
-		emitCurrentExecutionFacts(deps, graphStore, result.RootID, a.QualifiedName(), formulaName)
+		emitCurrentExecutionFacts(deps, graphStore, result, a.QualifiedName(), formulaName)
 	}
 	return result, nil
 }
 
-func emitCurrentExecutionFacts(deps SlingDeps, graphStore beads.GraphStore, rootID, actor, formulaName string) {
+func emitCurrentExecutionFacts(deps SlingDeps, graphStore beads.GraphStore, result *molecule.Result, actor, formulaName string) {
+	rootID := result.RootID
+	// Only a launch that created the workflow knows all of its beads; a reused
+	// root is listed.
+	var created []string
+	if result.Created > 0 {
+		for _, id := range result.IDMapping {
+			created = append(created, id)
+		}
+		slices.Sort(created)
+	}
 	workStore := deps.Store
 	if deps.ExecutionWorkStore != nil {
 		workStore = beads.WorkStore{Store: deps.ExecutionWorkStore}
 	}
-	if err := executionevent.EmitCurrent(deps.Events, graphStore, workStore, rootID, actor); err != nil {
+	if err := executionevent.EmitCreated(deps.Events, graphStore, workStore, rootID, actor, created); err != nil {
 		depsTracef(deps, "execution snapshot projection failed formula=%s root=%s err=%v", formulaName, rootID, err)
 	}
 }

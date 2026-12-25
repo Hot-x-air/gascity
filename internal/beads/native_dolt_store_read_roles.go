@@ -61,10 +61,10 @@ import (
 // is a substitute. AllFlag is stated because it says what it does in the member
 // name rather than in a magic status value.
 //
-// There is no ExcludeStatus member to spell "everything but closed"
-// with, so gc's "open" and its not-closed default cannot be pushed down; gc's
-// three-value projection (mapBdStatus, ListQuery.Matches) is the only
-// definition of them and runs Go-side. The two statuses that map one-to-one
+// gc's "open" and its not-closed default are gc's three-value projection
+// (mapBdStatus, ListQuery.Matches), which runs Go-side; only a lookup that
+// metadata alone narrows also excludes "closed" in the backend
+// (nativeListExcludesClosed). The two statuses that map one-to-one
 // onto a bd status are pushed beside AllFlag (nativeListRequestFromListQuery),
 // which keeps the pinned-flag default lifted under a named status. One
 // exception: a Live "open" is pushed as bd's raw "open" (nativeListPushesRawOpen).
@@ -792,6 +792,9 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 	}
 	if pushableTypes[query.Type] {
 		req.IssueType = query.Type
+	}
+	if nativeListExcludesClosed(query) {
+		req.ExcludeStatus = []string{"closed"}
 	}
 	return req
 }

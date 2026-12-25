@@ -78,6 +78,9 @@ func (r rawIssueReader) List(ctx context.Context, req issueops.ListRequest) (iss
 	} else if !req.AllFlag {
 		filter.ExcludeStatus = []beadslib.Status{beadslib.StatusClosed, beadslib.Status("pinned")}
 	}
+	for _, status := range req.ExcludeStatus {
+		filter.ExcludeStatus = append(filter.ExcludeStatus, beadslib.Status(status))
+	}
 	if req.IssueType != "" {
 		issueType := beadslib.IssueType(req.IssueType)
 		filter.IssueType = &issueType
