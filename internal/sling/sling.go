@@ -1038,39 +1038,40 @@ func BeadPriorityOverride(store BeadQuerier, beadID string) *int {
 }
 
 // BeadExcludedClaimants returns the identities a pour for beadID copies onto its
-// steps (molecule.Options.ExcludeClaimants): the bead's own
-// gc.exclude_claimants and, for a convoy, those of its open members, read from
-// store. A read failure is an error, never an empty list: the caller refuses the
-// pour rather than hand a step to a session the work bead excludes. A tracked
-// member no bead answers for has no list to read and adds nothing.
-func BeadExcludedClaimants(querier BeadQuerier, store beads.WorkStore, beadID string) ([]string, error) {
+// steps: own is the bead's gc.exclude_claimants
+// (molecule.Options.ExcludeClaimants) and members, for a convoy, those of its
+// open members (molecule.Options.MemberExcludeClaimants), read from store. A read
+// failure is an error, never an empty list: the caller refuses the pour rather
+// than hand a step to a session the work bead excludes. A tracked member no bead
+// answers for has no list to read and adds nothing.
+func BeadExcludedClaimants(querier BeadQuerier, store beads.WorkStore, beadID string) (own, members []string, err error) {
 	if absentQuerier(querier) || beadID == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	bead, err := querier.Get(beadID)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s of %s: %w", beadmeta.ExcludeClaimantsMetadataKey, beadID, err)
+		return nil, nil, fmt.Errorf("reading %s of %s: %w", beadmeta.ExcludeClaimantsMetadataKey, beadID, err)
 	}
-	excluded := beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	own = beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 	if bead.Type != "convoy" {
-		return excluded, nil
+		return own, nil, nil
 	}
-	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, beadID, false)
+	tracked, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, beadID, false)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s of the members of convoy %s: %w", beadmeta.ExcludeClaimantsMetadataKey, beadID, err)
+		return nil, nil, fmt.Errorf("reading %s of the members of convoy %s: %w", beadmeta.ExcludeClaimantsMetadataKey, beadID, err)
 	}
-	for _, member := range members {
+	for _, member := range tracked {
 		if convoycore.IsUnresolvedTrackedItem(member) {
 			// The membership walk reports a deleted bead and one whose metadata
 			// does not parse alike. The second may hold the list.
 			if _, err := store.Get(member.ID); err != nil && !errors.Is(err, beads.ErrNotFound) {
-				return nil, fmt.Errorf("reading %s of convoy member %s: %w", beadmeta.ExcludeClaimantsMetadataKey, member.ID, err)
+				return nil, nil, fmt.Errorf("reading %s of convoy member %s: %w", beadmeta.ExcludeClaimantsMetadataKey, member.ID, err)
 			}
 			continue
 		}
-		excluded = append(excluded, beadmeta.ExcludedClaimants(member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])...)
+		members = append(members, beadmeta.ExcludedClaimants(member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])...)
 	}
-	return excluded, nil
+	return own, members, nil
 }
 
 // ClonePriorityPtr returns a copy of an *int, or nil if nil.

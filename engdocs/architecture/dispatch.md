@@ -291,7 +291,10 @@ regressions.
     fragments and drain items all stamp the list at creation. A later pour
     takes it from its control bead and never re-reads the work bead, so an
     exclusion added after the first pour does not reach it. A graph workflow
-    root is not claimable and is left alone. `BeadExcludedClaimants` refuses
+    root with steps under it is not claimable and is left alone; a root-only
+    workflow's root is the unit of work and is stamped. A sling or cook leaves
+    convoy members' lists off a drain control, so one member's list does not
+    reach another's item. `BeadExcludedClaimants` refuses
     the pour when the list cannot be read. The exact paths are listed in
     `internal/beadmeta/exclude_claimants.go`.
 

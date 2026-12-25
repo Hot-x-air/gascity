@@ -46,7 +46,7 @@ on_exhausted = "hard_fail"
 	if err != nil {
 		t.Fatal(err)
 	}
-	excluded, err := sling.BeadExcludedClaimants(store, beadstest.Work(store), work.ID)
+	excluded, _, err := sling.BeadExcludedClaimants(store, beadstest.Work(store), work.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,5 +115,35 @@ func TestFormulaCookAttachGraphV2CopiesExclusions(t *testing.T) {
 		if got := step.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "author" {
 			t.Errorf("step %s %s = %q, want author", step.ID, beadmeta.ExcludeClaimantsMetadataKey, got)
 		}
+	}
+}
+
+// A v1 pour onto a convoy goes through molecule.Attach, which reads only the
+// convoy, so cook passes on what the members name.
+func TestFormulaCookAttachV1CopiesConvoyMembersExclusions(t *testing.T) {
+	cityDir := oneShotCookCity(t)
+	seedCLIStorageRoutes(t, cityDir, nil)
+	work, err := openStoreAtForCity(cityDir, cityDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := work.Create(beads.Bead{Title: "member", Type: "task", Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "author"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convoy, err := work.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := work.DepAdd(convoy.ID, member.ID, "tracks"); err != nil {
+		t.Fatal(err)
+	}
+	res := cookFormula(t, "legacy-work", "--attach", convoy.ID)
+	root, err := work.Get(res.RootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := root.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "author" {
+		t.Errorf("root %s %s = %q, want author", root.ID, beadmeta.ExcludeClaimantsMetadataKey, got)
 	}
 }

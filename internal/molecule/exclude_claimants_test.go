@@ -80,6 +80,39 @@ func TestInstantiateStampsExcludedClaimantsOnEveryStep(t *testing.T) {
 	})
 }
 
+// A root-only recipe creates the root alone, and a pool claims it.
+func TestInstantiateStampsExcludedClaimantsOnARootOnlyWorkflow(t *testing.T) {
+	recipe := func() *formula.Recipe {
+		recipe := excludeClaimantsRecipe()
+		recipe.RootOnly = true
+		return recipe
+	}
+	opts := Options{ExcludeClaimants: []string{"author"}, MemberExcludeClaimants: []string{"member"}}
+
+	t.Run("per bead", func(t *testing.T) {
+		withGraphApply(t, false)
+		store := beads.NewMemStore()
+		result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe(), opts)
+		if err != nil {
+			t.Fatalf("Instantiate: %v", err)
+		}
+		requireExcluded(t, store, result.IDMapping, map[string]string{"wf": "author,member"})
+	})
+	t.Run("graph apply", func(t *testing.T) {
+		withGraphApply(t, true)
+		store := &graphApplySpyStore{MemStore: beads.NewMemStore()}
+		if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe(), opts); err != nil {
+			t.Fatalf("Instantiate: %v", err)
+		}
+		if store.plan == nil || len(store.plan.Nodes) != 1 {
+			t.Fatalf("plan = %+v, want the root alone", store.plan)
+		}
+		if got := store.plan.Nodes[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "author,member" {
+			t.Errorf("root %s = %q, want author,member", beadmeta.ExcludeClaimantsMetadataKey, got)
+		}
+	})
+}
+
 func TestInstantiateFragmentStampsExcludedClaimants(t *testing.T) {
 	withGraphApply(t, false)
 	store := beads.NewMemStore()

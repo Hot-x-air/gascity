@@ -13,20 +13,24 @@ import (
 // A pool claims the poured step, not the work bead, so a pour copies the list
 // onto the beads it creates. These paths do, and no other:
 //
-//   - gc sling with a formula (single, batch and convoy targets) and
+//   - gc sling with a formula (single and convoy targets) and
 //     gc formula cook --attach: from the target bead, and from the open members
 //     when the target is a convoy.
+//   - A batch sling: from each child and from the convoy itself.
 //   - A retry or Ralph attempt, and any other molecule.Attach: from the bead
 //     the attempt is attached to.
 //   - A fan-out fragment: from the fan-out control bead.
 //   - A drain item: from the drain control bead and from the item's own member.
+//     A sling or cook leaves the members' lists off a drain control, so one
+//     member's list does not reach another's item.
 //
 // Control beads are stamped like any other step, so a later pour takes the list
 // from the bead it expands and never re-reads the work bead. An exclusion added
 // to the work bead after its formula was poured therefore reaches only pours
-// made from beads stamped after that. A graph workflow root is not claimable
-// and is left alone, except by molecule.Attach, whose sub-DAG root can be the
-// claimable attempt itself. Order and convergence pours have no work bead and
+// made from beads stamped after that. A graph workflow root with steps under it
+// is not claimable and is left alone. A root-only workflow's root is the unit of
+// work and is stamped, as is the sub-DAG root of molecule.Attach, which can be
+// the claimable attempt itself. Order and convergence pours have no work bead and
 // copy nothing.
 
 // ExcludedClaimants parses a gc.exclude_claimants value into its member

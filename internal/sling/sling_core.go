@@ -814,16 +814,17 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 			}
-			excluded, err := BeadExcludedClaimants(deps.Store, deps.Store, graphInv.InputConvoy)
+			excluded, memberExcluded, err := BeadExcludedClaimants(deps.Store, deps.Store, graphInv.InputConvoy)
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 			}
 			mResult, err := InstantiateSlingFormula(context.Background(), formulaName, searchPaths, molecule.Options{
-				Title:            opts.Title,
-				Vars:             formulaVars,
-				RootMetadata:     opts.rootMetadata(),
-				PriorityOverride: BeadPriorityOverride(deps.Store, graphInv.InputConvoy),
-				ExcludeClaimants: excluded,
+				Title:                  opts.Title,
+				Vars:                   formulaVars,
+				RootMetadata:           opts.rootMetadata(),
+				PriorityOverride:       BeadPriorityOverride(deps.Store, graphInv.InputConvoy),
+				ExcludeClaimants:       excluded,
+				MemberExcludeClaimants: memberExcluded,
 			}, "", opts.ScopeKind, opts.ScopeRef, a, deps, opts.Force)
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
@@ -892,10 +893,12 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 		}
 		return result, fmt.Errorf("%w", err)
 	}
-	excluded, err := BeadExcludedClaimants(querier, deps.Store, beadID)
+	excluded, memberExcluded, err := BeadExcludedClaimants(querier, deps.Store, beadID)
 	if err != nil {
 		return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 	}
+	// A v1 formula has no drain, so nothing keeps the members' lists apart.
+	excluded = append(excluded, memberExcluded...)
 	run := func() (SlingResult, error) {
 		mResult, err := InstantiateSlingFormula(context.Background(), formulaName, SlingFormulaSearchPaths(deps, a), molecule.Options{
 			Title:            opts.Title,
@@ -2038,7 +2041,8 @@ func sourceWorkflowRootByIDInStore(store beads.Store, sourceBeadID, workflowID, 
 // pre-computed isGraph flag from the one-shot formula compile at the top of
 // DoSlingBatch so that compiling N times for N children becomes a single
 // compile per batch.
-func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, child beads.Bead, a config.Agent, formulaName, formulaLabel, method string, isGraph bool) (SlingResult, error) {
+func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, child beads.Bead, containerExcluded []string, a config.Agent, formulaName, formulaLabel, method string, isGraph bool) (SlingResult, error) {
+	excluded := slices.Concat(containerExcluded, beadmeta.ExcludedClaimants(child.Metadata[beadmeta.ExcludeClaimantsMetadataKey]))
 	childVars := BuildSlingFormulaVars(formulaName, child.ID, opts.Vars, a, deps)
 	run := func() (SlingResult, error) {
 		mResult, err := InstantiateSlingFormula(ctx, formulaName, SlingFormulaSearchPaths(deps, a), molecule.Options{
@@ -2046,7 +2050,7 @@ func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, chi
 			Vars:             childVars,
 			RootMetadata:     opts.rootMetadata(),
 			PriorityOverride: ClonePriorityPtr(child.Priority),
-			ExcludeClaimants: beadmeta.ExcludedClaimants(child.Metadata[beadmeta.ExcludeClaimantsMetadataKey]),
+			ExcludeClaimants: excluded,
 		}, child.ID, opts.ScopeKind, opts.ScopeRef, a, deps)
 		if err != nil {
 			return SlingResult{}, fmt.Errorf("instantiating %s %q on %s: %w", formulaLabel, formulaName, child.ID, err)
@@ -2075,7 +2079,7 @@ func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, chi
 			Vars:             childVars,
 			RootMetadata:     opts.rootMetadata(),
 			PriorityOverride: ClonePriorityPtr(child.Priority),
-			ExcludeClaimants: beadmeta.ExcludedClaimants(child.Metadata[beadmeta.ExcludeClaimantsMetadataKey]),
+			ExcludeClaimants: excluded,
 		}, child.ID, opts.ScopeKind, opts.ScopeRef, a, deps)
 		if err != nil {
 			return pendingSourceWorkflowLaunch{}, fmt.Errorf("instantiating %s %q on %s: %w", formulaLabel, formulaName, child.ID, err)
@@ -2432,7 +2436,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			if opts.OnFormula == "" {
 				formulaLabel = "default formula"
 			}
-			formulaResult, err := attachBatchFormula(context.Background(), opts, deps, child, a, useFormula, formulaLabel, batchMethod, isGraph)
+			formulaResult, err := attachBatchFormula(context.Background(), opts, deps, child, beadmeta.ExcludedClaimants(b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]), a, useFormula, formulaLabel, batchMethod, isGraph)
 			if err != nil {
 				childResult.fail(err)
 				batchResult.Children = append(batchResult.Children, childResult)

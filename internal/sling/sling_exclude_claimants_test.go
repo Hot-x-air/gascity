@@ -1,6 +1,8 @@
 package sling
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -82,18 +85,107 @@ func TestSlingGraphV2CopiesExclusionsOntoSteps(t *testing.T) {
 	}
 }
 
-// Each child of a batch gets its own molecule, stamped with that child's list.
+// Each item of a drain over a convoy excludes the convoy's sessions and its own
+// member's, never another member's. An item formula with no step to claim is
+// claimed at its root, so the root carries the list.
+func TestSlingConvoyDrainKeepsEachMembersExclusionsOnItsOwnItem(t *testing.T) {
+	for _, rootOnly := range []bool{false, true} {
+		name, phase := "item with a step", ""
+		if rootOnly {
+			name, phase = "root-only item", `phase = "vapor"`
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for file, content := range map[string]string{
+				"drain-work.toml": `
+formula = "drain-work"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "drain"
+title = "Drain"
+
+[steps.drain]
+context = "separate"
+formula = "drain-item"
+member_access = "read"
+`,
+				"drain-item.toml": `
+formula = "drain-item"
+version = 2
+contract = "graph.v2"
+` + phase + `
+
+[[steps]]
+id = "work"
+title = "Do work"
+`,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := graphV2SlingTestConfig(t, dir)
+			deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.CityPath = t.TempDir()
+			first := mustCreateExcluding(t, deps.Store, "one", "seat-a")
+			second := mustCreateExcluding(t, deps.Store, "two", "seat-b")
+			convoy := mustCreateConvoyOf(t, deps.Store, first, second)
+			if err := deps.Store.SetMetadata(convoy.ID, beadmeta.ExcludeClaimantsMetadataKey, "convoy-seat"); err != nil {
+				t.Fatal(err)
+			}
+			res, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoy.ID, OnFormula: "drain-work"}, deps, deps.Store)
+			if err != nil {
+				t.Fatalf("DoSling: %v", err)
+			}
+
+			graph := beads.Store(deps.GraphStore)
+			find := func(match map[string]string) beads.Bead {
+				t.Helper()
+				found, err := graph.List(beads.ListQuery{Metadata: match, IncludeClosed: true, TierMode: beads.TierBoth})
+				if err != nil || len(found) != 1 {
+					t.Fatalf("beads matching %v = %d, %v", match, len(found), err)
+				}
+				return found[0]
+			}
+			control := find(map[string]string{beadmeta.RootBeadIDMetadataKey: res.WorkflowID, beadmeta.KindMetadataKey: beadmeta.KindDrain})
+			if got := control.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "convoy-seat" {
+				t.Errorf("drain control %s = %q, want convoy-seat", beadmeta.ExcludeClaimantsMetadataKey, got)
+			}
+			if _, err := dispatch.ProcessControl(beadstest.Graph(graph), control, dispatch.ProcessOptions{FormulaSearchPaths: []string{dir}, Work: beadstest.Work(deps.Store)}); err != nil {
+				t.Fatalf("ProcessControl: %v", err)
+			}
+
+			for member, want := range map[string]string{first.ID: "convoy-seat,seat-a", second.ID: "convoy-seat,seat-b"} {
+				claimable := find(map[string]string{beadmeta.DrainMemberIDMetadataKey: member, beadmeta.KindMetadataKey: beadmeta.KindWorkflow})
+				if !rootOnly {
+					claimable = stepBead(t, graph, claimable.ID)
+				}
+				if got := claimable.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != want {
+					t.Errorf("item of %s: %s %s = %q, want %q", member, claimable.ID, beadmeta.ExcludeClaimantsMetadataKey, got, want)
+				}
+			}
+		})
+	}
+}
+
+// Each child of a batch gets its own molecule, stamped with that child's list
+// and the convoy's.
 func TestSlingBatchCopiesEachChildsExclusions(t *testing.T) {
 	deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), newFakeRunner().run)
 	excluded := mustCreateExcluding(t, deps.Store, "one", "author")
 	plain := mustCreateExcluding(t, deps.Store, "two", "")
 	convoy := mustCreateConvoyOf(t, deps.Store, excluded, plain)
+	if err := deps.Store.SetMetadata(convoy.ID, beadmeta.ExcludeClaimantsMetadataKey, "convoy-seat"); err != nil {
+		t.Fatal(err)
+	}
 
 	result, err := DoSlingBatch(SlingOpts{Target: slingWorker(), BeadOrFormula: convoy.ID, OnFormula: "code-review"}, deps, deps.Store)
 	if err != nil {
 		t.Fatalf("DoSlingBatch: %v", err)
 	}
-	want := map[string]string{excluded.ID: "author", plain.ID: ""}
+	want := map[string]string{excluded.ID: "convoy-seat,author", plain.ID: "convoy-seat"}
 	if len(result.Children) != len(want) {
 		t.Fatalf("children = %+v, want %d", result.Children, len(want))
 	}
@@ -142,13 +234,13 @@ func TestBeadExcludedClaimantsMembers(t *testing.T) {
 	if err := store.Delete(deleted.ID); err != nil {
 		t.Fatal(err)
 	}
-	got, err := BeadExcludedClaimants(store, beadstest.Work(store), convoy.ID)
+	_, got, err := BeadExcludedClaimants(store, beadstest.Work(store), convoy.ID)
 	if err != nil || strings.Join(got, ",") != "author" {
 		t.Fatalf("BeadExcludedClaimants = %q, %v; want only the open member's author", got, err)
 	}
 
 	malformed := metadataParseErrStore{Store: store, failID: deleted.ID}
-	if got, err := BeadExcludedClaimants(malformed, beadstest.Work(malformed), convoy.ID); err == nil {
+	if _, got, err := BeadExcludedClaimants(malformed, beadstest.Work(malformed), convoy.ID); err == nil {
 		t.Fatalf("BeadExcludedClaimants = %q, want an error for a member whose metadata does not parse", got)
 	}
 }

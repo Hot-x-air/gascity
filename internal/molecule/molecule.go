@@ -68,10 +68,16 @@ type Options struct {
 	RootMetadata map[string]string
 
 	// ExcludeClaimants is merged into gc.exclude_claimants on every created
-	// bead except a graph workflow root, atomically with its creation. The
-	// claim check reads the bead it claims, so a step poured without its work
-	// bead's list could go to the very session that list names.
+	// bead except a graph workflow root that has steps under it, atomically
+	// with its creation. The claim check reads the bead it claims, so a step
+	// poured without its work bead's list could go to the very session that
+	// list names.
 	ExcludeClaimants []string
+
+	// MemberExcludeClaimants are the identities the members of the poured
+	// convoy name. They are merged like ExcludeClaimants, except onto a drain
+	// control: each of its items adds its own member's list.
+	MemberExcludeClaimants []string
 
 	nativeStepTopologyPrepared bool
 	stampAttachRootID          bool
@@ -896,9 +902,9 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		recipe = recipeWithNativeStepDependencies(recipe)
 		opts.nativeStepTopologyPrepared = true
 	}
-	if len(opts.ExcludeClaimants) > 0 {
+	if len(opts.ExcludeClaimants)+len(opts.MemberExcludeClaimants) > 0 {
 		stamped := *recipe
-		stamped.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants)
+		stamped.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants, opts.MemberExcludeClaimants, recipe.RootOnly)
 		recipe = &stamped
 	}
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
@@ -1209,7 +1215,7 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		return nil, err // before any write
 	}
 	recipe = fragmentRecipeWithNativeStepDependencies(recipe) // a copy
-	recipe.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants)
+	recipe.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants, nil, false)
 	if err := applyExternalNativeStepDependencies(store, opts.RootID, recipe.Steps, opts.ExternalDeps); err != nil {
 		return nil, err
 	}
