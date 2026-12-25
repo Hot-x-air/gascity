@@ -21,8 +21,12 @@ import (
 //     the attempt is attached to.
 //   - A fan-out fragment: from the fan-out control bead.
 //   - A drain item: from the drain control bead and from the item's own member.
-//     A sling or cook leaves the members' lists off a drain control, so one
+//     No pour puts the convoy members' lists on a drain control, so one
 //     member's list does not reach another's item.
+//
+// A bead that got names from convoy members alone also lists them in
+// gc.member_exclude_claimants, so a later pour from it can still leave them off
+// a drain control.
 //
 // Control beads are stamped like any other step, so a later pour takes the list
 // from the bead it expands and never re-reads the work bead. An exclusion added
@@ -57,6 +61,22 @@ func MergeExcludedClaimants(existing string, add ...string) string {
 		}
 	}
 	return strings.Join(members, ",")
+}
+
+// SplitExcludedClaimants parts the gc.exclude_claimants of a bead a later pour
+// expands: members are those gc.member_exclude_claimants says only convoy
+// members put there, own are all the others. A name in the second key that the
+// first does not list excludes nobody and is not returned.
+func SplitExcludedClaimants(metadata map[string]string) (own, members []string) {
+	fromMembers := ExcludedClaimants(metadata[MemberExcludeClaimantsMetadataKey])
+	for _, name := range ExcludedClaimants(metadata[ExcludeClaimantsMetadataKey]) {
+		if slices.Contains(fromMembers, name) {
+			members = append(members, name)
+		} else {
+			own = append(own, name)
+		}
+	}
+	return own, members
 }
 
 // ExcludesClaimant reports whether metadata's gc.exclude_claimants names any

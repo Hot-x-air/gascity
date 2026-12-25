@@ -2,6 +2,7 @@ package molecule
 
 import (
 	"context"
+	"maps"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -165,4 +166,53 @@ func TestAttachCarriesTheAttachBeadsExcludedClaimants(t *testing.T) {
 		t.Fatalf("second Attach = %+v, want a duplicate of %s", second, first.RootID)
 	}
 	requireExcluded(t, store, first.IDMapping, want)
+}
+
+// A name only a convoy member put on the attach bead stays off a drain control
+// of the sub-DAG, and of a fragment poured with the same lists.
+func TestLaterPoursKeepMemberExcludedClaimantsOffADrainControl(t *testing.T) {
+	withGraphApply(t, false)
+	store := beads.NewMemStore()
+	root := setupWorkflow(t, store)
+	control := setupWorkflowChild(t, store, root.ID, "control")
+	if err := store.SetMetadataBatch(control.ID, map[string]string{
+		beadmeta.ExcludeClaimantsMetadataKey:       "convoy,member",
+		beadmeta.MemberExcludeClaimantsMetadataKey: "member",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drain := map[string]string{beadmeta.KindMetadataKey: beadmeta.KindDrain}
+	check := func(idMapping map[string]string) {
+		t.Helper()
+		requireExcluded(t, store, idMapping, map[string]string{"sub": "convoy,member", "sub.drain": "convoy"})
+		for step, want := range map[string]string{"sub": "member", "sub.drain": ""} {
+			bead, err := store.Get(idMapping[step])
+			if err != nil {
+				t.Fatalf("get %s: %v", step, err)
+			}
+			if got := bead.Metadata[beadmeta.MemberExcludeClaimantsMetadataKey]; got != want {
+				t.Errorf("%s %s = %q, want %q", step, beadmeta.MemberExcludeClaimantsMetadataKey, got, want)
+			}
+		}
+	}
+
+	attached, err := Attach(context.Background(), beadstest.GraphMolecule(store), &formula.Recipe{
+		Name: "sub",
+		Steps: []formula.RecipeStep{
+			{ID: "sub", Title: "Sub", Type: "task", IsRoot: true},
+			{ID: "sub.drain", Title: "Drain", Type: "task", Metadata: maps.Clone(drain)},
+		},
+		Deps: []formula.RecipeDep{{StepID: "sub.drain", DependsOnID: "sub", Type: "parent-child"}},
+	}, control.ID, AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	check(attached.IDMapping)
+
+	fragment := &formula.FragmentRecipe{Name: "sub", Steps: []formula.RecipeStep{{ID: "sub", Title: "Sub", Type: "task"}, {ID: "sub.drain", Title: "Drain", Type: "task", Metadata: maps.Clone(drain)}}}
+	expanded, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), fragment, FragmentOptions{RootID: root.ID, ExcludeClaimants: []string{"convoy"}, MemberExcludeClaimants: []string{"member"}})
+	if err != nil {
+		t.Fatalf("InstantiateFragment: %v", err)
+	}
+	check(expanded.IDMapping)
 }

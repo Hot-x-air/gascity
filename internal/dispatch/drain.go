@@ -1775,9 +1775,8 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 
 // drainItemExcludedClaimants returns the identities that must not claim an item
 // workflow's steps: those on the drain control and those the item's own member
-// names. A pour leaves the other members' lists off a drain control
-// (molecule.Options.MemberExcludeClaimants). A drain that was itself poured by a
-// fan-out, retry or Ralph control has that control's whole list.
+// names. No pour puts the other members' lists on a drain control
+// (molecule.Options.MemberExcludeClaimants).
 func drainItemExcludedClaimants(control, member beads.Bead) []string {
 	return append(
 		beadmeta.ExcludedClaimants(control.Metadata[beadmeta.ExcludeClaimantsMetadataKey]),

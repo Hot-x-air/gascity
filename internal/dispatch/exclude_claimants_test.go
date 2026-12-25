@@ -183,7 +183,8 @@ title = "Review {reviewer}"
 		"gc.kind": "fanout", "gc.root_bead_id": root.ID, "gc.control_for": "demo.survey",
 		"gc.for_each": "output.items", "gc.bond": "expansion-review",
 		"gc.bond_vars": `{"reviewer":"{item.name}"}`, "gc.fanout_mode": "sequential",
-		beadmeta.ExcludeClaimantsMetadataKey: "author",
+		beadmeta.ExcludeClaimantsMetadataKey:       "author,seat-a",
+		beadmeta.MemberExcludeClaimantsMetadataKey: "seat-a",
 	}})
 	mustDep(t, store, fanout.ID, source.ID, "blocks")
 	if _, err := ProcessControl(beadstest.Graph(store), fanout, ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}); err != nil {
@@ -199,8 +200,10 @@ title = "Review {reviewer}"
 			continue
 		}
 		spawned++
-		if got := member.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "author" {
-			t.Errorf("%s %s = %q, want author", member.Title, beadmeta.ExcludeClaimantsMetadataKey, got)
+		for key, want := range map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "author,seat-a", beadmeta.MemberExcludeClaimantsMetadataKey: "seat-a"} {
+			if got := member.Metadata[key]; got != want {
+				t.Errorf("%s %s = %q, want %q", member.Title, key, got, want)
+			}
 		}
 	}
 	if spawned != 2 {
@@ -249,6 +252,106 @@ func TestDrainItemsCarryTheControlsAndTheirMembersExcludedClaimants(t *testing.T
 		}
 		if err := updateMetadataAndClose(beadstest.Graph(store), rootID, map[string]string{"gc.outcome": "pass"}); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// The Ralph control of a loop around a drain carries every member's list. The
+// drain it pours for iteration 2 must still give each item its own member's
+// only, with the convoy's, a name the convoy shares with a member included.
+func TestRalphPouredDrainItemsCarryOnlyTheirOwnMembersExcludedClaimants(t *testing.T) {
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	store, seeded := seedDrainWorkflow(t)
+	convoyID := mustGet(t, store, seeded.Metadata[beadmeta.RootBeadIDMetadataKey]).Metadata["gc.input_convoy_id"]
+	loop := `formula = "drain-loop"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "loop"
+title = "Loop"
+
+[steps.ralph]
+max_attempts = 3
+
+[steps.ralph.check]
+mode = "exec"
+path = "unused.sh"
+timeout = "30s"
+
+[[steps.children]]
+id = "sweep"
+title = "Sweep"
+
+[steps.children.drain]
+context = "separate"
+formula = "` + seeded.Metadata["gc.drain_formula"] + `"
+member_access = "read"
+`
+	if err := os.WriteFile(filepath.Join(dir, "drain-loop.toml"), []byte(loop), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := store.List(beads.ListQuery{AllowScan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if own, ok := map[string]string{"first": "seat-a", "second": "seat-b,convoy-seat"}[task.Title]; ok {
+			if err := store.SetMetadata(task.ID, beadmeta.ExcludeClaimantsMetadataKey, own); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	result, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), "drain-loop", []string{dir}, molecule.Options{
+		ExcludeClaimants:       []string{"convoy-seat"},
+		MemberExcludeClaimants: []string{"seat-a", "seat-b", "convoy-seat"},
+		RootMetadata:           map[string]string{"gc.input_convoy_id": convoyID},
+	})
+	if err != nil {
+		t.Fatalf("Cook: %v", err)
+	}
+	opts := testProcessOptionsWithControlDispatcher("")
+	opts.Work = beadstest.Work(store)
+	opts.FormulaSearchPaths = []string{dir}
+	steps := func() map[string]beads.Bead {
+		members, err := store.List(beads.ListQuery{Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: result.RootID}, IncludeClosed: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byRef := make(map[string]beads.Bead, len(members))
+		for _, member := range members {
+			byRef[strings.TrimPrefix(member.Metadata[beadmeta.StepRefMetadataKey], "drain-loop.")] = member
+		}
+		return byRef
+	}
+	for _, iteration := range []string{"1", "2"} {
+		drain := mustRef(t, steps(), "loop.iteration."+iteration+".sweep")
+		if got := drain.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "convoy-seat" {
+			t.Errorf("iteration %s drain control excludes %q, want convoy-seat", iteration, got)
+		}
+		if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, drain.ID), opts); err != nil {
+			t.Fatalf("ProcessControl(drain %s): %v", iteration, err)
+		}
+		rows := mustDrainManifest(t, mustGet(t, store, drain.ID)).Rows
+		if len(rows) != 2 {
+			t.Fatalf("iteration %s drained %d items, want 2", iteration, len(rows))
+		}
+		for i, want := range []string{"convoy-seat,seat-a", "convoy-seat,seat-b"} {
+			if got := requireMembersExclude(t, store, rows[i].ItemRootID, want); len(got) == 0 {
+				t.Fatalf("iteration %s item %d has no steps", iteration, i)
+			}
+		}
+		if iteration == "2" {
+			break
+		}
+		for ref, bead := range steps() {
+			if strings.HasPrefix(ref, "loop.iteration.1") {
+				closeWith(t, store, bead.ID, map[string]string{"gc.outcome": "fail"})
+			}
+		}
+		if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, mustRef(t, steps(), "loop").ID), opts); err != nil {
+			t.Fatalf("ProcessControl(ralph): %v", err)
 		}
 	}
 }

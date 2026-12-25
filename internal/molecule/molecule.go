@@ -76,7 +76,8 @@ type Options struct {
 
 	// MemberExcludeClaimants are the identities the members of the poured
 	// convoy name. They are merged like ExcludeClaimants, except onto a drain
-	// control: each of its items adds its own member's list.
+	// control: each of its items adds its own member's list. A bead that got a
+	// name from here alone lists it in gc.member_exclude_claimants too.
 	MemberExcludeClaimants []string
 
 	nativeStepTopologyPrepared bool
@@ -130,6 +131,9 @@ type FragmentOptions struct {
 	// ExcludeClaimants is merged into gc.exclude_claimants on every created
 	// bead, as Options.ExcludeClaimants is.
 	ExcludeClaimants []string
+
+	// MemberExcludeClaimants is merged as Options.MemberExcludeClaimants is.
+	MemberExcludeClaimants []string
 
 	nativeStepTopologyPrepared bool
 }
@@ -395,11 +399,13 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 	}
 
 	// Stamp every step with the parent workflow's graph metadata and the attach
-	// bead's claim exclusions. The root is included: for a simple retry it is
-	// the claimable work bead.
-	excluded := append(beadmeta.ExcludedClaimants(parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey]), opts.ExcludeClaimants...)
+	// bead's claim exclusions, keeping its members' names apart so a drain
+	// control in the sub-DAG does not get them. The root is included: for a
+	// simple retry it is the claimable work bead.
+	excluded, fromMembers := beadmeta.SplitExcludedClaimants(parentBead.Metadata)
+	excluded = append(excluded, opts.ExcludeClaimants...)
 	for i := range recipe.Steps {
-		mergeExcludedClaimants(&recipe.Steps[i], excluded)
+		stampExcludedClaimants(&recipe.Steps[i], excluded, fromMembers)
 		if recipe.Steps[i].Metadata == nil {
 			recipe.Steps[i].Metadata = make(map[string]string)
 		}
@@ -1215,7 +1221,7 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		return nil, err // before any write
 	}
 	recipe = fragmentRecipeWithNativeStepDependencies(recipe) // a copy
-	recipe.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants, nil, false)
+	recipe.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants, opts.MemberExcludeClaimants, false)
 	if err := applyExternalNativeStepDependencies(store, opts.RootID, recipe.Steps, opts.ExternalDeps); err != nil {
 		return nil, err
 	}
