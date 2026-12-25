@@ -17,7 +17,13 @@ import (
 //
 // Two indexed store.List queries are issued:
 //   - one with Type=BeadType — the authoritative source for session beads
-//   - one with Label=LabelSession — catches repairable Type="" beads
+//   - one with Label=LabelSession and Untyped — catches repairable Type=""
+//     beads without reading every typed session row a second time
+//
+// The label leg runs first, so a bead whose empty type is repaired between the
+// two reads is seen by one of them. When the type leg did not answer in full (a
+// refused type, a partial result), the label leg is read again without Untyped,
+// because only it can then supply the typed rows.
 //
 // Results are unioned, deduped by bead ID, and filtered through
 // IsSessionBeadOrRepairable so the returned slice is exactly the set of
@@ -47,11 +53,19 @@ func ListAllSessionBeads(store beads.SessionStore, base beads.ListQuery) ([]bead
 	// base.Limit into each leg independently could return up to 2× the
 	// requested rows or drop the correct top-N when the union spans
 	// both legs.
+	byLabelQuery := base
+	byLabelQuery.Type = ""
+	byLabelQuery.Label = LabelSession
+	byLabelQuery.Limit = 0
+	byLabelQuery.Untyped = true
+	byLabel, labelErr := store.List(byLabelQuery)
+
 	byTypeQuery := base
 	byTypeQuery.Type = BeadType
 	byTypeQuery.Label = ""
 	byTypeQuery.Limit = 0
 	byType, typeErr := store.List(byTypeQuery)
+	typeLegIncomplete := typeErr != nil
 	if beads.IsIssueTypeRefused(typeErr) {
 		// A store whose type registry does not define the session type holds
 		// no row of it (an adopted rig store gc does not serve), so the leg is
@@ -63,11 +77,10 @@ func ListAllSessionBeads(store beads.SessionStore, base beads.ListQuery) ([]bead
 		return nil, fmt.Errorf("listing session beads by type: %w", typeErr)
 	}
 
-	byLabelQuery := base
-	byLabelQuery.Type = ""
-	byLabelQuery.Label = LabelSession
-	byLabelQuery.Limit = 0
-	byLabel, labelErr := store.List(byLabelQuery)
+	if typeLegIncomplete {
+		byLabelQuery.Untyped = false
+		byLabel, labelErr = store.List(byLabelQuery)
+	}
 	if labelErr != nil && !beads.IsPartialResult(labelErr) {
 		return nil, fmt.Errorf("listing session beads by label: %w", labelErr)
 	}

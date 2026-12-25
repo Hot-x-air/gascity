@@ -3275,6 +3275,10 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
+	// bd list --type cannot ask for the empty type.
+	if serverQuery.Untyped {
+		return true
+	}
 	// A bounded created-desc read is exact only when Go cuts it: bd list breaks
 	// created_at ties by id ASC where the canonical order (and cursor
 	// continuation) breaks them by id DESC, so a bd-side limit can drop the
@@ -3480,6 +3484,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&
 		len(query.IDs) == 0 &&
+		!query.Untyped &&
 		query.SeekAfter == nil
 }
 

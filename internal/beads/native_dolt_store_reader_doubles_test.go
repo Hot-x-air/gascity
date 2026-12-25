@@ -82,6 +82,10 @@ func (r rawIssueReader) List(ctx context.Context, req issueops.ListRequest) (iss
 		issueType := beadslib.IssueType(req.IssueType)
 		filter.IssueType = &issueType
 	}
+	if req.NoType {
+		var untyped beadslib.IssueType
+		filter.IssueType = &untyped
+	}
 	if len(req.Labels) > 0 {
 		filter.Labels = req.Labels
 	}
