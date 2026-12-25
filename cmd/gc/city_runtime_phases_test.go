@@ -661,7 +661,12 @@ func TestCityRuntimeStartupLegacyPhaseSequenceUnchanged(t *testing.T) {
 		if r.Fields["operation_name"] != "bead_reconcile.nudge_stalled_pool_claims" {
 			continue
 		}
-		for _, field := range []string{"sessions", "seats_examined", "claims_examined", "nudges_sent", "notices_proposed", "trigger_reads", "trigger_read_ms", "session_load_ms", "claims_ms", "continuations_ms", "execution_ms"} {
+		for _, field := range []string{
+			"sessions", "session_load_ms", "nudges_sent", "trigger_reads", "trigger_read_ms",
+			"claims_seats", "claims_examined", "claims_nudges_sent", "claims_notices_proposed", "claims_ms",
+			"continuations_seats", "continuations_examined", "continuations_nudges_sent", "continuations_notices_proposed", "continuations_ms",
+			"execution_seats", "execution_examined", "execution_nudges_sent", "execution_notices_proposed", "execution_ms",
+		} {
 			if _, ok := r.Fields[field]; !ok {
 				t.Errorf("nudge_stalled_pool_claims record has no %s: %v", field, r.Fields)
 			}

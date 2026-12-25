@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"sync/atomic"
@@ -472,5 +473,36 @@ func TestControllerReadyReadAsksForNoNudges(t *testing.T) {
 	}
 	if len(store.readyQueries) != 1 || !slices.Equal(store.readyQueries[0].ExcludeLabels, []string{nudgeBeadLabel}) {
 		t.Fatalf("ready queries = %+v, want one excluding %q", store.readyQueries, nudgeBeadLabel)
+	}
+}
+
+// partialReadyStore answers Ready with its rows and a partial-result error.
+type partialReadyStore struct{ beads.Store }
+
+func (s partialReadyStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.Ready(q...)
+	return rows, errors.Join(err, &beads.PartialResultError{Op: "ready", Err: io.ErrUnexpectedEOF})
+}
+
+// TestQueuedNudgeDoesNotChangeTheReadyFingerprint: the label exclusion is
+// advisory. On a store that ignores it, the pass drops the nudge records
+// itself, so a queued nudge forces no rebuild.
+func TestQueuedNudgeDoesNotChangeTheReadyFingerprint(t *testing.T) {
+	cr, _, rig := readyPassFixture(t)
+	routedStepIn(t, rig, "routed")
+	before := cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{})
+	if _, err := rig.Create(beads.Bead{Title: "nudge", Type: nudgeBeadType, Labels: []string{nudgeBeadLabel}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := rig.Ready(controllerReadyQuery())
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("fixture: the store answers %d rows, %v; want 2, the nudge among them", len(rows), err)
+	}
+	if after := cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{}); after != before {
+		t.Errorf("fingerprint = %s after a queued nudge, want %s", after, before)
+	}
+	partial, err := legacyDemandReads{pass: &passReadyReads{}}.ReadyAll(partialReadyStore{rig})
+	if !beads.IsPartialResult(err) || len(partial) != 1 {
+		t.Errorf("partial read = %d rows, %v; want the routed row and a partial result", len(partial), err)
 	}
 }

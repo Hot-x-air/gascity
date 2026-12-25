@@ -3744,20 +3744,17 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			defer func() { triggerReads++; triggerReadTime += time.Since(start) }()
 			return readTrigger(id)
 		}
-		counts := nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), drain, cr.stdout)
+		claimCounts := nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), drain, cr.stdout)
 		claimsDone := time.Now()
 		// The phase runs three backstops over one session read. These say what
-		// the claim backstop looked at and which part took the time.
+		// each looked at and sent, and which part took the time.
 		nudgeFields["sessions"] = len(stalledPoolBeads)
-		nudgeFields["seats_examined"] = counts.seats
-		nudgeFields["claims_examined"] = counts.claims
-		nudgeFields["nudges_sent"] = counts.sent
-		nudgeFields["notices_proposed"] = counts.notices
+		claimCounts.record(nudgeFields, "claims")
 		nudgeFields["trigger_reads"] = triggerReads
 		nudgeFields["trigger_read_ms"] = triggerReadTime.Milliseconds()
 		nudgeFields["session_load_ms"] = loaded.Sub(phaseStart).Milliseconds()
 		nudgeFields["claims_ms"] = claimsDone.Sub(loaded).Milliseconds()
-		nudgeStalledPoolContinuations(
+		continuationCounts := nudgeStalledPoolContinuations(
 			cr.sp,
 			cr.cfg,
 			sessStore,
@@ -3770,6 +3767,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			cr.stdout,
 		)
 		continuationsDone := time.Now()
+		continuationCounts.record(nudgeFields, "continuations")
 		nudgeFields["continuations_ms"] = continuationsDone.Sub(claimsDone).Milliseconds()
 		// The claim-without-execution lane. Both backstops above end at the
 		// claim; this one starts there. It reads the UNFILTERED assigned-work
@@ -3780,7 +3778,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		// ga-b0o6a, filterReleasedAssignedWorkSnapshot projects the stores in
 		// lockstep with the beads and refs, so the filtered triple is equally
 		// index-aligned.
-		nudgeStalledPoolExecution(
+		executionCounts := nudgeStalledPoolExecution(
 			cr.sp,
 			cr.cfg,
 			sessStore,
@@ -3795,6 +3793,8 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			cr.stdout,
 		)
 		nudgeFields["execution_ms"] = time.Since(continuationsDone).Milliseconds()
+		executionCounts.record(nudgeFields, "execution")
+		nudgeFields["nudges_sent"] = claimCounts.sent + continuationCounts.sent + executionCounts.sent
 	}
 	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_stalled_pool_claims", phaseStart, nudgeFields)
 }

@@ -211,14 +211,14 @@ func nudgeStalledPoolContinuations(
 	snapshotPartial bool,
 	now time.Time,
 	stdout io.Writer,
-) {
+) (counts backstopCounts) {
 	if sp == nil || cfg == nil || store == nil || snapshotPartial {
-		return
+		return counts
 	}
 	if beads.IsNilStore(store) {
-		return
+		return counts
 	}
-	runNudgeBackstop(
+	return runNudgeBackstop(
 		sp,
 		store,
 		sessionBeads,

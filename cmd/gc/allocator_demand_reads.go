@@ -119,11 +119,13 @@ type passReadyLeg struct {
 // ready returns store's live ready list, and whether this call read the store.
 // read is that store's live ready read: it runs only when the pass has not
 // kept the list yet, and it must not come back here. A nil p keeps nothing, so
-// every call reads.
+// every call reads. Nudge records are dropped here too, from a partial read
+// included: the query's label exclusion is advisory, and a store that ignores
+// it returns them.
 func (p *passReadyReads) ready(store beads.StoreReader, read func() ([]beads.Bead, error)) (rows []beads.Bead, fetched bool, err error) {
 	if p == nil {
 		rows, err = read()
-		return rows, true, err
+		return withoutNudgeRecords(rows), true, err
 	}
 	leg := p.leg(store)
 	leg.mu.Lock()
@@ -132,6 +134,7 @@ func (p *passReadyReads) ready(store beads.StoreReader, read func() ([]beads.Bea
 		return leg.rows, false, nil
 	}
 	rows, err = read()
+	rows = withoutNudgeRecords(rows)
 	if err == nil {
 		leg.rows, leg.read = rows, true
 	}
@@ -149,6 +152,16 @@ func (p *passReadyReads) leg(store beads.StoreReader) *passReadyLeg {
 	leg := &passReadyLeg{store: store}
 	p.legs = append(p.legs, leg)
 	return leg
+}
+
+// withoutNudgeRecords returns rows without the nudge records, leaving rows
+// itself unchanged: it may be the store's own slice.
+func withoutNudgeRecords(rows []beads.Bead) []beads.Bead {
+	isNudge := func(b beads.Bead) bool { return hasBeadLabel(b.Labels, nudgeBeadLabel) }
+	if !slices.ContainsFunc(rows, isNudge) {
+		return rows
+	}
+	return slices.DeleteFunc(slices.Clone(rows), isNudge)
 }
 
 // legacyDemandReads is the legacy reconciler's demand reads, call for call.

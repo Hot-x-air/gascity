@@ -241,6 +241,14 @@ type backstopCounts struct {
 	notices int // attempts handled as a planner notice instead
 }
 
+// record adds c to a trace record's fields, each named for its backstop.
+func (c backstopCounts) record(fields map[string]any, backstop string) {
+	fields[backstop+"_seats"] = c.seats
+	fields[backstop+"_examined"] = c.claims
+	fields[backstop+"_nudges_sent"] = c.sent
+	fields[backstop+"_notices_proposed"] = c.notices
+}
+
 // runNudgeBackstop drives pred over sessionBeads: for each session it governs
 // that is running and has outstanding work, it paces re-delivery of pred's
 // nudge content through the shared grace → nudge → backoff → give-up engine,
