@@ -19,8 +19,8 @@ import (
 
 // The workflow input sweep retires open workflow roots whose input convoy work
 // has settled even when no seat claims a step (gc-snsf.270). The claim-time
-// retirement scan (retireDoneWorkflowCandidates) is bounded by the claim's
-// shared 10 s budget and only sees candidates served to that claimant, so a
+// retirement scan (retireDoneWorkflowCandidates) checks and then retires on 5 s
+// budgets and only sees candidates served to that claimant, so a
 // leaked mol-do-work step past the budget, or in a workflow no seat is polling,
 // keeps its root open and counts as an in-flight workflow for dispatch-ready.
 //
