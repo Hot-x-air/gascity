@@ -388,7 +388,7 @@ type memoryOrderDispatcher struct {
 	maxTimeout           time.Duration
 	maxDispatchesPerTick int
 	nextDispatchStart    int
-	// cronIntervals memoizes each cron schedule's interval for overdueShare.
+	// cronIntervals memoizes each cron schedule's interval for timePastDue.
 	// Only the dispatch pass touches it.
 	cronIntervals       map[string]time.Duration
 	cfg                 *config.City
@@ -656,9 +656,9 @@ type orderDispatchCandidate struct {
 	triggerOpts orders.TriggerOptions
 	triggerErr  error
 
-	// overdue is what overdueShare said, set when the budget cannot cover
+	// pastDue is what timePastDue said, set when the budget cannot cover
 	// every budgeted candidate.
-	overdue float64
+	pastDue time.Duration
 
 	// conditionResult is the prefetched verdict, nil for every trigger the
 	// parallel pass does not own.
@@ -874,7 +874,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	m.prefetchConditionResults(candidates, now)
 
 	// Phase 2: the fire loop, in two passes: due condition orders, then the
-	// budgeted rest, most overdue first.
+	// budgeted rest, longest past due first.
 	//
 	// A due condition order is not a sweep asking for its turn. Its check has
 	// just reported that work is pending right now, which is the order system's
@@ -907,11 +907,11 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	// the last-run reads are paid only when it cannot.
 	if m.maxDispatchesPerTick > 0 && len(budgeted) > m.maxDispatchesPerTick {
 		for _, cand := range budgeted {
-			cand.overdue = m.overdueShare(cand, trackingIndex, now)
+			cand.pastDue = m.timePastDue(cand, trackingIndex, now)
 		}
-		// Stable, so equally overdue orders keep their rotation order.
+		// Stable, so orders equally past due keep their rotation order.
 		slices.SortStableFunc(budgeted, func(a, b *orderDispatchCandidate) int {
-			return cmp.Compare(b.overdue, a.overdue)
+			return cmp.Compare(b.pastDue, a.pastDue)
 		})
 	}
 	for i, cand := range budgeted {
@@ -951,35 +951,52 @@ func dueConditionCandidate(cand *orderDispatchCandidate) bool {
 // against, so that it competes for a place and its claim grows while it waits.
 const unscheduledOrderInterval = 5 * time.Minute
 
-// overdueShare is the time since the order last ran as a share of its interval:
-// 1 is just due, 3 is two whole intervals late. A cron order's interval is the
-// shortest gap in its schedule. An order with no last run, or one whose last run
-// or interval cannot be read, ranks first; fireCandidate then judges it and
-// reports the error.
-func (m *memoryOrderDispatcher) overdueShare(cand *orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, now time.Time) float64 {
+// rankFirst and rankLast are timePastDue's answers for an order that has no
+// time to compare.
+const (
+	rankFirst = time.Duration(math.MaxInt64)
+	rankLast  = time.Duration(math.MinInt64)
+)
+
+// timePastDue is how long ago the order came due: the time since it last ran,
+// less its interval. A cron order's interval is the shortest gap in its
+// schedule. An order with no last run, or one whose last run or interval cannot
+// be read, ranks first; fireCandidate then judges it and reports the error.
+//
+// Ranking by this serves orders in the order they came due, so a due order
+// waits for no other order twice: at most one turn of the ring, whatever the
+// intervals. Time as a share of the interval would let short orders hold the
+// budget for hours.
+func (m *memoryOrderDispatcher) timePastDue(cand *orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, now time.Time) time.Duration {
 	a := cand.order
 	interval := unscheduledOrderInterval
+	// Only cooldown and cron triggers read the last run to fire. For any other
+	// order it is read just to rank, which is not worth a search of the event
+	// log.
+	var fallback events.Provider
 	switch a.Trigger {
 	case "manual", "webhook":
-		return 0 // never fired by a pass
+		return rankLast // never fired by a pass
 	case "condition":
 		// Due ones are outside the budget; only a broken trigger env still
 		// takes a place.
 		if cand.triggerErr == nil {
-			return 0
+			return rankLast
 		}
 	case "cooldown":
 		parsed, err := time.ParseDuration(a.Interval)
 		if err != nil {
-			return math.Inf(1)
+			return rankFirst
 		}
 		interval = clock.Backstop(parsed)
+		fallback = m.ep
 	case "cron":
+		fallback = m.ep
 		cached, ok := m.cronIntervals[a.Schedule]
 		if !ok {
 			computed, err := doctor.CronScheduleInterval(a.Schedule)
 			if err != nil {
-				return math.Inf(1)
+				return rankFirst
 			}
 			if m.cronIntervals == nil {
 				m.cronIntervals = make(map[string]time.Duration)
@@ -989,23 +1006,24 @@ func (m *memoryOrderDispatcher) overdueShare(cand *orderDispatchCandidate, track
 		}
 		interval = cached
 	}
-	last, _, err := m.cachedLastRun(cand.scoped, cand.gateStoreKeys, m.lastRunReader(cand, trackingIndex))
+	last, _, err := m.cachedLastRun(cand.scoped, cand.gateStoreKeys, lastRunReader(cand, trackingIndex, fallback))
 	if err != nil || last.IsZero() || interval <= 0 {
-		return math.Inf(1)
+		return rankFirst
 	}
-	return float64(now.Sub(last)) / float64(interval)
+	return now.Sub(last) - interval
 }
 
-// lastRunReader reads a candidate's last run from the stores that hold it.
+// lastRunReader reads a candidate's last run from the stores that hold it, and
+// from ep's event log when they hold none. A nil ep skips the log.
 //
 // The fallback is a deliberate union over the gate's legs: an order's run
 // evidence is a tracking bead (orders class), a wisp or graph.v2 root
 // (graph class) or, for a v1 poured formula, a work-class molecule root on
 // the work leg gateStoresFor adds. Each leg is read by the run label, so a
 // class leg's read may select nothing there that another leg holds.
-func (m *memoryOrderDispatcher) lastRunReader(cand *orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex) orders.LastRunFunc {
+func lastRunReader(cand *orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, ep events.Provider) orders.LastRunFunc {
 	return trackingIndex.lastRunFunc(cand.gateStores, cand.gateStoreKeys,
-		orders.LastRunFuncWithEventFallback(orders.LastRunAcross(orderFrontDoorsForStores(cand.gateStores)), m.ep))
+		orders.LastRunFuncWithEventFallback(orders.LastRunAcross(orderFrontDoorsForStores(cand.gateStores)), ep))
 }
 
 // maxUnreachedOrderNames bounds the line below. A city with forty orders and a
@@ -1020,8 +1038,9 @@ const maxUnreachedOrderNames = 8
 // through the rotation and the next one started over from the cursor.
 //
 // unreached is the candidates the pass never got to, which is not the same
-// as a due-list: settling due-ness for the tail costs the per-order last-run and
-// event-cursor reads the budget exists to avoid (#3201, ga-l7jdg). So the line
+// as a due-list: their triggers were not evaluated. Ranking has read their last
+// runs (cached after the first read), but not their event cursors or matching
+// events, the reads the budget exists to avoid (#3201, ga-l7jdg). So the line
 // claims only what the tick already knows for free — that these orders were not
 // reached — and leaves the operator to judge whether the ones they expected to
 // fire are among them before reaching for orders.max_dispatches_per_tick.
@@ -1109,7 +1128,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	storesForGate, storeKeysForGate := cand.gateStores, cand.gateStoreKeys
 	scoped := cand.scoped
 
-	baseLastRunFn := m.lastRunReader(cand, trackingIndex)
+	baseLastRunFn := lastRunReader(cand, trackingIndex, m.ep)
 	var lastRunErr error
 	var lastRunFromCache bool
 	lastRunFn := func(orderName string) (time.Time, error) {

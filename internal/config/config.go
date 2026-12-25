@@ -2663,7 +2663,7 @@ type OrdersConfig struct {
 
 	// MaxDispatchesPerTick caps how many clock-driven orders (cooldown, cron
 	// and event triggers) the supervisor dispatches per orders-lane pass, the
-	// ones most overdue as a share of their interval first. The key keeps
+	// ones longest past due first. The key keeps
 	// its historical name from when order dispatch ran once per controller
 	// tick. Unset keeps the built-in default of 4; set to 1 to drain overdue
 	// cooldown orders one per pass at cold start instead of firing several

@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/orders"
 )
 
@@ -193,5 +196,127 @@ func TestDispatchLogsNothingUnreachedWhenEveryDueOrderFires(t *testing.T) {
 
 	if logged := stderr.String(); strings.Contains(logged, "did not reach") {
 		t.Fatalf("dispatch stderr = %q, want no unreached-orders line when the budget covered every due order", logged)
+	}
+}
+
+// orderFiredSearches records the order names whose last run was searched for in
+// the event log.
+type orderFiredSearches struct {
+	*events.Fake
+	subjects []string
+}
+
+func (s *orderFiredSearches) List(filter events.Filter) ([]events.Event, error) {
+	if filter.Type == events.OrderFired {
+		s.subjects = append(s.subjects, filter.Subject)
+	}
+	return s.Fake.List(filter)
+}
+
+// pastRun is the closed tracking bead of an order's run that long ago.
+func pastRun(name string, ago time.Duration) beads.Bead {
+	return beads.Bead{
+		ID:        "ran-" + name,
+		Title:     "order:" + name,
+		Status:    "closed",
+		Type:      "task",
+		CreatedAt: time.Now().Add(-ago),
+		Labels:    []string{orders.RunLabel(name), labelOrderTracking},
+		Ephemeral: true,
+	}
+}
+
+// firedOnPass runs one dispatch pass and returns the orders it started.
+func firedOnPass(t *testing.T, m *memoryOrderDispatcher, store beads.Store, aa []orders.Order, now time.Time) []string {
+	t.Helper()
+	before := make([]int, len(aa))
+	for i, a := range aa {
+		before[i] = runCountFor(t, store, a.Name)
+	}
+	m.dispatch(context.Background(), t.TempDir(), now)
+	m.drain(context.Background())
+	var fired []string
+	for i, a := range aa {
+		if runCountFor(t, store, a.Name) > before[i] {
+			fired = append(fired, a.Name)
+		}
+	}
+	return fired
+}
+
+func newRankingDispatcher(t *testing.T, aa []orders.Order, ep events.Provider, ran ...beads.Bead) (*memoryOrderDispatcher, beads.Store) {
+	t.Helper()
+	store := beads.NewMemStoreFrom(100, ran, nil)
+	ad := buildOrderDispatcherFromListExec(aa, store, ep, successfulExec, events.Discard)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+	m := ad.(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 1
+	t.Cleanup(func() { m.dispatchCancel() })
+	return m, store
+}
+
+// The orders are listed so that the rotation, the reverse ranking and time as a
+// share of the interval each pick another one than time past due does.
+func TestDispatchBudgetGoesToTheOrderLongestPastDue(t *testing.T) {
+	now := time.Now()
+	cooldown := func(name, interval string) orders.Order {
+		return orders.Order{Name: name, Trigger: "cooldown", Interval: interval, Exec: "true"}
+	}
+	aa := []orders.Order{
+		cooldown("short", "1m"),   // 9m past due, 10 intervals old
+		cooldown("middle", "10m"), // 15m past due
+		{Name: "idle-watch", Trigger: "event", On: events.BeadUpdated, Exec: "true"}, // never ran, not due
+		{Name: "watch", Trigger: "event", On: events.BeadClosed, Exec: "true"},       // 20m past its 5m
+		cooldown("long", "1h"), // 30m past due, 1.5 intervals old
+		// 2h past due, on a minute that is not the current one.
+		{Name: "hourly", Trigger: "cron", Schedule: fmt.Sprintf("%d * * * *", (now.Minute()+30)%60), Exec: "true"},
+		cooldown("never", "1h"),
+	}
+	ep := &orderFiredSearches{Fake: events.NewFake()}
+	// watch has run up to the first event and owes the one after it.
+	ep.Record(events.Event{Type: events.BeadCreated, Actor: "test"})
+	watched := pastRun("watch", 25*time.Minute)
+	watched.Labels = append(watched.Labels, "order:watch", "seq:1")
+	m, store := newRankingDispatcher(t, aa, ep,
+		pastRun("short", 10*time.Minute),
+		pastRun("middle", 25*time.Minute),
+		watched,
+		pastRun("long", 90*time.Minute),
+		pastRun("hourly", 3*time.Hour),
+	)
+	ep.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+
+	for pass, want := range []string{"never", "hourly", "long", "watch", "middle", "short"} {
+		if got := firedOnPass(t, m, store, aa, now); !slices.Equal(got, []string{want}) {
+			t.Fatalf("pass %d started %v, want [%s]", pass+1, got, want)
+		}
+	}
+	if slices.Contains(ep.subjects, "idle-watch") {
+		t.Errorf("ranking searched the event log for an event order's last run: %v", ep.subjects)
+	}
+}
+
+// Orders that are due again on every pass must not keep a long-interval order
+// out: it waits for each of them once.
+func TestDispatchBudgetReachesALongIntervalOrderBesideShortOnes(t *testing.T) {
+	aa := []orders.Order{
+		{Name: "busy-a", Trigger: "cooldown", Interval: "1m", Exec: "true"},
+		{Name: "busy-b", Trigger: "cooldown", Interval: "1m", Exec: "true"},
+		{Name: "slow", Trigger: "cooldown", Interval: "6h", Exec: "true"},
+	}
+	m, store := newRankingDispatcher(t, aa, nil,
+		pastRun("busy-a", time.Hour),
+		pastRun("busy-b", time.Hour),
+		pastRun("slow", 6*time.Hour+time.Minute),
+	)
+
+	start := time.Now()
+	for pass, want := range []string{"busy-a", "busy-b", "slow"} {
+		now := start.Add(time.Duration(pass) * 5 * time.Minute)
+		if got := firedOnPass(t, m, store, aa, now); !slices.Equal(got, []string{want}) {
+			t.Fatalf("pass %d started %v, want [%s]", pass+1, got, want)
+		}
 	}
 }

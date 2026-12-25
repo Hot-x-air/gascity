@@ -205,11 +205,12 @@ Notes per trigger:
 Cooldown, cron, and event orders share a dispatch budget:
 `orders.max_dispatches_per_tick` (default 4) orders start per pass, and passes
 are paced by `daemon.patrol_interval` (default `30s`). The places go to the
-orders most overdue as a share of their interval; an event order, which has
-none, is ranked as if it had a five-minute one. When all nine such orders are
-equally overdue, they take three passes to come all the way round, so
-with every order due together a `30s` cooldown beside eight others fires only
-about every `ceil(9 / 4) × 30s = 1m30s` — an estimate of budget pressure, not
+orders longest past due (time since the last run, less the interval); an event
+order, which has no interval, is ranked as if it had a five-minute one. So a due
+order waits for each other order at most once: nine such orders all take three
+passes to come all the way round, and with every order due together a `30s`
+cooldown beside eight others fires only about every `ceil(9 / 4) × 30s = 1m30s`
+— an estimate of budget pressure, not
 an exact cadence: the next pass is paced from the end of the previous one, so
 slow passes stretch it further. Orders that are not due spend no budget, so
 quieter neighbours let it fire sooner. `gc doctor`'s `order-dispatch-floor`
