@@ -847,7 +847,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 		if verdict.State == workflowInputPurged {
 			return failPurgedWorkflow(ctx, route.class, verdict.RootID)
 		}
-		return skipDoneWorkflow(route.class, verdict.RootID)
+		return skipDoneWorkflow(ctx, route.class, verdict.RootID)
 	}
 
 	// A stale-lease reclaim of a binding-resident bead belongs to the binding.

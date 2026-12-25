@@ -13083,7 +13083,7 @@ func TestRepairControlDispatcherRoutesCountsSuppressedRowsPerScope(t *testing.T)
 	work := []beads.Bead{newControl("control-1"), newControl("control-2")}
 	store := beads.NewMemStore()
 
-	gaps := repairControlDispatcherRoutesForStoreScope(
+	gaps, _ := repairControlDispatcherRoutesForStoreScope(
 		t.Name(),
 		cfg,
 		work,
@@ -13126,7 +13126,7 @@ func TestRepairControlDispatcherRoutesReportsNoScopeGapWhenDispatcherIsConfigure
 		},
 	}}
 
-	gaps := repairControlDispatcherRoutesForStoreScope(
+	gaps, _ := repairControlDispatcherRoutesForStoreScope(
 		t.Name(), cfg, work, []beads.Store{beads.NewMemStore()}, []string{"rig:fixture"}, io.Discard,
 	)
 

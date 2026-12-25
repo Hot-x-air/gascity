@@ -2,6 +2,7 @@ package executionevent
 
 import (
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -24,8 +25,16 @@ type sweepCountingGraphStore struct {
 	changeLists  int
 	changedAfter time.Time
 	changeErr    error
-	// stepErr fails the per-root step listings.
+	// stepErr fails the per-root step listings, setErr the metadata writes.
 	stepErr error
+	setErr  error
+}
+
+func (s *sweepCountingGraphStore) SetMetadata(id, key, value string) error {
+	if s.setErr != nil {
+		return s.setErr
+	}
+	return s.Store.SetMetadata(id, key, value)
 }
 
 func (s *sweepCountingGraphStore) List(query beads.ListQuery) ([]beads.Bead, error) {
@@ -142,7 +151,7 @@ func TestCompletionBackstopStampsOnlyVerifiedConvergenceThenSkips(t *testing.T) 
 	}
 
 	stepListsBefore := store.stepLists
-	third := &CompletionBackstop{}
+	third := &CompletionBackstop{Windows: maps.Clone(second.Windows)}
 	r3 := third.Pass(journal, stores, "execution-reconcile")
 	if !r3.SweepComplete || r3.Emitted != 0 || r3.RootsSkippedConverged != 3 {
 		t.Fatalf("third sweep = %+v, want 3 stamped roots skipped", r3)
@@ -185,8 +194,9 @@ func TestCompletionBackstopRevisitsStampedRootWithChangedStep(t *testing.T) {
 	journal := events.NewFake()
 	stores := []beads.GraphStore{{Store: backing}}
 
+	seed := &CompletionBackstop{}
 	for range 2 {
-		(&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile")
+		seed.Pass(journal, stores, "execution-reconcile")
 	}
 	root, err := backing.Get(rootIDs[0])
 	if err != nil || root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey] == "" {
@@ -208,7 +218,7 @@ func TestCompletionBackstopRevisitsStampedRootWithChangedStep(t *testing.T) {
 
 	// The first sweep of a new controller revisits, emits the owed fact, and
 	// CLEARS the stamp.
-	startup := &CompletionBackstop{}
+	startup := &CompletionBackstop{Windows: maps.Clone(seed.Windows)}
 	if r := startup.Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || r.RootsSkippedConverged != 0 {
 		t.Fatalf("startup sweep = %+v, want the owed fact emitted", r)
 	}
@@ -230,8 +240,9 @@ func TestCompletionBackstopRevisitsStampedRootWithChangedStep(t *testing.T) {
 func TestCompletionBackstopFirstSweepAfterRestartReadsOnlyLostCompletions(t *testing.T) {
 	backing, rootIDs, stepIDs := closedCompletionCorpus(t, 20)
 	journal := events.NewFake()
+	seed := &CompletionBackstop{}
 	for range 2 {
-		(&CompletionBackstop{}).Pass(journal, []beads.GraphStore{{Store: backing}}, "execution-reconcile")
+		seed.Pass(journal, []beads.GraphStore{{Store: backing}}, "execution-reconcile")
 	}
 	open, closed := "open", "closed"
 	if err := backing.Update(stepIDs[3], beads.UpdateOpts{Status: &open}); err != nil {
@@ -252,7 +263,7 @@ func TestCompletionBackstopFirstSweepAfterRestartReadsOnlyLostCompletions(t *tes
 
 	store := &sweepCountingGraphStore{Store: backing}
 	stores := []beads.GraphStore{{Store: store}}
-	backstop := &CompletionBackstop{BootAt: time.Now()}
+	backstop := &CompletionBackstop{Windows: maps.Clone(seed.Windows)}
 	r := backstop.Pass(journal, stores, "execution-reconcile")
 	if !r.SweepComplete || r.Emitted != 2 || r.RootsVisited != 2 || r.RootsSkippedConverged != 18 {
 		t.Fatalf("first sweep = %+v, want both lost completions recorded and 18 finished roots skipped", r)
@@ -265,70 +276,114 @@ func TestCompletionBackstopFirstSweepAfterRestartReadsOnlyLostCompletions(t *tes
 
 // TestCompletionBackstopKeepsWindowWhenChangedStepsCannotBeListed: a store that
 // cannot answer for its changed steps is reported, does not stop the unstamped
-// walk, and is asked for the same window again by the next sweep. So is one that
-// names a changed step and then cannot list the steps of its root.
+// walk, and keeps its window. A changed root whose steps cannot be listed loses
+// its stamp, so the window may move and the root is still visited; the window
+// stays when the stamp cannot be removed either.
 func TestCompletionBackstopKeepsWindowWhenChangedStepsCannotBeListed(t *testing.T) {
-	backing, _, stepIDs := closedCompletionCorpus(t, 2)
+	backing, rootIDs, stepIDs := closedCompletionCorpus(t, 2)
 	journal := events.NewFake()
+	seed := &CompletionBackstop{}
 	for range 2 {
-		(&CompletionBackstop{}).Pass(journal, []beads.GraphStore{{Store: backing}}, "execution-reconcile")
+		seed.Pass(journal, []beads.GraphStore{{Store: backing}}, "execution-reconcile")
 	}
 	if err := backing.SetMetadata(stepIDs[0], beadmeta.SessionIDMetadataKey, "gcs-second-try"); err != nil {
 		t.Fatal(err)
 	}
 	store := &sweepCountingGraphStore{Store: backing, changeErr: errors.New("store busy")}
 	stores := []beads.GraphStore{{Store: store}}
-	backstop := &CompletionBackstop{BootAt: time.Now()}
-	if r := backstop.Pass(journal, stores, "execution-reconcile"); !r.SweepComplete || r.Emitted != 0 || len(r.ListErrors) != 1 {
-		t.Fatalf("sweep over a busy store = %+v, want it complete with 1 list error", r)
+	backstop := &CompletionBackstop{Windows: maps.Clone(seed.Windows)}
+	if r := backstop.Pass(journal, stores, "execution-reconcile"); !r.SweepComplete || r.Emitted != 0 || len(r.ListErrors) != 1 || r.WindowsMoved {
+		t.Fatalf("sweep over a busy store = %+v, want it complete with 1 list error and no window moved", r)
 	}
 	first := store.changedAfter
 	store.changeErr = nil
-	store.stepErr = errors.New("store busy")
-	if r := backstop.Pass(journal, stores, "execution-reconcile"); !r.SweepComplete || r.Emitted != 0 || r.RootsVisited != 1 {
-		t.Fatalf("sweep that cannot list the changed root's steps = %+v, want it complete with nothing emitted", r)
+	store.stepErr, store.setErr = errors.New("store busy"), errors.New("store busy")
+	if r := backstop.Pass(journal, stores, "execution-reconcile"); r.RootsVisited != 1 || r.WindowsMoved {
+		t.Fatalf("sweep that can neither read nor unstamp the changed root = %+v, want no window moved", r)
 	}
-	store.stepErr = nil
-	if r := backstop.Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || len(r.ListErrors) != 0 {
-		t.Fatalf("next sweep = %+v, want the owed fact emitted", r)
+	store.setErr = nil
+	if r := backstop.Pass(journal, stores, "execution-reconcile"); r.RootsVisited != 1 || !r.WindowsMoved {
+		t.Fatalf("sweep that cannot list the changed root's steps = %+v, want the window moved", r)
 	}
 	if !store.changedAfter.Equal(first) {
-		t.Fatalf("next sweep listed changes after %s, want the unread window from %s", store.changedAfter, first)
+		t.Fatalf("the unread window was not asked for again: after %s, want %s", store.changedAfter, first)
 	}
-	backstop.Pass(journal, stores, "execution-reconcile")
-	if !store.changedAfter.After(first) {
-		t.Fatalf("a sweep after a complete one still lists changes after %s", store.changedAfter)
-	}
-}
-
-// TestCompletionBackstopWindowIgnoresFactsOfThisBoot: facts this process
-// recorded before its first sweep say nothing about when the previous
-// controller stopped, so they must not shorten the window.
-func TestCompletionBackstopWindowIgnoresFactsOfThisBoot(t *testing.T) {
-	boot := time.Now()
-	last := boot.Add(-9 * time.Hour)
-	b := &CompletionBackstop{BootAt: boot}
-	b.index.bootAt = boot
-	b.index.mergeFromJournal([]events.Event{
-		{Seq: 1, Type: events.ExecutionStepCompleted, Subject: "a", Ts: last},
-		{Seq: 2, Type: events.ExecutionStepCompleted, Subject: "b", Ts: boot.Add(time.Second)},
-	}, false, true)
-	if got, want := b.windowStart(), last.Add(-completionChangeLookback); !got.Equal(want) {
-		t.Fatalf("window starts at %s, want %s", got, want)
+	assertNotStamped(t, backing, rootIDs[0], "a sweep that could not read a changed root")
+	store.stepErr = nil
+	if r := backstop.Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || r.RootsVisited != 1 {
+		t.Fatalf("next sweep = %+v, want the owed fact emitted", r)
 	}
 }
 
-// TestCompletionBackstopClearsStampWhenStampedRootReopens: the converged stamp's
-// SOLE purpose is to let sweeps SKIP a root, so a stale stamp on a root that has
-// REOPENED silently voids the backstop's recovery guarantee for it — a later
-// dropped step-completion fact under that reopened root would never be
-// re-emitted. A root can converge (closed + every fact journal-confirmed), get
-// stamped, and then reopen (root.Status → open) while every step row stays
-// closed (workflow re-drive/retry). Neither the stamp branch (needs !stamped)
-// nor the OLD clear branch (no root.Status term) fired for that shape, and the
-// cadence filter skipped the still-stamped root outright — so the stamp survived
-// for the rest of the process lifetime AND across reboots. Both the cadence
-// sweep and the startup sweep must revisit the reopened root and clear its stamp.
+// TestCompletionBackstopWindowsArePerStore: a store that a sweep did not read,
+// because it was suspended or dark, is asked from where it was last read, and
+// does not make the other stores be read again.
+func TestCompletionBackstopWindowsArePerStore(t *testing.T) {
+	city, _, _ := closedCompletionCorpus(t, 2)
+	rig, _, rigSteps := closedCompletionCorpus(t, 2)
+	journal := events.NewFake()
+	cityStore := &sweepCountingGraphStore{Store: city}
+	rigStore := &sweepCountingGraphStore{Store: rig}
+	both := []beads.GraphStore{{Store: cityStore}, {Store: rigStore}}
+	backstop := &CompletionBackstop{StoreNames: []string{"city", "rig:a"}}
+	for range 2 {
+		backstop.Pass(journal, both, "execution-reconcile")
+	}
+	rigWindow := backstop.Windows["rig:a"]
+	if rigWindow.IsZero() {
+		t.Fatalf("windows = %v, want one for rig:a", backstop.Windows)
+	}
+	if err := rig.SetMetadata(rigSteps[0], beadmeta.SessionIDMetadataKey, "gcs-second-try"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Suspended: the rig is not in the fan.
+	backstop.StoreNames = []string{"city"}
+	backstop.Pass(journal, both[:1], "execution-reconcile")
+	// Dark: it is in the fan and cannot be listed.
+	backstop.StoreNames = []string{"city", "rig:a"}
+	rigStore.changeErr = errors.New("store dark")
+	cityStore.stepLists = 0
+	backstop.Pass(journal, both, "execution-reconcile")
+	if !backstop.Windows["rig:a"].Equal(rigWindow) {
+		t.Fatalf("rig window moved to %s while the rig was not read, want %s", backstop.Windows["rig:a"], rigWindow)
+	}
+	if cityStore.stepLists != 0 {
+		t.Fatalf("the city store made %d step listing(s) for a dark rig, want 0", cityStore.stepLists)
+	}
+
+	rigStore.changeErr = nil
+	if r := backstop.Pass(journal, both, "execution-reconcile"); r.Emitted != 1 || !rigStore.changedAfter.Equal(rigWindow) {
+		t.Fatalf("sweep after the rig came back = %+v listing changes after %s, want 1 fact from %s", r, rigStore.changedAfter, rigWindow)
+	}
+}
+
+// TestCompletionBackstopCutOffSweepKeepsWindow: a controller that stops partway
+// through a store leaves that store's window where it was, so the next one asks
+// for the same changes however many restarts lie between.
+func TestCompletionBackstopCutOffSweepKeepsWindow(t *testing.T) {
+	backing, _, stepIDs := closedCompletionCorpus(t, 2)
+	journal := events.NewFake()
+	stores := []beads.GraphStore{{Store: backing}}
+	seed := &CompletionBackstop{}
+	for range 2 {
+		seed.Pass(journal, stores, "execution-reconcile")
+	}
+	for _, id := range stepIDs {
+		if err := backing.SetMetadata(id, beadmeta.SessionIDMetadataKey, "gcs-second-try"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cut := &CompletionBackstop{ChunkSize: 1, Windows: maps.Clone(seed.Windows)}
+	if r := cut.Pass(journal, stores, "execution-reconcile"); r.SweepComplete || r.WindowsMoved || r.Emitted != 1 {
+		t.Fatalf("first chunk = %+v, want one fact and no window moved", r)
+	}
+	next := &CompletionBackstop{Windows: maps.Clone(cut.Windows)}
+	if r := next.Pass(journal, stores, "execution-reconcile"); r.Emitted != 1 || !r.WindowsMoved {
+		t.Fatalf("sweep of the next controller = %+v, want the other fact and the window moved", r)
+	}
+}
+
 func TestCompletionBackstopClearsStampWhenStampedRootReopens(t *testing.T) {
 	// seedReopenedStampedRoot returns a store whose single root has been stamped
 	// converged and then reopened with every step row still closed. It returns
@@ -374,7 +429,7 @@ func TestCompletionBackstopClearsStampWhenStampedRootReopens(t *testing.T) {
 	t.Run("startup sweep heals a reopened stamped root", func(t *testing.T) {
 		backing, journal, rootID := seedReopenedStampedRoot(t)
 		stores := []beads.GraphStore{{Store: backing}}
-		r := (&CompletionBackstop{BootAt: time.Now()}).Pass(journal, stores, "execution-reconcile")
+		r := (&CompletionBackstop{}).Pass(journal, stores, "execution-reconcile")
 		if r.Emitted != 0 {
 			t.Fatalf("startup sweep = %+v, want no re-emit (facts already confirmed)", r)
 		}

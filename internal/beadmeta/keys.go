@@ -609,7 +609,17 @@ const (
 
 	// MergeStrategyMetadataKey records the merge strategy chosen for a slung bead.
 	MergeStrategyMetadataKey = "merge_strategy"
+
+	// StageMetadataKey records how far a work bead's delivery has come. Pack
+	// formulas write it; StageBuilt is the one value the core reads.
+	StageMetadataKey = "stage"
 )
+
+// StageBuilt is the StageMetadataKey value of a work bead whose build is handed
+// off and waits for someone else to deliver it. Its builder released it with no
+// route on purpose, so route recovery must not return it to the builder pool.
+// An explicit route (a sling, for a fix round) still applies.
+const StageBuilt = "built"
 
 // Accepted MergeStrategyMetadataKey values. They are part of the bead-metadata
 // contract shared by `gc sling`, the HTTP sling endpoint, rig config, and the

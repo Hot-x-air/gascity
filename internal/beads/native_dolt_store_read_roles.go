@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -901,6 +902,7 @@ func nativeReadyRequestFromReadyQuery(q ReadyQuery) issueops.ReadyRequest {
 	if len(q.MetadataEquals) > 0 {
 		req.MetadataFields = maps.Clone(q.MetadataEquals)
 	}
+	req.ExcludeLabels = slices.Clone(q.ExcludeLabels)
 	return req
 }
 
