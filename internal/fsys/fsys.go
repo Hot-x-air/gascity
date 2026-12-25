@@ -7,7 +7,10 @@
 package fsys
 
 import (
+	"errors"
 	"os"
+	"runtime"
+	"syscall"
 )
 
 // FS abstracts the filesystem operations used by CLI commands. Implementations
@@ -46,6 +49,18 @@ type FS interface {
 
 	// Chmod changes the mode of an existing file or directory.
 	Chmod(name string, mode os.FileMode) error
+}
+
+// Syncer is implemented by file systems that can force written data to stable
+// storage. It is separate from [FS] so existing implementations stay valid;
+// [WriteFileAtomicDurable] needs it.
+type Syncer interface {
+	// SyncFile flushes the named file's data and metadata to stable storage.
+	SyncFile(name string) error
+
+	// SyncDir flushes the named directory's entries (a rename or create in
+	// it) to stable storage.
+	SyncDir(name string) error
 }
 
 // OSFS implements [FS] by delegating to the os package.
@@ -104,4 +119,35 @@ func (OSFS) Remove(name string) error {
 // Chmod delegates to [os.Chmod].
 func (OSFS) Chmod(name string, mode os.FileMode) error {
 	return os.Chmod(name, mode)
+}
+
+// SyncFile fsyncs the named file.
+func (OSFS) SyncFile(name string) error {
+	file, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+// SyncDir fsyncs the named directory. Windows has no directory sync (NTFS
+// journals the rename), and a file system that does not support it (EINVAL,
+// ENOTSUP) has nothing to flush, so those report success.
+func (OSFS) SyncDir(name string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	if err := dir.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, errors.ErrUnsupported) {
+		_ = dir.Close()
+		return err
+	}
+	return dir.Close()
 }

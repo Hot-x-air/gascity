@@ -38,11 +38,13 @@ func carriedPoolRoute(b beads.Bead) string {
 	// the activation and put the fence back. The same holds for any bead Ready
 	// would never surface: it is not pool work, whatever gc.run_target says.
 	// A bead on a dispatch hold is parked rather than lost: its next actor is
-	// not the pool, so its empty gc.routed_to is deliberate too.
+	// not the pool, so its empty gc.routed_to is deliberate too. So is that of a
+	// bead at stage built, which waits for someone else to deliver it.
 	if strings.TrimSpace(b.Metadata[beadmeta.InstantiatingMetadataKey]) != "" ||
 		strings.TrimSpace(b.Metadata[beadmeta.DeferredRoutedToMetadataKey]) != "" ||
 		beads.IsReadyExcludedBead(b) ||
-		beadmeta.HasDispatchHold(b.Labels) {
+		beadmeta.HasDispatchHold(b.Labels) ||
+		strings.TrimSpace(b.Metadata[beadmeta.StageMetadataKey]) == beadmeta.StageBuilt {
 		return ""
 	}
 	// Legacy pre-ga-eld2x workflow root: gc.run_target is the root's pool route

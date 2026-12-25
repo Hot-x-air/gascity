@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -481,6 +482,10 @@ type BdStore struct {
 	idPrefix    string          // bead ID prefix owned by this store, without trailing "-"
 
 	listSkipLabelsEnabled bool // whether bd list may receive --skip-labels
+
+	// listIDPushdownOff latches once bd list refuses --id (a bd older than
+	// the flag), so later ID-set reads skip the refused attempt.
+	listIDPushdownOff atomic.Bool
 
 	// relocatedClasses names the coordination classes this ledger does not
 	// serve. Empty on every city that keeps all classes on one store, which is
@@ -3187,6 +3192,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if !serverQuery.CreatedBefore.IsZero() {
 		args = append(args, "--created-before", serverQuery.CreatedBefore.Format(time.RFC3339Nano))
 	}
+	if !serverQuery.UpdatedAfter.IsZero() {
+		args = append(args, "--updated-after", serverQuery.UpdatedAfter.UTC().Format(time.RFC3339))
+	}
 	args = append(args, "--include-infra", "--include-gates")
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
@@ -3210,7 +3218,7 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		args = append(args, "--skip-labels")
 	}
 
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.runBDListWithIDs(args, serverQuery.IDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bd list: %w", err)
 	}
@@ -3254,7 +3262,7 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.Sort == SortCreatedAsc || clientFilteredAssignees {
 		return true
 	}
-	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
+	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() || !serverQuery.UpdatedAfter.IsZero() {
 		return true
 	}
 	// bd list exposes no compound (created_at, id) seek flag; the boundary is
@@ -3264,9 +3272,9 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// IDs is exact only Go-side (see ListQuery.Matches): --id is pushed only
+	// when bd accepts it and the set fits (runBDListWithIDs), so a bd-side
+	// limit could truncate before the matching IDs are even fetched.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -3355,6 +3363,14 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	// A single ID narrows the read too, as --id does for the bd list leg.
+	if idClause, ok := bdQueryIDClause(serverQuery.IDs); ok {
+		clauses = append(clauses, idClause)
+	}
+	// So does the updated-after bound; applyListQuery is exact.
+	if !serverQuery.UpdatedAfter.IsZero() {
+		clauses = append(clauses, `updated>"`+serverQuery.UpdatedAfter.UTC().Format(time.RFC3339)+`"`)
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
@@ -3469,6 +3485,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 	return query.Sort == SortDefault &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
+		query.UpdatedAfter.IsZero() &&
 		len(query.Metadata) == 0 &&
 		len(query.IDs) == 0 &&
 		query.SeekAfter == nil
@@ -3972,6 +3989,9 @@ func bdReadyArgs(q ReadyQuery, includeEphemeral bool) []string {
 	}
 	if q.Assignee != "" {
 		args = append(args, "--assignee", q.Assignee)
+	}
+	for _, label := range q.ExcludeLabels {
+		args = append(args, "--exclude-label", label)
 	}
 	args = append(args, "--limit", "0")
 	return args

@@ -764,6 +764,9 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 	}
 	if isGraph {
 		formulaVars = graphInv.Vars
+		if graphInv.MintedInputConvoy {
+			deps.freshInputConvoy = graphInv.InputConvoy
+		}
 		result.Deprecations = append(result.Deprecations, graphInv.Deprecations...)
 		if err := validateSlingFormulaRuntimeVars(context.Background(), formulaName, searchPaths, molecule.Options{
 			Title: opts.Title,
@@ -2152,7 +2155,7 @@ func checkLegacySourceWorkflowConflict(deps SlingDeps, beadID, formulaName strin
 	// withSourceWorkflowLaunchLock gates on `if !force` the same way.
 	var convoyRoots []beads.Bead
 	if !force {
-		convoyRoots, err = liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, beadID, formulaName)
+		convoyRoots, err = liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, beadID, formulaName, deps.freshInputConvoy)
 		if err != nil {
 			return fmt.Errorf("list convoy-tracked live workflows for %s: %w", beadID, err)
 		}

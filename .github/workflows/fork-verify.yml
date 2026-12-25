@@ -35,6 +35,8 @@ jobs:
           dolt-version: ${{ env.DOLT_VERSION }}
           bd-version: ${{ env.BD_VERSION }}
           install-claude-cli: "false"
+      - name: CI route — the hook switches and the nogo job (gc-snsf.133)
+        run: bash scripts/test-ci-route.sh
       - name: Build (compiles the whole tree — catches compile errors the macOS ICU break hides)
         run: go build ./...
       - name: Vet changed package
@@ -49,3 +51,27 @@ jobs:
         run: go test ./internal/orders/ -run 'TestParseScope|TestValidateRejectsUnknownScope|TestValidateAcceptsCityAndRigScope|TestParseEnv' -count=1 -v
       - name: Unit tests — scale from zero (#2819)
         run: go test ./cmd/gc/ -run 'TestBuildDesiredState_ScaleFromZero' -count=1 -v
+
+  # The CI route for a commit made with GC_PRECOMMIT_LINT=ci (gascity-city
+  # gc-snsf.133): the same nogo lint and vet, over the packages this branch
+  # changes, one local action at a time.
+  nogo:
+    if: ${{ github.repository != 'gastownhall/gascity' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      # No shared cache: a fork's own CI must not read it (TESTING.md).
+      - uses: ./.github/actions/setup-bazel
+      - uses: ./.github/actions/llvm-archive-cache
+      - name: nogo over the changed packages
+        run: |
+          git fetch --no-tags --filter=blob:none origin refs/heads/live
+          # Assigned on its own line, so a failed merge base fails the step.
+          base="$(git merge-base FETCH_HEAD HEAD)"
+          make lint-changed LINT_CHANGED_SCOPE=tracked LINT_CHANGED_REF="$base" \
+            NOGO_BUILD_FLAGS="--keep_going --output_groups=nogo_fix --local_resources=cpu=1"

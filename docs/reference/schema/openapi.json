@@ -7979,6 +7979,9 @@
           "ref": {
             "type": "string"
           },
+          "source_status": {
+            "type": "string"
+          },
           "status": {
             "type": "string"
           },
