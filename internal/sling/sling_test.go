@@ -3484,6 +3484,46 @@ func TestSlingAttachGraphFormulaEmitsCurrentExecutionFacts(t *testing.T) {
 	}
 }
 
+// noRootListStore fails the listing by gc.root_bead_id, which has no index.
+type noRootListStore struct{ beads.Store }
+
+func (s noRootListStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if _, byRoot := filters[beadmeta.RootBeadIDMetadataKey]; byRoot {
+		return nil, errors.New("listed by root")
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// TestInstantiateGraphFormulaDefinesStepsFromTheCreatedIDs pins gc-ib08fr: a
+// launch hands the beads it created to the projection, which then needs no
+// listing by root.
+func TestInstantiateGraphFormulaDefinesStepsFromTheCreatedIDs(t *testing.T) {
+	formulaDir := t.TempDir()
+	writeGraphV2ConvoyFormula(t, formulaDir)
+	deps := testDeps(graphV2SlingTestConfig(t, formulaDir), runtime.NewFake(), newFakeRunner().run)
+	deps = withStore(deps, noRootListStore{beads.NewMemStore()})
+	recorder := events.NewFake()
+	deps.Events = recorder
+	convoy, err := deps.Store.Create(beads.Bead{Title: "input", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := InstantiateSlingFormula(context.Background(), "graph-work", []string{formulaDir}, molecule.Options{Vars: map[string]string{"convoy_id": convoy.ID}}, "", "", "", config.Agent{Name: "worker"}, deps); err != nil {
+		t.Fatalf("InstantiateSlingFormula: %v", err)
+	}
+
+	defined := 0
+	for _, event := range recorder.Events {
+		if event.Type == events.ExecutionStepDefined {
+			defined++
+		}
+	}
+	if defined != 2 {
+		t.Fatalf("step definitions = %d in %#v, want 2", defined, recorder.Events)
+	}
+}
+
 func TestInstantiateGraphFormulaPreservesMaterializationWhenProjectionFails(t *testing.T) {
 	formulaDir := t.TempDir()
 	writeGraphV2ConvoyFormula(t, formulaDir)
@@ -3500,7 +3540,7 @@ func TestInstantiateGraphFormulaPreservesMaterializationWhenProjectionFails(t *t
 	}
 	var traces []string
 	deps.Tracer = func(format string, args ...any) { traces = append(traces, fmt.Sprintf(format, args...)) }
-	emitCurrentExecutionFacts(deps, beadstest.Graph(&getErrStore{Store: store, err: fmt.Errorf("projection store unavailable")}), result.RootID, "worker", "graph-work")
+	emitCurrentExecutionFacts(deps, beadstest.Graph(&getErrStore{Store: store, err: fmt.Errorf("projection store unavailable")}), result, "worker", "graph-work")
 	if !slices.ContainsFunc(traces, func(trace string) bool { return strings.Contains(trace, "execution snapshot projection failed") }) {
 		t.Fatalf("traces = %#v, want projection failure", traces)
 	}

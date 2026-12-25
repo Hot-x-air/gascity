@@ -743,12 +743,13 @@ func filterReadyByWorkOutcomeFetchBlockers(ctx context.Context, reader issueops.
 // Everything else stays Go-side, and each has a reason the role's own contract
 // supplies:
 //
-//   - STATUS "open" and the not-closed default, because the request has no
-//     ExcludeStatus and gc's "open" is every bd status but closed and
+//   - STATUS "open", because gc's "open" is every bd status but closed and
 //     in_progress. "in_progress" and "closed" are exact: mapBdStatus maps them
 //     one-to-one, and AllFlag keeps the pinned-flag default lifted under a
 //     named status. See nativeListReadRequest. The exception is a Live
 //     "open", which travels as bd's raw "open" (nativeListPushesRawOpen).
+//   - The not-closed default, except for a lookup that only metadata narrows,
+//     which also sends ExcludeStatus "closed" (nativeListExcludesClosed).
 //   - TYPE outside the store's pushable set (nativeListPushableTypesFor),
 //     because BuildListFilter VALIDATES it against the workspace vocabulary
 //     and fails a request naming an unknown one, where the raw filter answered
@@ -818,9 +819,11 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 // set and cuts the page in Go; an ID listing with no other keyed predicate
 // reads unkeyed. That is the same class of cost as the wire's own L2 (a
 // non-created display order pages to exhaustion), and it is the price of not
-// narrowing. It ends when the request can spell an ExcludeStatus, a
+// narrowing. A not-closed lookup that only metadata narrows sends
+// ExcludeStatus "closed" (nativeListExcludesClosed), which shrinks the
+// candidate set, but still sends no limit. It ends when the request can spell a
 // durable-plane selector and a non-validating type filter — the upstream ask
-// this re-point files.
+// this re-point files — and the pushdown below allows for ExcludeStatus.
 func nativeListLimitPushdown(query ListQuery) int {
 	if query.Limit <= 0 {
 		return 0

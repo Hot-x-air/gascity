@@ -369,7 +369,7 @@ func currentSteps(store beads.GraphStore, rootID string) ([]StepDefinition, erro
 
 // createdSteps is currentSteps over the beads of ids that belong to rootID.
 func createdSteps(store beads.GraphStore, rootID string, ids []string) ([]StepDefinition, error) {
-	found, err := beads.PrefetchExact(store.Store, ids)
+	found, err := beads.PrefetchExact(store, ids)
 	if err != nil {
 		return nil, fmt.Errorf("reading created steps of root %q: %w", rootID, err)
 	}
