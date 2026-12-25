@@ -116,8 +116,8 @@ const HoldClearedLabel = "hold:cleared"
 
 // HasHoldLabel reports whether labels park a bead from being served as work:
 // any hold:<value> label, canonical or not, except HoldClearedLabel
-// (gc-snsf.73). The hook, the controller's demand and wake gates and the
-// workflow input check answer with it, so they agree with the worker guard,
+// (gc-snsf.73). The hook, the controller's demand and wake gates, the
+// drain-ack's keep of a started claim and the workflow input check answer with it, so they agree with the worker guard,
 // which refuses a claim on every hold:* bead. HasDispatchHold stays the
 // narrower canonical set for decisions about routes and ownership.
 func HasHoldLabel(labels []string) bool {
