@@ -1038,6 +1038,7 @@ go_library(
         "@com_github_steveyegge_beads//journalops",
         "@in_gopkg_yaml_v3//:yaml_v3",
         "@org_golang_x_mod//semver",
+        "@org_golang_x_sync//singleflight",
         "@org_golang_x_term//:term",
     ] + select({
         "@rules_go//go/platform:aix": [
@@ -1874,6 +1875,7 @@ go_test(
         "endpoint_capacity_test.go",
         "event_authorship_test.go",
         "event_export_test.go",
+        "exclude_claimants_pour_test.go",
         "exec_carrier_ops_test.go",
         "exec_process_sweep_test.go",
         "exec_runtime_readiness_test.go",

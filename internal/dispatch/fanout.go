@@ -140,11 +140,15 @@ func processFanout(store beads.GraphStore, bead beads.Bead, opts ProcessOptions)
 		if len(existingMapping) > 0 {
 			idMapping = existingMapping
 		} else {
+			excluded, fromMembers := beadmeta.SplitExcludedClaimants(bead.Metadata)
 			// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
 			inst, err := molecule.InstantiateFragment(context.Background(), beads.GraphMolecule(store), fragment, molecule.FragmentOptions{
 				RootID:       rootID,
 				Vars:         itemVars,
 				ExternalDeps: externalDeps,
+				// The fan-out control carries the lists it was poured with.
+				ExcludeClaimants:       excluded,
+				MemberExcludeClaimants: fromMembers,
 			})
 			if err != nil {
 				if controllerSpawnBoundaryPending(store, bead.ID, err, opts) {

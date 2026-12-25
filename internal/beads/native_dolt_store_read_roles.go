@@ -79,8 +79,12 @@ import (
 // the two are separate promises: one keeps message/agent/role rows, the other
 // keeps the plane, and a future change to either upstream must not silently
 // take the other with it.
+//
+// SkipCounts is set because Bead carries no dependency or comment counts, and
+// computing them costs a join per count on every listing.
 func nativeListReadRequest() issueops.ListRequest {
 	return issueops.ListRequest{
+		SkipCounts:       true,
 		AllFlag:          true,
 		IncludeTemplates: true,
 		IncludeGates:     true,
@@ -909,6 +913,8 @@ func nativeReadyRequestFromReadyQuery(q ReadyQuery) issueops.ReadyRequest {
 		req.MetadataFields = maps.Clone(q.MetadataEquals)
 	}
 	req.ExcludeLabels = slices.Clone(q.ExcludeLabels)
+	req.HasMetadataKey = q.HasMetadataKey
+	req.Brief = q.Brief
 	return req
 }
 
