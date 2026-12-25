@@ -237,13 +237,21 @@ type ReadyQuery struct {
 	// ExcludeLabels leaves out beads that carry any of these labels, as `bd
 	// ready --exclude-label` does. It is advisory on the same terms.
 	ExcludeLabels []string
+	// HasMetadataKey keeps beads whose metadata carries this key, as `bd ready
+	// --has-metadata-key` does. It is advisory on the same terms.
+	HasMetadataKey string
+	// Brief lets a store leave the free-form text (description, notes and the
+	// like) out of each row, as `bd ready --brief` does, for a caller that
+	// reads none of it. A store may return whole rows.
+	Brief bool
 }
 
 // IsZero reports whether q selects nothing beyond Ready's historical default:
 // every open, unblocked, main-tier bead.
 func (q ReadyQuery) IsZero() bool {
 	return q.Assignee == "" && q.Limit == 0 && q.TierMode == TierIssues &&
-		!q.Unassigned && len(q.MetadataEquals) == 0 && len(q.ExcludeLabels) == 0
+		!q.Unassigned && len(q.MetadataEquals) == 0 && len(q.ExcludeLabels) == 0 &&
+		q.HasMetadataKey == "" && !q.Brief
 }
 
 func readyQueryFromArgs(queries []ReadyQuery) ReadyQuery {

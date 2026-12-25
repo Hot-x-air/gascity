@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/usage"
@@ -400,6 +401,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase reap_stale_session_beads",
 				"controller.tick.phase reap_closed_bead_worktrees",
 				"controller.tick.phase finalize_drain_ack_stop_pending",
+				"controller.tick.phase honor_drain_acks",
 				"demand_snapshot.load load_demand_snapshot",
 				"session_snapshot.load load_session_snapshot.after_demand",
 				"desired_state.build refresh_desired_state.before_sync",
@@ -422,6 +424,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 				"controller.tick.phase bead_reconcile.nudge_stalled_pool_claims",
 				"controller.tick.phase bead_reconcile_tick",
+				"controller.tick.phase honor_drain_acks",
 				"controller.tick.phase reconcile_execution_completions",
 				"controller.tick.phase wisp_gc",
 				"controller.tick.phase workspace_service_tick",
@@ -461,6 +464,8 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
+				"List status=open type=session label= metadata= include_closed=false live=false",
+				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 				"List status= type=spec label= metadata= include_closed=true live=true",
 				"List status= type= label= metadata=gc.kind include_closed=true live=true",
 				"List status=closed type=molecule label= metadata= include_closed=false live=false",
@@ -497,6 +502,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase sweep_process_table_orphans",
 				"controller.tick.phase reap_stale_session_beads",
 				"controller.tick.phase finalize_drain_ack_stop_pending",
+				"controller.tick.phase honor_drain_acks",
 				"demand_snapshot.load load_demand_snapshot",
 				"session_snapshot.load load_session_snapshot.after_demand",
 				"desired_state.build refresh_desired_state.before_sync",
@@ -517,6 +523,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 				"controller.tick.phase bead_reconcile.nudge_stalled_pool_claims",
 				"controller.tick.phase bead_reconcile_tick",
+				"controller.tick.phase honor_drain_acks",
 				"controller.tick.phase reconcile_execution_completions",
 				"controller.tick.phase workspace_service_tick",
 				"controller.tick.phase process_convergence_requests",
@@ -552,6 +559,8 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
+				"List status=open type=session label= metadata= include_closed=false live=false",
+				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 			},
 		},
 	} {
@@ -593,12 +602,14 @@ func TestCityRuntimeTickLegacyPhaseSequenceUnchanged(t *testing.T) {
 		"reap_stale_session_beads (session)",
 		"reap_closed_bead_worktrees",
 		"finalize_drain_ack_stop_pending (session)",
+		"honor_drain_acks.before_demand (session)",
 		"demand_desired_state_and_sync (session)",
 		"reap_stale_extmsg_bindings",
 		"reap_stale_extmsg_participants",
 		"refresh_desired_state (session)",
 		"apply_soft_reload_acceptance (session)",
 		"bead_reconcile_tick (session)",
+		"honor_drain_acks.after_reconcile (session)",
 		"retire_suspended_rig_scopes",
 		"reconcile_execution_completions",
 		"wisp_gc",
@@ -938,9 +949,9 @@ func TestLegacySessionEntryGuardBlocksAndCountsUnderV2(t *testing.T) {
 		cr.stderr = &stderr
 		enterEverySite(cr)
 		enterEverySite(cr)
-		// Eight session tick phases plus the two direct entries, twice.
-		if got := cr.legacySessionEntries.Load(); got != 20 {
-			t.Errorf("legacySessionEntries = %d, want 20", got)
+		// Ten session tick phases plus the two direct entries, twice.
+		if got := cr.legacySessionEntries.Load(); got != 24 {
+			t.Errorf("legacySessionEntries = %d, want 24", got)
 		}
 		if writes := storeWrites(store.recorded()); len(writes) != 0 {
 			t.Errorf("a refused legacy session path wrote to the store: %v", writes)
@@ -1197,5 +1208,273 @@ func TestCityRuntimeCorpseCleanupSkipsReloadWhenNothingCleaned(t *testing.T) {
 				t.Fatalf("no cleanup_dead_runtime_session_corpses record in:\n\t%s", strings.Join(ops, "\n\t"))
 			}
 		})
+	}
+}
+
+// flakyLivenessProvider fails every liveness read once unreadable is set, and
+// runs what beforeNextRead holds ahead of the next one.
+type flakyLivenessProvider struct {
+	runtime.Provider
+	unreadable     *atomic.Bool
+	beforeNextRead *atomic.Pointer[func()]
+}
+
+func (p flakyLivenessProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if run := p.beforeNextRead.Swap(nil); run != nil {
+		(*run)()
+	}
+	if p.unreadable.Load() {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLiveness(p.Provider, name, processNames), nil
+}
+
+// selfAckFixture is one running pool seat with an instance token, ready to
+// ack its own drain.
+func selfAckFixture(t *testing.T) (cr *CityRuntime, store beads.Store, fake *runtime.Fake, id string, ack func()) {
+	t.Helper()
+	cr, store, fake, id = newDeadRuntimeCorpseFixture(t)
+	name := "worker-" + id
+	delete(fake.Zombies, name)
+	if err := store.SetMetadataBatch(id, map[string]string{"instance_token": "seat-token"}); err != nil {
+		t.Fatal(err)
+	}
+	ack = func() {
+		for k, v := range map[string]string{
+			"GC_INSTANCE_TOKEN":               "seat-token",
+			drainAckRequesterInstanceTokenKey: drainAckInstanceTokenDigest("seat-token"),
+			reconcilerDrainAckSourceKey:       drainAckSourceAgentValue,
+			"GC_DRAIN_ACK":                    "1",
+		} {
+			if err := fake.SetMeta(name, k, v); err != nil {
+				t.Fatalf("SetMeta(%s): %v", k, err)
+			}
+		}
+	}
+	return cr, store, fake, id, ack
+}
+
+// shortDrainAckStop shortens the stop's and the step's waits for a test, and
+// makes the stop's last act, its poke, call ended.
+func shortDrainAckStop(t *testing.T, cr *CityRuntime, wait time.Duration, ended func()) {
+	t.Helper()
+	timeout, stepWait, poke := drainAckStopConfirmDeadTimeout, drainAckStepWait, drainAckAsyncStopPokeController
+	drainAckStopConfirmDeadTimeout, drainAckStepWait = 10*time.Millisecond, wait
+	drainAckAsyncStopPokeController = func(string, reconcilekey.Key) error {
+		if ended != nil {
+			ended()
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		cr.asyncStops.wait(10 * time.Second)
+		drainAckStopConfirmDeadTimeout, drainAckStepWait, drainAckAsyncStopPokeController = timeout, stepWait, poke
+	})
+}
+
+func drainAckStepPass(ctx context.Context, cr *CityRuntime) *tickPass {
+	lastProviderName, prevPoolRunning := "fake", map[string]bool{}
+	return &tickPass{ctx: ctx, dirty: &atomic.Bool{}, lastProviderName: &lastProviderName, cityRoot: cr.cityPath, prevPoolRunning: &prevPoolRunning, trigger: "patrol", seatWork: newSeatWork(cr.workLegs()), sessionBeads: cr.loadSessionBeadSnapshot()}
+}
+
+func stopCalls(fake *runtime.Fake) int {
+	n := 0
+	for _, call := range fake.SnapshotCalls() {
+		if strings.HasPrefix(call.Method, "Stop") {
+			n++
+		}
+	}
+	return n
+}
+
+// Kills: a finished pool seat keeping its slot until a later pass
+// (gc-snsf.438.5). A seat that acked its own drain before the pass is closed
+// before the demand build, which is what creates its replacement; one that acks
+// after the pass's bead reconcile is closed by the same pass. An ack that leaves
+// something to decide is neither marked nor stopped by the step before the
+// demand build. A runtime that survived its stop or cannot be read and a stop
+// still running stay stop-pending, and a seat woken again stays awake (what the
+// rest of the pass does with them is its own).
+func TestCityRuntimeTickClosesDrainAckedSeatInTheSamePass(t *testing.T) {
+	const demand, afterReconcile = "demand_desired_state_and_sync", "honor_drain_acks.after_reconcile"
+	const closed, untouched, stopPending, woken = "closed", "untouched", "stop-pending", "woken"
+	type setup func(t *testing.T, cr *CityRuntime, store beads.Store, fake *runtime.Fake, id string)
+	row := func(key, value string) setup {
+		return func(t *testing.T, _ *CityRuntime, store beads.Store, _ *runtime.Fake, id string) {
+			if err := store.SetMetadataBatch(id, map[string]string{key: value}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	meta := func(key, value string) setup {
+		return func(t *testing.T, _ *CityRuntime, _ beads.Store, fake *runtime.Fake, id string) {
+			if err := fake.SetMeta("worker-"+id, key, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		ackBefore string // the phase the seat acks before; "" is before the pass
+		setup     setup  // runs after an ack made before the pass
+		stopEnds  func(cr *CityRuntime, store beads.Store, id string, sp flakyLivenessProvider)
+		want      string // the seat at the demand build, when acked before the pass
+	}{
+		{name: "acked before the pass", want: closed},
+		{name: "acked after the pass's bead reconcile", ackBefore: afterReconcile, want: closed},
+		{name: "runtime survives the stop", want: stopPending, setup: func(_ *testing.T, _ *CityRuntime, _ beads.Store, fake *runtime.Fake, id string) {
+			fake.StopLeavesRunning = map[string]bool{"worker-" + id: true}
+		}},
+		{name: "runtime unreadable after the stop", want: stopPending, stopEnds: func(_ *CityRuntime, _ beads.Store, _ string, sp flakyLivenessProvider) {
+			sp.unreadable.Store(true)
+		}},
+		{name: "another stop of it still running", want: stopPending, stopEnds: func(cr *CityRuntime, _ beads.Store, id string, _ flakyLivenessProvider) {
+			if done, ok := cr.asyncStops.startDrainAckStop(drainAckEscalationKeyPrefix + drainAckAsyncStopKey(id, "worker-"+id)); ok {
+				time.AfterFunc(time.Second, done)
+			}
+		}},
+		{name: "woken again during the wait", want: woken, stopEnds: func(_ *CityRuntime, store beads.Store, id string, sp flakyLivenessProvider) {
+			// The stop has not ended yet, so the next liveness read is the
+			// step's, after its wait: it has read the row by then.
+			wake := func() {
+				_ = store.SetMetadataBatch(id, map[string]string{"state": "awake", "state_reason": "creation_complete"})
+			}
+			sp.beforeNextRead.Store(&wake)
+		}},
+		{name: "holds work", want: untouched, setup: func(t *testing.T, _ *CityRuntime, store beads.Store, _ *runtime.Fake, id string) {
+			work, err := store.Create(beads.Bead{Title: "claimed step", Type: "task", Assignee: id})
+			if err != nil {
+				t.Fatalf("Create(work): %v", err)
+			}
+			status := "in_progress"
+			if err := store.Update(work.ID, beads.UpdateOpts{Status: &status}); err != nil {
+				t.Fatalf("Update(work): %v", err)
+			}
+		}},
+		{name: "ack of an earlier incarnation", want: untouched, setup: row("instance_token", "a-later-token")},
+		{name: "ack that cannot be read", want: untouched, setup: func(_ *testing.T, _ *CityRuntime, _ beads.Store, fake *runtime.Fake, id string) {
+			fake.GetMetaErrors = map[string]map[string]error{"worker-" + id: {reconcilerDrainAckSourceKey: runtime.ErrRuntimeUnavailable}}
+		}},
+		{name: "a controller's ack", want: untouched, setup: meta(reconcilerDrainAckSourceKey, "controller")},
+		{name: "an outstanding drain", want: untouched, setup: meta("GC_DRAIN", "1700000000")},
+		{name: "a restart requested of the runtime", want: untouched, setup: meta("GC_RESTART_REQUESTED", "1700000000")},
+		{name: "a restart requested of the row", want: untouched, setup: row("restart_requested", "true")},
+		{name: "a named seat", want: untouched, setup: row("configured_named_session", "true")},
+		{name: "at the min_active_sessions floor", want: untouched, setup: func(_ *testing.T, cr *CityRuntime, _ beads.Store, _ *runtime.Fake, _ string) {
+			floor := 1
+			for i := range cr.cfg.Agents {
+				cr.cfg.Agents[i].MinActiveSessions = &floor
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, store, fake, id, ack := selfAckFixture(t)
+			sp := flakyLivenessProvider{Provider: cr.sp, unreadable: &atomic.Bool{}, beforeNextRead: &atomic.Pointer[func()]{}}
+			cr.sp = sp
+			wait := 2 * time.Second
+			if tc.name == "another stop of it still running" {
+				wait = 50 * time.Millisecond
+			}
+			shortDrainAckStop(t, cr, wait, func() {
+				if tc.stopEnds != nil {
+					tc.stopEnds(cr, store, id, sp)
+				}
+			})
+
+			read := func() beads.Bead {
+				b, err := store.Get(id)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", id, err)
+				}
+				return b
+			}
+			var atDemand beads.Bead
+			stopsAtDemand := 0
+			var phases []tickPhase
+			for _, phase := range legacyTickPhases {
+				if phase.name == tc.ackBefore {
+					phases = append(phases, tickPhase{name: "test: ack", run: func(*CityRuntime, *tickPass) bool { ack(); return false }})
+				}
+				if phase.name == demand {
+					phases = append(phases, tickPhase{name: "test: look", run: func(*CityRuntime, *tickPass) bool {
+						atDemand, stopsAtDemand = read(), stopCalls(fake)
+						return false
+					}})
+				}
+				phases = append(phases, phase)
+			}
+			if tc.ackBefore == "" {
+				ack()
+			}
+			if tc.setup != nil {
+				tc.setup(t, cr, store, fake, id)
+			}
+			p := drainAckStepPass(context.Background(), cr)
+			p.seatWork, p.sessionBeads = nil, nil // the pass makes its own
+			if !cr.runTickPhases(p, phases) {
+				t.Fatal("the pass stopped early")
+			}
+
+			state, reason := atDemand.Metadata["state"], atDemand.Metadata["state_reason"]
+			isStopPending := state == string(sessionpkg.StateDraining) && reason == sessionpkg.DrainAckStopPendingReason
+			isAwake := atDemand.Status != "closed" && state == "awake" && reason == "creation_complete"
+			var ok bool
+			switch {
+			case tc.ackBefore != "":
+				ok = atDemand.Status != "closed" && read().Status == "closed"
+			case tc.want == closed:
+				ok = atDemand.Status == "closed"
+			case tc.want == stopPending:
+				ok = atDemand.Status != "closed" && isStopPending
+			case tc.want == woken:
+				ok = isAwake
+			case tc.want == untouched:
+				ok = isAwake && stopsAtDemand == 0
+			}
+			if !ok {
+				t.Fatalf("at the demand build: status %q, state %q, reason %q, %d stops; after the pass: status %q", atDemand.Status, state, reason, stopsAtDemand, read().Status)
+			}
+		})
+	}
+}
+
+// Kills: a stop that outlasts the step's wait being forgotten, so that the next
+// run of the step skips its row (gc-snsf.438.5).
+func TestHonorDrainAcksLooksAgainAtAStopThatOutlastedItsWait(t *testing.T) {
+	cr, store, _, id, ack := selfAckFixture(t)
+	shortDrainAckStop(t, cr, 50*time.Millisecond, nil)
+	key := drainAckAsyncStopKey(id, "worker-"+id)
+	slow, ok := cr.asyncStops.startDrainAckStop(drainAckEscalationKeyPrefix + key)
+	if !ok {
+		t.Fatal("could not hold a stop of the seat")
+	}
+	ack()
+	cr.tickHonorDrainAcks(drainAckStepPass(context.Background(), cr))
+	if row, err := store.Get(id); err != nil || row.Status == "closed" {
+		t.Fatalf("row closed while a stop of it ran (status %q, err %v)", row.Status, err)
+	}
+	slow()
+	cr.asyncStops.wg.Wait() // the stop the step queued has ended too
+	cr.tickHonorDrainAcks(drainAckStepPass(context.Background(), cr))
+	if row, err := store.Get(id); err != nil || row.Status != "closed" {
+		t.Fatalf("row not closed after its stop ended (status %q, err %v)", row.Status, err)
+	}
+}
+
+// Kills: the step working through acked seats after shutdown has begun.
+func TestHonorDrainAcksStopsAtShutdown(t *testing.T) {
+	cr, store, fake, id, ack := selfAckFixture(t)
+	shortDrainAckStop(t, cr, 50*time.Millisecond, nil)
+	ack()
+	p := drainAckStepPass(context.Background(), cr)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p.ctx = ctx
+	if !cr.tickHonorDrainAcks(p) {
+		t.Error("the step let the pass go on")
+	}
+	row, err := store.Get(id)
+	if err != nil || row.Metadata["state"] != "awake" || stopCalls(fake) != 0 {
+		t.Fatalf("the step acted on a seat (state %q, %d stops, err %v)", row.Metadata["state"], stopCalls(fake), err)
 	}
 }

@@ -88,6 +88,18 @@ func nativeListPushableStatus(status string) bool {
 	return status == "in_progress" || status == "closed"
 }
 
+// nativeListExcludesClosed reports whether the request may leave closed rows in
+// the backend: a not-closed query that only metadata narrows. No index covers
+// metadata, so without this one condition the backend reads every bead ever
+// written; with it, the status index leaves only the unclosed ones. A query
+// that another predicate keys (parent, assignee, label, type, ids) is left as
+// it was, so the status index cannot displace a narrower one.
+func nativeListExcludesClosed(query ListQuery) bool {
+	return len(query.Metadata) > 0 && !query.IncludeClosed && query.Status == "" && query.Type == "" &&
+		query.ParentID == "" && len(query.ParentIDs) == 0 && query.Label == "" &&
+		query.Assignee == "" && len(query.Assignees) == 0 && len(query.IDs) == 0
+}
+
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
 // backing as bd's raw status rather than answered as gc's folded "open".
 //

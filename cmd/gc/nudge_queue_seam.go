@@ -45,6 +45,8 @@ type nudgeClaimProber interface {
 	WouldClaimBatch(ct storebinding.ClaimTarget, now time.Time) (bool, error)
 	// NextBatch returns the items ClaimBatch would claim, in queue order.
 	NextBatch(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error)
+	// DueItems returns every due item ct may claim, whatever its batch.
+	DueItems(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error)
 }
 
 // nudgeDispatchSkipRecorder persists and reads the dispatch skip counters.
