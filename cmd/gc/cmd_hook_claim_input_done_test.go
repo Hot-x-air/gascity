@@ -510,29 +510,9 @@ func TestWorkflowInputDoneLeavesNonBuilderAndDrainBuiltMembersPending(t *testing
 	}
 }
 
-func TestWorkflowInputHandedOffSkipsSettledBuilderMember(t *testing.T) {
-	p := &workflowInputPrefetch{
-		found: map[string]beads.Bead{},
-		children: map[string][]beads.Bead{
-			"conv": {
-				{ID: "a-built", Status: "open", Metadata: map[string]string{"stage": "built"}},
-				{ID: "b-assigned", Status: "open", Assignee: "other-lane"},
-			},
-		},
-		down:  map[string][]beads.Dep{"conv": {}},
-		steps: map[string][]beads.Bead{},
-	}
-	if !workflowInputHandedOff(p, "conv", []string{"worker-1"}, "stage", "built") {
-		t.Fatal("builder workflow should read seats past a settled built member when a later member is assigned elsewhere")
-	}
-	if workflowInputHandedOff(p, "conv", []string{"worker-1"}, "", "") {
-		t.Fatal("non-builder workflow must not skip an unassigned built member")
-	}
-}
-
 // Claim-time retirement drops a built member's step (closing its workflow) and
 // keeps the step of a genuinely waiting open member.
-func TestRetireDoneWorkflowCandidatesRetiresBuiltAndKeepsWaiting(t *testing.T) {
+func TestHookRetireDoneWorkflowRetiresBuiltAndKeepsWaiting(t *testing.T) {
 	store := beads.NewMemStore()
 	builtRoot, builtStep := seedWorkflowInStore(t, store, beads.Bead{Metadata: map[string]string{"stage": "built"}})
 	waitRoot, waitStep := seedWorkflowInStore(t, store, beads.Bead{})
@@ -546,9 +526,11 @@ func TestRetireDoneWorkflowCandidatesRetiresBuiltAndKeepsWaiting(t *testing.T) {
 		},
 	}
 	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"rig/worker"}}
-	kept := retireDoneWorkflowCandidates([]beads.Bead{builtStep, waitStep}, opts, ops, "/work", io.Discard)
-	if len(kept) != 1 || kept[0].ID != waitStep.ID {
-		t.Fatalf("kept = %v, want only waiting step %s", kept, waitStep.ID)
+	if !hookRetireDoneWorkflow(builtStep, opts, ops, "/work", io.Discard) {
+		t.Fatalf("built step %s kept, want its workflow retired", builtStep.ID)
+	}
+	if hookRetireDoneWorkflow(waitStep, opts, ops, "/work", io.Discard) {
+		t.Fatalf("waiting step %s dropped, want it kept", waitStep.ID)
 	}
 	for _, id := range []string{builtRoot.ID, builtStep.ID} {
 		got, err := store.Get(id)

@@ -151,8 +151,10 @@ func (f doneWorkflowSplitFixture) retire(t *testing.T, ops hookClaimOps, candida
 		IdentityCandidates: []string{"worker-1"},
 		RouteTargets:       []string{"worker"},
 	}
-	kept := retireDoneWorkflowCandidates([]beads.Bead{candidate}, opts, ops, "/work", &stderr)
-	return kept, stderr.String()
+	if hookRetireDoneWorkflow(candidate, opts, ops, "/work", &stderr) {
+		return nil, stderr.String()
+	}
+	return []beads.Bead{candidate}, stderr.String()
 }
 
 func (f doneWorkflowSplitFixture) assertSkipped(t *testing.T, ids ...string) {

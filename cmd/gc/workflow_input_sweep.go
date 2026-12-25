@@ -18,11 +18,10 @@ import (
 )
 
 // The workflow input sweep retires open workflow roots whose input convoy work
-// has settled even when no seat claims a step (gc-snsf.270). The claim-time
-// retirement scan (retireDoneWorkflowCandidates) is bounded by the claim's
-// shared 10 s budget and only sees candidates served to that claimant, so a
-// leaked mol-do-work step past the budget, or in a workflow no seat is polling,
-// keeps its root open and counts as an in-flight workflow for dispatch-ready.
+// has settled even when no seat claims a step (gc-snsf.270). A claim checks only
+// the one candidate it is about to serve (hookRetireDoneWorkflow), so without
+// the sweep a leaked mol-do-work step that no seat reaches would keep its root
+// open and count as an in-flight workflow for dispatch-ready.
 //
 // The sweep is housekeeping: it runs off the controller tick on its own
 // goroutine, checks the input settlement predicate with handoff disabled

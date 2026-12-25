@@ -1077,8 +1077,8 @@ func TestHookDoneWorkflowRetirementListsMembershipOnceAndNeverProves(t *testing.
 	opts := hookClaimOptions{Assignee: "worker-1", IdentityCandidates: []string{"worker-1"}, RouteTargets: []string{"worker"}}
 
 	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates([]beads.Bead{w.open}, opts, ops, "/work", &stderr)
-	if len(kept) != 0 {
+	retired := hookRetireDoneWorkflow(w.open, opts, ops, "/work", &stderr)
+	if !retired {
 		t.Fatalf("candidate %s kept (stderr=%q); its input work is terminal", w.open.ID, stderr.String())
 	}
 	if len(prover.calls) != 0 {
@@ -1143,9 +1143,9 @@ func TestHookInputPurgeRetirementFailure(t *testing.T) {
 	opts := hookClaimOptions{Assignee: "worker-1", IdentityCandidates: []string{"worker-1"}, RouteTargets: []string{"worker"}}
 
 	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates([]beads.Bead{w.open}, opts, ops, "/work", &stderr)
-	if len(kept) != 1 || kept[0].ID != w.open.ID {
-		t.Fatalf("kept = %v after a failed retirement write, want [%s]", kept, w.open.ID)
+	retired := hookRetireDoneWorkflow(w.open, opts, ops, "/work", &stderr)
+	if retired {
+		t.Fatalf("candidate %s dropped after a failed retirement write, want it kept", w.open.ID)
 	}
 	for _, want := range []string{w.root.ID, "gc-gone", "injected close failure"} {
 		if !strings.Contains(stderr.String(), want) {
@@ -1168,7 +1168,7 @@ func TestHookInputPurgeRetirementFailure(t *testing.T) {
 
 	store.fail = false
 	stderr.Reset()
-	if kept := retireDoneWorkflowCandidates([]beads.Bead{w.open}, opts, ops, "/work", &stderr); len(kept) != 0 {
+	if !hookRetireDoneWorkflow(w.open, opts, ops, "/work", &stderr) {
 		t.Fatalf("candidate %s kept on retry (stderr=%q), want retired", w.open.ID, stderr.String())
 	}
 	assertPurgeRetired(t, mem, w.root.ID, w.open.ID)
