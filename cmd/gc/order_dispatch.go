@@ -391,6 +391,14 @@ type memoryOrderDispatcher struct {
 	lastRunCache         map[string]time.Time
 	gateBackoffUntil     map[string]time.Time
 	openWorkSuppression  map[string]orderOpenWorkSuppression
+	// sharedIndex holds the last FINISHED shared gate read per store key,
+	// across dispatch ticks (gc-aq66vb). PR 93 made the gates on a tick share
+	// one read, but the first gate to arrive still waited for that read in
+	// full, so a read slower than orderGateTimeout timed out one order per
+	// tick. This cache lets a gate answer from the last finished read while it
+	// is fresh (orderGateMaxAnswerAge) and keeps the slow path unchanged when
+	// there is no fresh answer: wait on the read, fail closed on timeout.
+	sharedIndex *orderDispatchSharedIndexCache
 	// inapplicableReported holds the orders this controller boot has already
 	// reported as inapplicable, so each is announced once rather than on every
 	// tick or webhook delivery. Created on first use (inapplicableReports) and
@@ -425,6 +433,137 @@ type memoryOrderDispatcher struct {
 	inflightDone chan struct{} // closed when inflightN returns to 0; nil when idle
 }
 
+// orderGateMaxAnswerAge is how old a finished shared gate read may be and
+// still answer an open-work gate (gc-aq66vb). The read is expensive on a
+// contended store and can take longer than orderGateTimeout (8 s) — the store's
+// own read limit is 90 s — so a daemon that only used a read finished in the
+// CURRENT tick would time out every tick's first gate. Three minutes covers the
+// store's 90 s read limit plus a tick interval, and still bounds how long an
+// answer can go unrefreshed: every tick starts a background refresh, so in
+// normal operation the cache is refreshed each tick and only its read duration
+// old, and past this age a gate refuses the answer and fails closed.
+//
+// Package-level var so a test can pin the age and prove both halves: a fresh
+// answer serves the gate without touching the store, an expired one never does.
+var orderGateMaxAnswerAge = 3 * time.Minute
+
+// orderDispatchSharedIndex is one store key's finished shared gate fold,
+// stamped with the instant the read completed.
+type orderDispatchSharedIndex struct {
+	entries  map[string]orderTrackingSummary
+	started  time.Time
+	finished time.Time
+}
+
+// orderDispatchSharedIndexCache carries finished shared gate reads across
+// dispatch ticks, keyed by the same store key the per-tick index uses. It is
+// the gc-aq66vb fix for gates that time out on a read slower than
+// orderGateTimeout: the cache lets a gate answer from the last FINISHED read
+// while that answer is still younger than orderGateMaxAnswerAge. It does not
+// make the read shorter and does not raise the bound; with no fresh answer a
+// gate waits on the read in flight and fails closed on timeout as before.
+//
+// The mutex guards only the map access, never a store read, so one slow read
+// cannot stall a sibling gate (the property gateOpenWorkBounded preserves).
+type orderDispatchSharedIndexCache struct {
+	mu      sync.Mutex
+	entries map[string]orderDispatchSharedIndex
+}
+
+func newOrderDispatchSharedIndexCache() *orderDispatchSharedIndexCache {
+	return &orderDispatchSharedIndexCache{entries: map[string]orderDispatchSharedIndex{}}
+}
+
+// lookup returns the finished fold for key if one exists, its read finished
+// less than orderGateMaxAnswerAge ago. A missing entry and an entry older than
+// the age both report false so the caller takes the slow path (wait + fail
+// closed on timeout) rather than answering from a stale read.
+func (c *orderDispatchSharedIndexCache) lookup(key string, now time.Time) (map[string]orderTrackingSummary, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.entries[key]
+	if !ok || now.Sub(s.finished) > orderGateMaxAnswerAge {
+		return nil, false
+	}
+	return s.entries, true
+}
+
+// store records a finished read as the fresh answer for key. Only a completed
+// fold is stored: a read that errored leaves the previous answer (or none) in
+// place, so a store failure cannot poison the cache with a half answer that a
+// later gate would read as "no open work". A read that started earlier than
+// the stored one never replaces it, so a slow old refresh finishing late
+// cannot overwrite a newer tick's answer.
+func (c *orderDispatchSharedIndexCache) store(key string, entries map[string]orderTrackingSummary, started, finished time.Time) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.entries[key]; ok && started.Before(existing.started) {
+		return
+	}
+	c.entries[key] = orderDispatchSharedIndex{entries: entries, started: started, finished: finished}
+}
+
+// markTrackingOpen overlays a freshly created in-flight tracking bead onto the
+// cached fold for key (gc-aq66vb). Without it a tick whose cached snapshot was
+// read just before the dispatcher created the tracking bead could miss that
+// bead and dispatch the same order twice; the overlay only ever widens the
+// open-work answer (the safe direction for single-flight) and expires with the
+// snapshot's own age. It is a no-op when there is no fresh cached fold to
+// widen — the next gate's read will already see the bead.
+func (c *orderDispatchSharedIndexCache) markTrackingOpen(key, scoped string, now time.Time) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.entries[key]
+	if !ok || now.Sub(s.finished) > orderGateMaxAnswerAge {
+		return
+	}
+	if s.entries[scoped].openTracking && s.entries[scoped].openWorkTracking {
+		return
+	}
+	clone := make(map[string]orderTrackingSummary, len(s.entries)+1)
+	for k, v := range s.entries {
+		clone[k] = v
+	}
+	summary := clone[scoped]
+	summary.openTracking = true
+	summary.openWorkTracking = true
+	clone[scoped] = summary
+	s.entries = clone
+	c.entries[key] = s
+}
+
+// carryFrom hands this cache the finished reads of a previous dispatcher, so a
+// reload or rescan rebuild does not cold-start every gate onto the slow path
+// at once (#3201's lesson applied to the gate read). Only entries still within
+// the answer age are carried.
+func (c *orderDispatchSharedIndexCache) carryFrom(prev *orderDispatchSharedIndexCache, now time.Time) {
+	if c == nil || prev == nil {
+		return
+	}
+	prev.mu.Lock()
+	defer prev.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, s := range prev.entries {
+		if now.Sub(s.finished) > orderGateMaxAnswerAge {
+			continue
+		}
+		if existing, ok := c.entries[key]; ok && !existing.finished.Before(s.finished) {
+			continue
+		}
+		c.entries[key] = s
+	}
+}
+
 type orderDispatchTrackingIndex struct {
 	// mu guards entries and errs. dispatch shares ONE index across every
 	// order's open-work gate, and gateOpenWorkBounded runs each gate in a
@@ -444,6 +583,20 @@ type orderDispatchTrackingIndex struct {
 
 	entries map[string]map[string]orderTrackingSummary
 	errs    map[string]error
+
+	// shared is the dispatcher's cross-tick cache of finished reads, if any
+	// (gc-aq66vb). Nil keeps the pre-gc-aq66vb behavior: every tick reads live.
+	shared *orderDispatchSharedIndexCache
+
+	// readsWG, when set, counts the background gate refreshes this tick started
+	// so dispatch's store-close barrier does not close handles a refresh is
+	// still reading (gascity#3157). The dispatch goroutine does every Add before
+	// it returns, so Wait never races an Add.
+	readsWG *sync.WaitGroup
+
+	// prefetched records the keys this tick already launched a background
+	// refresh for, so one store read is started once per tick.
+	prefetched map[string]struct{}
 
 	// stderr carries the ONE line a failed index read emits, once per store per
 	// tick. Without it a store whose index read fails would fall back to the
@@ -746,6 +899,8 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		}()
 	}()
 	trackingIndex := newOrderDispatchTrackingIndex(m.stderr)
+	trackingIndex.shared = m.sharedGateIndex()
+	trackingIndex.readsWG = &inFlight
 	budgetSpent := 0
 
 	total := len(m.aa)
@@ -820,6 +975,16 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		}
 		storesForGate, storeKeysForGate := m.gateStoresFor(cityPath, store, storeKey, legacyStore, func() bool { return m.orderPoursWork(ctx, a) })
 		scoped := a.ScopedName()
+		// Start the shared gate reads for this order's stores before its gate
+		// runs (gc-aq66vb): a fresh finished answer serves the gate at once and
+		// this refreshes it in the background, while a store with no fresh
+		// answer starts the read the first gate then joins. Backed-off orders
+		// are skipped so a time-out backoff does not keep re-reading the store
+		// it exists to leave alone (#3688), and NoWorkGate orders never read
+		// the gate at all.
+		if !a.NoWorkGate && !m.gateBackoffActive(scoped, now) {
+			trackingIndex.prefetchGateReads(storesForGate, storeKeysForGate)
+		}
 		// NoWorkGate orders (pure probes/sweeps that track no beads) opt out of
 		// BOTH open-work gates entirely. The gates exist to suppress re-dispatch
 		// while bead work is in flight, which is meaningless for an order that
@@ -1081,6 +1246,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 			logDispatchError(m.stderr, "gc: order dispatch: creating trigger env failure tracking bead for %s: %v", scoped, createErr)
 		} else {
 			m.rememberLastRun(scoped, storeKeysForGate, trackingBead.CreatedAt)
+			m.markTrackingOpen(storeKeysForGate, scoped)
 		}
 		m.rec.Record(events.Event{
 			Type:    events.OrderFailed,
@@ -1175,7 +1341,49 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 		return false
 	}
 	m.rememberLastRun(scoped, storeKeysForGate, trackingBead.CreatedAt)
+	m.markTrackingOpen(storeKeysForGate, scoped)
 	return true
+}
+
+// sharedGateIndex returns the dispatcher's cross-tick shared gate cache,
+// creating it on first use so dispatchers built without the constructor (test
+// helpers) get the same behavior as production ones (gc-aq66vb).
+func (m *memoryOrderDispatcher) sharedGateIndex() *orderDispatchSharedIndexCache {
+	if m == nil {
+		return nil
+	}
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.sharedIndex == nil {
+		m.sharedIndex = newOrderDispatchSharedIndexCache()
+	}
+	return m.sharedIndex
+}
+
+// markTrackingOpen overlays a just-created tracking bead onto the shared gate
+// cache so a gate served from a snapshot read before this dispatch cannot miss
+// it and dispatch the order twice (gc-aq66vb). The overlay only widens the
+// open-work answer, the safe direction for single-flight, and expires with the
+// snapshot's own age.
+func (m *memoryOrderDispatcher) markTrackingOpen(storeKeys []string, scoped string) {
+	if m == nil {
+		return
+	}
+	now := time.Now()
+	cache := m.sharedGateIndex()
+	for _, key := range storeKeys {
+		cache.markTrackingOpen(key, scoped, now)
+	}
+}
+
+// carrySharedIndexFrom hands this dispatcher the previous dispatcher's fresh
+// shared gate reads so a reload/rescan rebuild does not cold-start every gate
+// onto the slow path at once.
+func (m *memoryOrderDispatcher) carrySharedIndexFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil {
+		return
+	}
+	m.sharedGateIndex().carryFrom(prev.sharedGateIndex(), time.Now())
 }
 
 // launchDispatchOne spawns dispatchOne with a context that cancels when
@@ -1467,6 +1675,15 @@ func (idx *orderDispatchTrackingIndex) cached(key string) (entries map[string]or
 
 // readOnce answers key from the index, or runs read for it. Callers that arrive
 // while a read of key is running wait for that read instead of starting another.
+//
+// When the last FINISHED read of key is still fresh (younger than
+// orderGateMaxAnswerAge) the gate answers from it (gc-aq66vb): it gives a
+// running refresh orderGateFreshWait to finish — a fast store's refresh wins
+// so the gate sees the live truth — and past that answers from the snapshot
+// while the refresh keeps running for the next gate and the next tick. With no
+// fresh answer the old path is unchanged: wait for the shared read and let the
+// gate's own bound fail closed on timeout. A failed read is never cached as an
+// answer.
 func (idx *orderDispatchTrackingIndex) readOnce(
 	key string,
 	read func() (map[string]orderTrackingSummary, error),
@@ -1474,12 +1691,17 @@ func (idx *orderDispatchTrackingIndex) readOnce(
 	if entries, ok, err := idx.cached(key); ok {
 		return entries, err
 	}
+	if idx.shared != nil {
+		if snapshot, ok := idx.shared.lookup(key, time.Now()); ok {
+			return idx.answerFromSnapshot(key, snapshot, read)
+		}
+	}
 	v, err, _ := idx.reads.Do(key, func() (any, error) {
 		// The previous read may have finished between the miss above and here.
 		if entries, ok, err := idx.cached(key); ok {
 			return entries, err
 		}
-		return read()
+		return idx.finishRead(key, read)
 	})
 	if err != nil {
 		return nil, err
@@ -1487,34 +1709,175 @@ func (idx *orderDispatchTrackingIndex) readOnce(
 	return v.(map[string]orderTrackingSummary), nil
 }
 
+// orderGateFreshWait bounds how long a gate waits for a running refresh to
+// finish before answering from a fresh cached snapshot (gc-aq66vb). It is long
+// enough that an ordinary store's refresh completes inside it — keeping fast
+// stores fully live per tick — and short enough that a slow store never uses
+// up the gate's own timeout waiting for a read the snapshot already answers.
+func orderGateFreshWait() time.Duration {
+	if d := orderGateTimeout / 2; d < time.Second {
+		return d
+	}
+	return time.Second
+}
+
+// answerFromSnapshot starts (or joins) the singleflight refresh of key and
+// gives it orderGateFreshWait to finish. A refresh that finishes in time wins
+// and its error is returned; a slower one leaves the gate answering from the
+// snapshot it already has, and keeps running in the background so its result
+// lands in the cross-tick cache for the next gate and the next tick.
+func (idx *orderDispatchTrackingIndex) answerFromSnapshot(
+	key string,
+	snapshot map[string]orderTrackingSummary,
+	read func() (map[string]orderTrackingSummary, error),
+) (map[string]orderTrackingSummary, error) {
+	ch := idx.reads.DoChan(key, func() (any, error) {
+		if entries, ok, err := idx.cached(key); ok {
+			return entries, err
+		}
+		return idx.finishRead(key, read)
+	})
+	timer := time.NewTimer(orderGateFreshWait())
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(map[string]orderTrackingSummary), nil
+	case <-timer.C:
+		idx.remember(key, snapshot)
+		return snapshot, nil
+	}
+}
+
+// remember keeps snapshot as this tick's answer for key unless a concurrent
+// read already stored one (a finished refresh wins over the older snapshot).
+func (idx *orderDispatchTrackingIndex) remember(key string, snapshot map[string]orderTrackingSummary) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if _, failed := idx.errs[key]; failed {
+		return
+	}
+	if _, ok := idx.entries[key]; ok {
+		return
+	}
+	idx.entries[key] = snapshot
+}
+
+// timedRead runs one shared order read and records its duration when slow
+// enough to matter (gc-aq66vb): the read time is the number the ticket asks to
+// record before and after, and the log keeps it observable on live.
+func (idx *orderDispatchTrackingIndex) timedRead(
+	key string,
+	read func() (map[string]orderTrackingSummary, error),
+) (map[string]orderTrackingSummary, error) {
+	start := time.Now()
+	entries, err := read()
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		logDispatchError(idx.stderr, "gc: order dispatch: shared order read for %s took %s", strings.ReplaceAll(key, "\x00", ":"), elapsed.Round(time.Millisecond))
+	}
+	return entries, err
+}
+
+// finishRead runs one shared gate read and stores a completed fold in the
+// cross-tick cache. An error leaves the previous answer (or none) in place.
+func (idx *orderDispatchTrackingIndex) finishRead(
+	key string,
+	read func() (map[string]orderTrackingSummary, error),
+) (map[string]orderTrackingSummary, error) {
+	started := time.Now()
+	entries, err := idx.timedRead(key, read)
+	if err != nil {
+		return nil, err
+	}
+	if idx.shared != nil {
+		idx.shared.store(key, entries, started, time.Now())
+	}
+	return entries, nil
+}
+
+// prefetchGateReads starts the open-work fold for the given gate stores in
+// the background, before the first gate asks for it (gc-aq66vb). A store whose
+// finished answer is still fresh is refreshed for the next tick without
+// blocking this tick's gate; a store with no fresh answer starts the read that
+// the first gate then joins. Each started read is counted in readsWG (when set)
+// so the tick's store-close barrier waits for it.
+func (idx *orderDispatchTrackingIndex) prefetchGateReads(stores []beads.Store, storeKeys []string) {
+	for i, store := range stores {
+		if store == nil {
+			continue
+		}
+		key := indexStoreKey(storeKeys, i)
+		idx.mu.Lock()
+		if idx.prefetched == nil {
+			idx.prefetched = make(map[string]struct{})
+		}
+		_, started := idx.prefetched[key]
+		idx.prefetched[key] = struct{}{}
+		idx.mu.Unlock()
+		if started {
+			continue
+		}
+		read := idx.entriesRead(store, key)
+		if idx.readsWG != nil {
+			idx.readsWG.Add(1)
+		}
+		go func() {
+			if idx.readsWG != nil {
+				defer idx.readsWG.Done()
+			}
+			_, _, _ = idx.reads.Do(key, func() (any, error) {
+				if entries, ok, err := idx.cached(key); ok {
+					return entries, err
+				}
+				return idx.finishRead(key, read)
+			})
+		}()
+	}
+}
+
 func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
 	key := storeKey + "\x00history"
-	return idx.readOnce(key, func() (map[string]orderTrackingSummary, error) {
-		runs, err := orders.NewStore(beads.OrdersStore{Store: store}).RecentRunsAll(orderTrackingHistoryIndexLimit)
-		if err != nil {
-			wrapped := fmt.Errorf("listing order-tracking history: %w", err)
-			idx.mu.Lock()
-			idx.errs[key] = wrapped
-			idx.mu.Unlock()
-			return nil, wrapped
+	v, err, _ := idx.reads.Do(key, func() (any, error) {
+		if entries, ok, err := idx.cached(key); ok {
+			return entries, err
 		}
-		entries := make(map[string]orderTrackingSummary)
-		for _, run := range runs {
-			summary := entries[run.Scoped]
-			if run.CreatedAt.After(summary.lastRun) {
-				summary.lastRun = run.CreatedAt
+		return idx.timedRead(key, func() (map[string]orderTrackingSummary, error) {
+			runs, err := orders.NewStore(beads.OrdersStore{Store: store}).RecentRunsAll(orderTrackingHistoryIndexLimit)
+			if err != nil {
+				wrapped := fmt.Errorf("listing order-tracking history: %w", err)
+				idx.mu.Lock()
+				idx.errs[key] = wrapped
+				idx.mu.Unlock()
+				return nil, wrapped
 			}
-			entries[run.Scoped] = summary
-		}
-		idx.mu.Lock()
-		idx.entries[key] = entries
-		idx.mu.Unlock()
-		return entries, nil
+			entries := make(map[string]orderTrackingSummary)
+			for _, run := range runs {
+				summary := entries[run.Scoped]
+				if run.CreatedAt.After(summary.lastRun) {
+					summary.lastRun = run.CreatedAt
+				}
+				entries[run.Scoped] = summary
+			}
+			idx.mu.Lock()
+			idx.entries[key] = entries
+			idx.mu.Unlock()
+			return entries, nil
+		})
 	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(map[string]orderTrackingSummary), nil
 }
 
 func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
-	return idx.readOnce(storeKey, func() (map[string]orderTrackingSummary, error) {
+	return idx.readOnce(storeKey, idx.entriesRead(store, storeKey))
+}
+
+func (idx *orderDispatchTrackingIndex) entriesRead(store beads.Store, storeKey string) func() (map[string]orderTrackingSummary, error) {
+	return func() (map[string]orderTrackingSummary, error) {
 		// ONE read per store per tick, for every order at once.
 		//
 		// The label-per-order queries this replaces could not be batched — a
@@ -1578,7 +1941,7 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeK
 		idx.entries[storeKey] = entries
 		idx.mu.Unlock()
 		return entries, nil
-	})
+	}
 }
 
 func indexStoreKey(storeKeys []string, index int) string {
