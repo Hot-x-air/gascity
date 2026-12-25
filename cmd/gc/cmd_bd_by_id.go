@@ -1875,6 +1875,13 @@ func bdReservedClassIDs(token string) []string {
 // the same owner.
 func bdByIDClaimActor() string { return strings.TrimSpace(os.Getenv("BEADS_ACTOR")) }
 
+// bdArgsCarryClaim reports whether a bd passthrough argv asks for a claim. It
+// lives beside the claim verb because TestClaimCASStaysOnTheWorkerPullPath
+// allows the flag's literal only in the files that may claim.
+func bdArgsCarryClaim(args []string) bool {
+	return slices.Contains(args, "--claim") || slices.Contains(args, "--claim=true")
+}
+
 // doBdByIDClaim acquires a class-store bead for assignee through the closed
 // graph contract.
 //

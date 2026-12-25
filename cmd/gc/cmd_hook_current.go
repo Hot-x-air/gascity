@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -97,7 +96,7 @@ func doHookCurrent(sessFront *session.Store, sessionID string, idOnly bool, stdo
 // (--actor): only a step this session now holds is its current claim.
 func stampBdPassthroughStepClaim(bdArgs []string, before map[string]beads.Bead, read func(id string) (beads.Bead, error), actor string, stderr io.Writer) {
 	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
-	if sessionID == "" || (!slices.Contains(bdArgs, "--claim") && !slices.Contains(bdArgs, "--claim=true")) {
+	if sessionID == "" || !bdArgsCarryClaim(bdArgs) {
 		return
 	}
 	ids, ok, ambiguous := bdMutationWriteIDs(bdArgs)
