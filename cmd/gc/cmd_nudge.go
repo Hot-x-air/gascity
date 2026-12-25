@@ -993,7 +993,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if len(blocked) > 0 {
-		if err := terminalizeBlockedQueuedNudges(target.cityPath, blocked); err != nil {
+		if err := terminalizeBlockedQueuedNudges(target.cityPath, deliveryStore, blocked); err != nil {
 			// Best-effort: blocked-item bookkeeping must not abort delivery
 			// of the remaining items. The blocked items stay in-flight and
 			// lease expiry returns them to pending for a later pass.
@@ -1047,7 +1047,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 			}
 			return 0
 		}
-		if err := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted"); err != nil {
+		if err := ackQueuedNudgesWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted"); err != nil {
 			fmt.Fprintf(stderr, "gc nudge drain: recording injection ack: %v\n", err) //nolint:errcheck
 			return 0
 		}
@@ -1058,7 +1058,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		}
 		return 0
 	}
-	if err := ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)); err != nil {
+	if err := ackQueuedNudgesWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(items), "injected", "", "provider-nudge-return"); err != nil {
 		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck
 		return 1
 	}
@@ -2753,6 +2753,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if deliveryStore == nil {
 		deliveryStore = openNudgeBeadStore(target.cityPath).Store
 	}
+	nudgeStore := beads.NudgesStore{Store: deliveryStore}
 	// sessStore is the SESSION-class store the caller resolved from the WORK store
 	// (the dispatcher threads cr.sessionsBeadStore().Store; the CLI poll derives it
 	// from its work store), so the worker handle, the front-door stamp, and the
@@ -2797,7 +2798,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		return false, errors.Join(bookkeepErr, err, relErr)
 	}
 	if len(blocked) > 0 {
-		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, blocked); termErr != nil {
+		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, nudgeStore, blocked); termErr != nil {
 			bookkeepErr = errors.Join(bookkeepErr, fmt.Errorf("withdrawing blocked nudges: %w", termErr))
 		}
 	}
@@ -2807,7 +2808,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: checking mail staleness for %s: %v\n", target.agentKey(), err) //nolint:errcheck
 	}
 	if len(staleMail) > 0 {
-		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, map[string][]queuedNudge{"mail-already-read": staleMail}); termErr != nil {
+		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, nudgeStore, map[string][]queuedNudge{"mail-already-read": staleMail}); termErr != nil {
 			bookkeepErr = errors.Join(bookkeepErr, fmt.Errorf("withdrawing stale mail nudges: %w", termErr))
 		}
 	}
@@ -2905,7 +2906,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// not run through failedQueuedNudge's attempt-counting/dead-letter
 			// path — that would re-inject the same reminder on the next pass.
 			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
-			ackErr := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
+			ackErr := ackQueuedNudgesWithStore(target.cityPath, nudgeStore, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
 			return true, errors.Join(bookkeepErr, ackErr)
 		}
 		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, time.Now()); recErr != nil {
@@ -2922,7 +2923,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	}
 	telemetry.RecordNudge(context.Background(), target.agentKey(), nil)
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
-	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)))
+	return true, errors.Join(bookkeepErr, ackQueuedNudgesWithStore(target.cityPath, nudgeStore, queuedNudgeIDs(items), "injected", "", "provider-nudge-return"))
 }
 
 // fenceMissProvesLaunchGone reports whether err, a fenced send's miss
@@ -3444,9 +3445,9 @@ func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, b
 // that replace it must stay serial.
 var terminalizeBlockedQueuedNudges = ackBlockedQueuedNudgesWithdrawn
 
-func ackBlockedQueuedNudgesWithdrawn(cityPath string, blocked map[string][]queuedNudge) error {
+func ackBlockedQueuedNudgesWithdrawn(cityPath string, store beads.NudgesStore, blocked map[string][]queuedNudge) error {
 	for reason, items := range blocked {
-		if err := ackQueuedNudgesWithOutcome(cityPath, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn"); err != nil {
+		if err := ackQueuedNudgesWithStore(cityPath, store, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn"); err != nil {
 			return err
 		}
 	}
@@ -4042,8 +4043,14 @@ func ackQueuedNudges(cityPath string, ids []string) error {
 // ackQueuedNudgesWithOutcome retires ids with outcome, retrying a busy queue
 // lock (retryNudgeBookkeeping): the caller delivered them under its claim.
 func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, commitBoundary string) error {
+	return ackQueuedNudgesWithStore(cityPath, beads.NudgesStore{}, ids, outcome, reason, commitBoundary)
+}
+
+// Reuse the delivery store when available so opening another store cannot
+// exhaust the foreground payment budget before the first shadow write.
+func ackQueuedNudgesWithStore(cityPath string, store beads.NudgesStore, ids []string, outcome, reason, commitBoundary string) error {
 	return retryNudgeBookkeeping(func() error {
-		return openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.Ack(ids, outcome, reason, commitBoundary)
+		return openNudgeQueue(cityPath, store).Queue.Ack(ids, outcome, reason, commitBoundary)
 	})
 }
 

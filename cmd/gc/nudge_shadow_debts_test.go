@@ -242,8 +242,8 @@ func TestRetiredDebtUnpaidForADayIsDropped(t *testing.T) {
 	if got := loadNudgeStateForTest(t, h.city).Retired; len(got) != 0 {
 		t.Fatalf("retired a day on = %v", nqCharItems(got))
 	}
-	if h.warnings.Len() == 0 {
-		t.Fatal("dropping an unpaid retired debt printed no warning")
+	if got := strings.Count(h.warnings.String(), "dropping acked nudge"); got != 1 {
+		t.Fatalf("got %d drop warnings, want one after the committed prune: %s", got, &h.warnings)
 	}
 }
 
