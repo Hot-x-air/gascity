@@ -5,8 +5,8 @@
 #
 #   LIVE_CITY=/path/to/city GATE_DIR=/path/to/new/folder GATE_PORT=30877 ./make-copy.sh
 #
-# GATE_DB (hq), GC, BD and DOLT (from PATH) can be set too. Stop the server afterwards with
-# kill "$(cat "$GATE_DIR/server.pid")" and delete the folder.
+# GATE_DB (hq), GC, BD and DOLT (from PATH) can be set too. A copy that fails stops its server. Stop the server of a
+# ready one with pkill -f "sql-server --config $GATE_DIR/server[.]yaml" and delete the folder.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,7 +26,7 @@ live_ports=$({
     jq -r '.dolt_server_port // empty' "$LIVE_CITY/.beads/metadata.json" 2>/dev/null || true
     awk '/^listener:/{l=1;next} /^[^ #]/{l=0} l && $1=="port:"{print $2}' "$LIVE_CITY/.gc/runtime/packs/dolt/dolt-config.yaml" 2>/dev/null || true
     echo "${LIVE_PORT:-}"
-} | grep -Eo '^[0-9]+' | sort -u | tr '\n' ' ')
+} | grep -Eo '^[0-9]+' | sort -u | tr '\n' ' ') || true # no port found: the message below
 [ -n "$live_ports" ] || die "cannot tell the port of the live server from $LIVE_CITY; set LIVE_PORT"
 [[ " $live_ports" != *" $GATE_PORT "* ]] || die "port $GATE_PORT is the live server's"
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -45,6 +45,9 @@ mkdir -p "$GATE_DIR/data" "$GATE_DIR/bin" "$GATE_DIR/home/.dolt" "$GATE_DIR/run"
 chmod 700 "$city/.beads"
 printf '{"user.name":"timing-gate","user.email":"timing-gate@localhost","metrics.disabled":"true"}\n' >"$GATE_DIR/home/.dolt/config_global.json"
 printf 'log_level: warning\nlistener: {host: 127.0.0.1, port: %s, max_connections: 64}\ndata_dir: "%s"\n' "$GATE_PORT" "$GATE_DIR/data" >"$GATE_DIR/server.yaml"
+# As the live server is configured (cmd/gc/cmd_dolt_config.go): with statistics the planner of the copy could choose
+# other plans than live does.
+printf 'system_variables:\n  dolt_stats_enabled: "OFF"\n  dolt_stats_gc_enabled: "OFF"\n  dolt_stats_memory_only: "ON"\n  dolt_stats_paused: "ON"\n' >>"$GATE_DIR/server.yaml"
 
 # The claim city, and stand-ins so that nothing in it can start an agent or touch a unit of this machine.
 cp "$HERE/claimcity/city.toml" "$HERE/claimcity/pack.toml" "$city/"
@@ -72,11 +75,12 @@ prefix=$(awk '$1=="issue_prefix:"{print $2}' "$LIVE_CITY/.beads/config.yaml")
 # A clean environment from here on: nothing of the caller's city reaches the copy.
 own=(env -i HOME="$GATE_DIR/home" GC_HOME="$GATE_DIR/home/.gc" XDG_RUNTIME_DIR="$GATE_DIR/run" TMUX_TMPDIR="$GATE_DIR/run"
     PATH="$GATE_DIR/bin:/usr/local/bin:/usr/bin:/bin" GC_DISABLE_USAGE_METRICS=1)
-(
-    cd "$GATE_DIR" || exit 1
-    "${own[@]}" setsid nohup dolt sql-server --config server.yaml >server.log 2>&1 </dev/null &
-    echo $! >server.pid
-)
+# A copy that does not get ready leaves no server behind.
+server='' ready=''
+trap '[ -n "$ready" ] || [ -z "$server" ] || kill "$server" 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM HUP
+(cd "$GATE_DIR" && exec "${own[@]}" setsid nohup dolt sql-server --config "$GATE_DIR/server.yaml") >"$GATE_DIR/server.log" 2>&1 </dev/null &
+server=$!
 for _ in $(seq 60); do
     listening "$GATE_PORT" && break
     sleep 0.5
@@ -96,4 +100,7 @@ done
     printf 'COPY_PORT=%s\nCOPY_DB=%s\n' "$GATE_PORT" "$GATE_DB"
     printf 'LIVE_PORTS=%q\n' "${live_ports% }"
 } >"$GATE_DIR/gate.env"
-echo "timing gate copy: ready in $GATE_DIR on port $GATE_PORT (server pid $(cat "$GATE_DIR/server.pid"))"
+# What gate.sh compares with, before a change and after it is taken away.
+"$HERE/state.sh" "$GATE_DIR" "$GATE_PORT" "$GATE_DB" >"$GATE_DIR/state"
+ready=1
+echo "timing gate copy: ready in $GATE_DIR on port $GATE_PORT"

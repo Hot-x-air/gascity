@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fills the empty copy of make-copy.sh from the live server. usage: fill.py LIVE_PORT COPY_PORT DATABASE
 
-The live server only gets SHOW and SELECT. Settings whose key looks like a secret are left out, and the big event
+The live server only gets SHOW and SELECT. The copy is read back and must hold what was read. Settings whose key looks like a secret are left out, and the big event
 tables are made but stay empty. DOLT (default: dolt on PATH) is the client, HOME must be the copy's own home.
 """
 import json
@@ -41,6 +41,13 @@ def inserts(table, columns, rows):
         yield f'INSERT INTO `{table}` ({names}) VALUES {values};'
 
 
+def differs(rows, copied, columns):
+    """True when the two lists of rows do not hold the same values in these columns, in any order."""
+    def key(some):
+        return sorted(json.dumps([row.get(c) for c in columns], sort_keys=True) for row in some)
+    return key(rows) != key(copied)
+
+
 def main():
     live, copy, database = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
     if live == copy:
@@ -53,13 +60,17 @@ def main():
     out += [f"REPLACE INTO dolt_ignore VALUES ({literal(row['pattern'])}, {'true' if row.get('ignored') else 'false'});" for row in ignored]
     for table in tables:
         out.append(sql(live, database, f'SHOW CREATE TABLE `{table}`')[0]['Create Table'] + ';')
+    filled = {}
     for table in tables:
         if table in EMPTY:
             continue
         rows = sql(live, database, f'SELECT * FROM `{table}`')
         if table == 'config':
             rows = [row for row in rows if not SECRET.search(str(row.get('key', '')))]
-        columns = [f['Field'] for f in sql(live, database, f'SHOW COLUMNS FROM `{table}`') if 'GENERATED' not in str(f.get('Extra', '')).upper()]
+        # Leave out computed columns only: Dolt marks an ordinary one with an expression default DEFAULT_GENERATED.
+        columns = [f['Field'] for f in sql(live, database, f'SHOW COLUMNS FROM `{table}`')
+                   if not re.search('(STORED|VIRTUAL) GENERATED', str(f.get('Extra', '')).upper())]
+        filled[table] = (columns, rows)
         out.extend(inserts(table, columns, rows))
         print(f'fill: {table} {len(rows)}', flush=True)
     for name, kind in kinds.items():
@@ -70,6 +81,9 @@ def main():
     out.append('INSERT INTO timing_gate_copy VALUES (UTC_TIMESTAMP());')
     out.append("CALL DOLT_ADD('-A'); CALL DOLT_COMMIT('-m', 'timing gate: the copy');")
     sql(copy, database, stdin='\n'.join(out))
+    for table, (columns, rows) in filled.items():
+        if differs(rows, sql(copy, database, f'SELECT * FROM `{table}`'), columns):
+            sys.exit(f'fill: {table}: the copy does not hold what was read from the live server')
 
 
 if __name__ == '__main__':
