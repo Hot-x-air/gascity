@@ -296,11 +296,13 @@ func TestLegacyDemandReadsByteIdenticalToDirectCalls(t *testing.T) {
 			}
 			return rows, err
 		},
+		// The two ready reads leave nudge records out at the query since
+		// gc-snsf.438.3; the rest of each call is the pre-seam one.
 		"ReadyAll": func(s beads.Store) ([]beads.Bead, error) {
-			return beads.HandlesFor(s).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+			return beads.HandlesFor(s).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, ExcludeLabels: []string{nudgeBeadLabel}})
 		},
 		"CachedReady": func(s beads.Store) ([]beads.Bead, error) {
-			return beads.HandlesFor(s).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+			return beads.HandlesFor(s).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, ExcludeLabels: []string{nudgeBeadLabel}})
 		},
 	}
 	seam := map[string]func(beads.Store) ([]beads.Bead, error){
@@ -355,7 +357,7 @@ func TestLegacyDemandReadsByteIdenticalToDirectCalls(t *testing.T) {
 // the cached-tier Lists (served by a clean cache, read through a plain store,
 // falling back live past a dirty row), and one unfiltered Ready per cache.
 var legacyCollectorBackingReads = func() map[string][]string {
-	const ready = "Ready [{Assignee: Limit:0 TierMode:2 Unassigned:false MetadataEquals:map[]}]"
+	const ready = "Ready [{Assignee: Limit:0 TierMode:2 Unassigned:false MetadataEquals:map[] ExcludeLabels:[gc:nudge]}]"
 	plain := []string{"List status=in_progress live=false", "List status=open live=true", "List status=open live=false", ready, "List status=open live=true", ready}
 	cached := []string{"List status=open live=true", ready, "List status=open live=true", ready}
 	return map[string][]string{
@@ -431,7 +433,7 @@ func TestV2DemandCachedLegDirtyRowServes(t *testing.T) {
 	if rows, err := newV2DemandReads(now, nil).ReadyAll(cache); err != nil || !slices.Contains(ids(rows), "gc-r1") {
 		t.Errorf("dirty row: ReadyAll = %v, %v; want gc-r1", ids(rows), err)
 	}
-	if ops, want := backing.readLog(), []string{"Ready [{Assignee: Limit:0 TierMode:2 Unassigned:false MetadataEquals:map[]}]"}; !slices.Equal(ops, want) {
+	if ops, want := backing.readLog(), []string{"Ready [{Assignee: Limit:0 TierMode:2 Unassigned:false MetadataEquals:map[] ExcludeLabels:[]}]"}; !slices.Equal(ops, want) {
 		t.Errorf("dirty row: ReadyAll backing reads %q, want %q", ops, want)
 	}
 }
@@ -783,7 +785,7 @@ func TestV2DemandReadsExactLegMatchesLegacyOnSQLite(t *testing.T) {
 func legacyControlRoutes(t *testing.T, cfg *config.City, rows []beads.Bead, stores []beads.Store, refs []string) ([]beads.Bead, []ControlDispatcherScopeGap, map[string]bool) {
 	t.Helper()
 	edited := cloneBeadRows(rows)
-	gaps := repairControlDispatcherRoutesForStoreScope(t.Name(), cfg, edited, stores, refs, io.Discard)
+	gaps, _ := repairControlDispatcherRoutesForStoreScope(t.Name(), cfg, edited, stores, refs, io.Discard)
 	return edited, gaps, openControlDispatcherDemand(cfg, edited)
 }
 

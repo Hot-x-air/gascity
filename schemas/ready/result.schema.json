@@ -109,6 +109,10 @@
       "close_reason": {
         "type": "string"
       },
+      "source_status": {
+        "type": "string",
+        "description": "The status the owning store recorded, present only when it differs from status: a bd-backed store folds blocked, deferred, hooked, pinned and custom statuses into open, and --status open lists them all, so this says which one a row really is."
+      },
       "blocked_by": {
         "type": "array",
         "description": "Blocking dependencies of this row, each carrying the blocker's status. Populated only on the --status in_progress (crash-recovery) arm; absent elsewhere, which consumers read as not-blocked.",

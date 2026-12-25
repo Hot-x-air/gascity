@@ -146,6 +146,9 @@ type createPass struct {
 	rigStores         map[string]beads.Store
 	suspendedRigPaths map[string]bool
 	planning          []session.Info
+	// reads shares the lock-time availability reads between the pass's pool
+	// creates.
+	reads poolAvailabilityReads
 }
 
 // newCreatePass is the create inputs of the pass that gathered w: its
@@ -363,6 +366,7 @@ func (x *createEffects) view(pass *createPass, token string) poolCreateView {
 		rigStores:         pass.rigStores,
 		suspendedRigPaths: pass.suspendedRigPaths,
 		planning:          pass.planning,
+		reads:             &pass.reads,
 		validateTransport: func(cfgAgent *config.Agent, qualifiedName string) error {
 			return validateAgentSessionTransport(&cfg.Workspace, cfg.Providers, x.host.lookPath, pass.sp, cfgAgent, qualifiedName)
 		},

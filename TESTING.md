@@ -833,6 +833,7 @@ endpoints, credentials, timeouts, download and parallelism policy.
 | `rbe` | `bazel test //... --config=remote-exec`; fails when no rc file names an executor or the `worker-env` pin is not current |
 | `cache` | `bazel test //... --config=fork-cache` |
 | `go` | `make test-fast-parallel` (plain `go test`, the pre-Bazel suite), behind a banner saying it is not what CI enforces |
+| `ci` | no suite on this host, behind a banner; bazel CI is judged on the exact head before a merge (below) |
 
 Whenever the push runs `make test-fast-parallel` instead of Bazel, whether
 by `auto`'s fallback or an explicit `go`, it prints a banner before running
@@ -840,8 +841,8 @@ anything. The banner names the engine, the reason, what CI still enforces and
 the knob that forces Bazel, and says CI runs `bazel test //...`: a push that
 passes the go suite can still fail nogo, formatting or a generated-artifact
 target. A green go run is not the Bazel suite; read it as "the go tests
-passed", never as "the push is clean". There is no value that skips the
-suite.
+passed", never as "the push is clean". `auto` never skips the suite: only an
+explicit `ci` runs none here.
 
 Under either engine, a suite that exits 141 (SIGPIPE) fails the push with a
 named error. A 141 means a writer hit a closed pipe, which can follow a
@@ -893,8 +894,8 @@ What each hook runs, by `auto`:
 | no executor, known platform | `bazel test //... --config=fork-cache` | `make check-docs` |
 | no executor, unknown platform | `make test-fast-parallel` | `make check-docs-go` |
 
-`GC_PRECOMMIT_DOCS` takes `auto`, `bazel` or `go` and, like
-`GC_PREPUSH_SUITE`, has no value that skips the check. With `go`, or when
+`GC_PRECOMMIT_DOCS` takes `auto`, `bazel` or `go` and has no value that
+skips the check. With `go`, or when
 `auto` falls back, the hook runs `make check-docs-go` (`go test
 ./test/docsync`) behind a banner of the same shape. A real docs failure still
 blocks the commit. What does not carry over: the Bazel target runs
@@ -904,6 +905,21 @@ tree and ICU, so a commit can pass here and still fail in CI
 undeclared-input regression passes under go and fails under Bazel). Nothing
 on this path runs the rest of `bazel test //...`: nogo, formatting,
 generated-artifact and policy targets stay CI-only until you can run Bazel.
+
+A check that cannot run on this host at all, such as a `cmd/gc` build killed
+at the memory cap, goes through CI: `GC_PRECOMMIT_LINT=ci git commit ...` skips
+only the nogo lint and vet, and `GC_PREPUSH_SUITE=ci git push ...` only the
+test suite. Say in the PR which checks ran only in CI.
+
+- **Lint:** do not merge until CI has passed on that exact head; on a fork,
+  job `nogo` of `fork-verify`. `fork-verify` starts by itself only on pushes to
+  `feat/**` and `fix/**`; for any other branch, start it after the push with
+  `gh workflow run fork-verify.yml -R <your-fork> --ref <branch>`.
+- **Suite:** do not merge until `bazel.yml` on that exact head has been judged.
+  Until gc-snsf.379 is solved it has no passing run on the Hot-x-air fork, so
+  the suite is judged before the merge by comparing its failures with live's: a
+  failure live does not have blocks the merge, and a job that ends without a
+  verdict (a lost runner) has judged nothing.
 
 For a platform detection failure, check `uname -s` and `uname -m`. To select
 Bazel explicitly, use `GC_PREPUSH_SUITE=cache` and `GC_PRECOMMIT_DOCS=bazel`.

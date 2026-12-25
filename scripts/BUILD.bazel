@@ -83,6 +83,14 @@ sh_test(
     env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "270000000"},
 )
 
+# The GC_PRECOMMIT_LINT and GC_PREPUSH_SUITE=ci routes and the fork-verify job
+# they lean on. fork-verify runs the same script.
+sh_test(
+    name = "ci_route_test",
+    srcs = ["test-ci-route.sh"],
+    data = ["//:repo_meta"],
+)
+
 sh_test(
     name = "check_native_dependency_surface_rules_test",
     srcs = ["test-check-native-dependency-surface.sh"],
