@@ -1322,6 +1322,10 @@ case "$query" in
     print_cell hash-blocked-issues
     exit 0
     ;;
+  *"SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')"*)
+    print_cell 'wisps=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,'
+    exit 0
+    ;;
   *"DOLT_HASHOF_TABLE('wisps')"*)
     if { [ "$mode" = "ignored_table_drift" ] || [ "$mode" = "ignored_committed_table_drift" ]; } && [ "$(current_head)" = "compactcommit" ]; then
       print_cell hash-wisps-after-churn
@@ -3559,8 +3563,9 @@ func TestCompactScriptExcludesDoltIgnoredCommittedTableFromVerification(t *testi
 	if readErr != nil {
 		t.Fatalf("read fake dolt log: %v", readErr)
 	}
-	if strings.Contains(string(data), "DOLT_HASHOF_TABLE('wisps')") {
-		t.Fatalf("dolt_ignored committed table must not be hash-verified:\n%s", string(data))
+	if strings.Contains(string(data), "SELECT DOLT_HASHOF_TABLE('wisps')") ||
+		strings.Count(string(data), "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 1 {
+		t.Fatalf("dolt_ignore'd committed table must be snapshotted but excluded from the normal hash verification:\n%s", string(data))
 	}
 	if !strings.Contains(string(data), "SELECT pattern FROM dolt_ignore WHERE ignored") {
 		t.Fatalf("compact must query dolt_ignore to detect ignored committed tables:\n%s", string(data))
@@ -3669,11 +3674,9 @@ func TestCompactScriptStillQuarantinesDbHashDriftBeyondVerifiedTables(t *testing
 // so #5049's added-only proof can never admit it and the database hard-
 // quarantines, blocking compaction and GC indefinitely.
 //
-// The drop is by construction rather than evidence of loss: the rows stay in
-// the working set, which DOLT_GC keeps reachable. Admit it on preflight's own
-// positive identification and take the existing defer path. That converges --
-// the defer leaves the flatten HEAD in place, and that HEAD no longer carries
-// the table, so the next run sees an ordinary never-committed table.
+// The old history can go only after a separate schema-and-rows comparison
+// proves the table is still served by the working set. The regular table
+// verification still skips it, and the existing defer path schedules GC.
 func TestCompactScriptDefersDroppedDoltIgnoredTableDbHashDrift(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	out, err := fixture.run(t, "dropped_ignored_table_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
@@ -3696,8 +3699,11 @@ func TestCompactScriptDefersDroppedDoltIgnoredTableDbHashDrift(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("read fake dolt log: %v", readErr)
 	}
-	if strings.Contains(string(data), "DOLT_HASHOF_TABLE('wisps')") {
-		t.Fatalf("dolt_ignore'd committed table must not be hash-verified:\n%s", string(data))
+	log := string(data)
+	if strings.Contains(log, "SELECT DOLT_HASHOF_TABLE('wisps')") ||
+		strings.Count(log, "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 2 ||
+		!strings.Contains(log, "DOLT_BRANCH('-D', '__gc_compact_preflight_beads')") {
+		t.Fatalf("dropped ignored table must be compared in the working set before unpinning:\n%s", log)
 	}
 }
 
