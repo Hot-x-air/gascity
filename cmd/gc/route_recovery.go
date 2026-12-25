@@ -73,48 +73,61 @@ func carriedPoolRoute(b beads.Bead) string {
 	return strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey])
 }
 
+// workflowTakeover reports whether b is a work bead a graph workflow was poured
+// over: it carries gc.execution_routed_to from the sling restamp. A workflow
+// member (it names a root or a kind) is routed by its workflow and is not one.
+// A member a convoy drain works carries no such key (internal/dispatch/drain.go),
+// so it is not covered.
+func workflowTakeover(b beads.Bead) bool {
+	return strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) != "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) == "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) == ""
+}
+
 // openWorkflowHolds reports whether an open graph workflow holds the work bead
-// b. Such a bead carries gc.execution_routed_to from the sling restamp, and the
-// workflow's step is its job's only claimable item: restoring gc.routed_to from
-// the gc.run_target a release stamped let a second seat claim the bead itself
-// (gc-snsf.263). The route stays in gc.run_target, so a later pass restores it
-// once the workflow has ended, however it ended. A workflow member (it names a
-// root or a kind) is routed by its workflow and is never held. The roots are
-// read from b's own store, so a city with a relocated graph store is not covered.
-func openWorkflowHolds(store beads.Store, b beads.Bead) (bool, error) {
-	if strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) == "" ||
-		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" ||
-		strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) != "" {
-		return false, nil
-	}
+// b. The workflow's step is then its job's only claimable item: restoring
+// gc.routed_to from the gc.run_target a release stamped let a second seat claim
+// the bead itself (gc-snsf.263). The route stays in gc.run_target, so a later
+// pass restores it once the workflow has ended, however it ended. The roots are
+// read from b's own store, so a city with a relocated graph store is not
+// covered. reads counts the store round trips.
+func openWorkflowHolds(live beads.LiveReader, b beads.Bead) (held bool, reads int, err error) {
 	// A --formula launch links the bead by workflow_id; a --on launch, the
 	// default formula included, links it only through its input convoy.
 	if id := strings.TrimSpace(b.Metadata["workflow_id"]); id != "" {
-		root, err := store.Get(id)
+		root, err := live.Get(id)
+		reads++
 		switch {
 		case errors.Is(err, beads.ErrNotFound):
 		case err != nil:
-			return false, fmt.Errorf("reading workflow %s of %s: %w", id, b.ID, err)
+			return false, reads, fmt.Errorf("reading workflow %s of %s: %w", id, b.ID, err)
 		case !convoycore.IsTerminalStatus(root.Status):
-			return true, nil
+			return true, reads, nil
 		}
 	}
-	convoys, err := convoycore.TrackingConvoysForItem(beads.WorkStore{Store: store}, b.ID)
+	convoys, err := convoycore.TrackingConvoysLive(live, b.ID)
+	reads += 1 + len(convoys)
 	if err != nil {
-		return false, fmt.Errorf("listing the convoys tracking %s: %w", b.ID, err)
+		return false, reads, fmt.Errorf("listing the convoys tracking %s: %w", b.ID, err)
 	}
 	for _, c := range convoys {
-		roots, err := store.ListByMetadata(map[string]string{beadmeta.InputConvoyIDMetadataKey: c.ID}, 0, beads.WithBothTiers)
+		// Only the bead's own input convoy counts: the workflow of a convoy that
+		// merely has b as a member belongs to another launch.
+		if strings.TrimSpace(c.Metadata[beadmeta.SyntheticMetadataKey]) != "true" {
+			continue
+		}
+		roots, err := live.List(beads.ListQuery{Metadata: map[string]string{beadmeta.InputConvoyIDMetadataKey: c.ID}})
+		reads++
 		if err != nil {
-			return false, fmt.Errorf("listing workflows of input convoy %s: %w", c.ID, err)
+			return false, reads, fmt.Errorf("listing workflows of input convoy %s: %w", c.ID, err)
 		}
 		for _, root := range roots {
 			if !convoycore.IsTerminalStatus(root.Status) {
-				return true, nil
+				return true, reads, nil
 			}
 		}
 	}
-	return false, nil
+	return false, reads, nil
 }
 
 // routeRecoveryLaneOf returns this runtime's lane, creating it on first use so a

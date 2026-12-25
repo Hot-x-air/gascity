@@ -72,6 +72,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -655,6 +656,11 @@ func (l *routeRecoveryLane) deltaPass(plan storeref.ResolvedPlan, candidates []s
 				continue
 			}
 			resolved[row.ID] = struct{}{}
+			if workflowTakeover(row) && carriedPoolRoute(row) != "" {
+				// The workflow guard reads several rows: off the tick.
+				report.deferred += l.deferToLedger([]string{row.ID})
+				continue
+			}
 			outcome := l.restoreRoute(leg.store, row, false)
 			report.legReads += outcome.writes
 			switch {
@@ -681,7 +687,7 @@ func (l *routeRecoveryLane) deltaPass(plan storeref.ResolvedPlan, candidates []s
 	// instead of one backstop interval (read-audit R11).
 	if plan.TouchesBinding() {
 		if leftover := unresolvedCandidates(candidates, resolved); len(leftover) > 0 {
-			report.deferred = l.deferToLedger(leftover)
+			report.deferred += l.deferToLedger(leftover)
 		}
 	}
 	report.dropped = len(candidates) - len(resolved)
@@ -753,7 +759,7 @@ func (l *routeRecoveryLane) ledgerCandidatePass(plan storeref.ResolvedPlan, cand
 		for _, row := range rows {
 			resolved[row.ID] = struct{}{}
 			outcome := l.restoreRoute(leg.store, row, false)
-			report.legReads += outcome.writes
+			report.legReads += outcome.reads + outcome.writes
 			switch {
 			case outcome.restored:
 				report.restored++
@@ -907,7 +913,7 @@ func (l *routeRecoveryLane) backstopLeg(leg planeLeg) routeRecoveryReport {
 	for _, row := range rows {
 		returned[row.ID] = struct{}{}
 		outcome := l.restoreRoute(store, row, true)
-		report.legReads += outcome.writes
+		report.legReads += outcome.reads + outcome.writes
 		switch {
 		case outcome.restored:
 			report.restored++
@@ -1002,6 +1008,7 @@ type routeRestoreOutcome struct {
 	restored    bool
 	flapping    bool
 	quarantined bool
+	reads       int // the workflow guard's round trips
 	writes      int
 	err         error
 }
@@ -1014,7 +1021,10 @@ type routeRestoreOutcome struct {
 // what keeps a claim that landed since the scan from being clobbered — a claim
 // flips the bead to in_progress and consumes gc.routed_to in one update (ga-sa0,
 // ga-bgu).
-func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, backstop bool) routeRestoreOutcome {
+//
+// A workflowTakeover bead costs several reads here, so only the off-tick passes
+// hand one in.
+func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, backstop bool) (out routeRestoreOutcome) {
 	route := carriedPoolRoute(live)
 	if route == "" || live.Status != "open" || strings.TrimSpace(live.Assignee) != "" {
 		if backstop {
@@ -1026,9 +1036,28 @@ func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, bac
 		}
 		return routeRestoreOutcome{}
 	}
-	// Held by a workflow is no failed re-check: nothing is counted or quarantined.
-	if held, err := openWorkflowHolds(store, live); held || err != nil {
-		return routeRestoreOutcome{err: err}
+	if workflowTakeover(live) {
+		reader := beads.HandlesFor(store).Live
+		held, reads, err := openWorkflowHolds(reader, live)
+		defer func() { out.reads = reads }()
+		if err != nil {
+			return routeRestoreOutcome{err: err}
+		}
+		if held {
+			return l.keepHeld(store, live)
+		}
+		// A sling may have started during those reads, and it leaves
+		// gc.routed_to empty too: write only over an unchanged row.
+		again, err := reader.Get(live.ID)
+		reads++
+		if err != nil {
+			return routeRestoreOutcome{err: fmt.Errorf("bead %s: re-reading after the workflow check: %w", live.ID, err)}
+		}
+		if again.Status != live.Status || again.Assignee != live.Assignee ||
+			!again.UpdatedAt.Equal(live.UpdatedAt) || !maps.Equal(again.Metadata, live.Metadata) {
+			l.deferToLedger([]string{live.ID})
+			return routeRestoreOutcome{}
+		}
 	}
 
 	l.mu.Lock()
@@ -1099,6 +1128,26 @@ func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, bac
 		return routeRestoreOutcome{writes: 1, err: fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", live.ID, route, err)}
 	}
 	return routeRestoreOutcome{restored: true, writes: 1}
+}
+
+// keepHeld records a bead an open workflow holds. Its re-check passed, so no
+// failure stands and a quarantine mark is stale. The end of the workflow does
+// not name the bead, so the off-tick poller looks at it again on its next poll.
+func (l *routeRecoveryLane) keepHeld(store beads.Store, live beads.Bead) routeRestoreOutcome {
+	l.mu.Lock()
+	delete(l.consecutiveRecheckFailures, live.ID)
+	l.mu.Unlock()
+	l.deferToLedger([]string{live.ID})
+	if !isRouteRecoveryQuarantined(live) {
+		return routeRestoreOutcome{}
+	}
+	if err := store.SetMetadataBatch(live.ID, map[string]string{
+		beadmeta.RouteQuarantineMetadataKey:       "",
+		beadmeta.RouteQuarantineReasonMetadataKey: "",
+	}); err != nil {
+		return routeRestoreOutcome{writes: 1, err: fmt.Errorf("bead %s: clearing route-recovery quarantine: %w", live.ID, err)}
+	}
+	return routeRestoreOutcome{writes: 1}
 }
 
 // pruneRestoresLocked bounds the per-bead restore tally, which otherwise grows
