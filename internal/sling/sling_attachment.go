@@ -268,7 +268,10 @@ func (s attachmentScope) stores() []beads.Store {
 // write time). rootStore is queried for the roots themselves, which may live
 // in a different store when graph beads are relocated (deps.GraphStore).
 // The common case passes the same store for both.
-func liveConvoyTrackedWorkflowRoots(convoyStore beads.WorkStore, rootStore beads.GraphStore, beadID, formulaName string) ([]beads.Bead, error) {
+//
+// freshConvoyID names a convoy the caller has just created, which no root can
+// name yet; it is passed over. Empty looks up every tracking convoy.
+func liveConvoyTrackedWorkflowRoots(convoyStore beads.WorkStore, rootStore beads.GraphStore, beadID, formulaName, freshConvoyID string) ([]beads.Bead, error) {
 	beadID = strings.TrimSpace(beadID)
 	formulaName = strings.TrimSpace(formulaName)
 	if convoyStore == (beads.WorkStore{}) || rootStore == (beads.GraphStore{}) || beadID == "" || formulaName == "" {
@@ -311,6 +314,9 @@ func liveConvoyTrackedWorkflowRoots(convoyStore beads.WorkStore, rootStore beads
 		if strings.TrimSpace(convoy.Metadata[beadmeta.SyntheticMetadataKey]) != "true" {
 			continue
 		}
+		if convoy.ID == freshConvoyID {
+			continue
+		}
 		matches, err := rootStore.ListByMetadata(map[string]string{
 			beadmeta.InputConvoyIDMetadataKey: convoy.ID,
 		}, 0, beads.WithBothTiers)
@@ -344,7 +350,7 @@ func liveConvoyTrackedWorkflowRoots(convoyStore beads.WorkStore, rootStore beads
 // time, so the dry-run "Pre-check" line reflects real coverage instead of
 // reporting a vacuous "no existing molecule/wisp children" pass (#5420).
 func LiveConvoyTrackedWorkflowRoots(convoyStore beads.WorkStore, rootStore beads.GraphStore, beadID, formulaName string) ([]beads.Bead, error) {
-	return liveConvoyTrackedWorkflowRoots(convoyStore, rootStore, beadID, formulaName)
+	return liveConvoyTrackedWorkflowRoots(convoyStore, rootStore, beadID, formulaName, "")
 }
 
 // AttachmentLabel returns "workflow" or "molecule" based on the bead type.

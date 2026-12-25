@@ -4003,6 +4003,48 @@ func TestSlingAttachGraphFormulaConvoyFirstNoExistingRootProceeds(t *testing.T) 
 	}
 }
 
+// metadataKeyRecorder records the metadata keys a store is searched by.
+type metadataKeyRecorder struct {
+	beads.Store
+	keys []string
+}
+
+func (r *metadataKeyRecorder) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	for key := range filters {
+		r.keys = append(r.keys, key)
+	}
+	return r.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// A convoy this launch has just created can have no workflow, and each search
+// by its id or root key reads every bead (gc-37lb3u).
+func TestSlingAttachGraphFormulaSkipsLookupsForItsFreshConvoy(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	source, err := deps.Store.Create(beads.Bead{ID: "BL-42", Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &metadataKeyRecorder{Store: deps.GraphStore.Store}
+	deps.GraphStore = beads.GraphStore{Store: recorder}
+
+	s, err := New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.AttachFormula(context.Background(), "graph-work", source.ID, config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}, FormulaOpts{})
+	if err != nil {
+		t.Fatalf("AttachFormula: %v", err)
+	}
+	if result.WorkflowID == "" {
+		t.Fatal("WorkflowID = empty, want a live workflow root")
+	}
+	for _, key := range recorder.keys {
+		if key == beadmeta.InputConvoyIDMetadataKey || key == beadmeta.Graphv2RootKeyMetadataKey {
+			t.Errorf("searched the graph store by %s for a convoy this launch created", key)
+		}
+	}
+}
+
 // TestSlingAttachGraphFormulaForceRelaunchesDespiteLiveConvoyTrackedRoot
 // pins the --force escape hatch on the convoy-first path. The CLI advertises
 // --force as the override for exactly this ConflictError, so the guard added
@@ -4154,7 +4196,7 @@ func TestSlingAttachGraphFormulaMultiItemConvoyRootDoesNotBlockMemberLaunch(t *t
 	}
 	blocking := trackedGraphV2Root(t, deps.Store, convoy.ID, "graph-work", "open")
 
-	roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, member.ID, "graph-work")
+	roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, member.ID, "graph-work", "")
 	if err != nil {
 		t.Fatalf("liveConvoyTrackedWorkflowRoots: %v", err)
 	}
@@ -4213,7 +4255,7 @@ func TestLiveConvoyTrackedWorkflowRootsSkipsTerminalRoots(t *testing.T) {
 			}
 			trackedGraphV2Root(t, deps.Store, convoy.ID, "graph-work", tc.status)
 
-			roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, source.ID, "graph-work")
+			roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, source.ID, "graph-work", "")
 			if err != nil {
 				t.Fatalf("liveConvoyTrackedWorkflowRoots: %v", err)
 			}
