@@ -105,19 +105,31 @@ func TestCompactScriptFlattensWithoutABackup(t *testing.T) {
 	}
 }
 
-func TestCompactScriptIntegrityFailureRestoresThePreFlattenHead(t *testing.T) {
+// A flatten whose verification fails leaves HEAD and the working set as they
+// are: a commit a writer made on top of the flatten commit cannot fall off the
+// branch. The preflight branch keeps the old history and the marker names it.
+func TestCompactScriptIntegrityFailureLeavesHeadInPlace(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	out, err := fixture.run(t, "row_count_decreases", overThreshold)
 	if err == nil {
 		t.Fatalf("integrity failure reported success:\n%s", out)
 	}
+	if !strings.Contains(out, "leaving post-flatten HEAD=") {
+		t.Fatalf("want HEAD left in place:\n%s", out)
+	}
 	log := readCompactDoltLog(t, fixture)
-	if !strings.Contains(log, "DOLT_RESET('--soft', 'headcommit')") || strings.Contains(log, "DOLT_GC") {
-		t.Fatalf("want the head moved back and no GC:\n%s\n%s", out, log)
+	if strings.Contains(log, "DOLT_RESET('--soft', 'headcommit')") || strings.Contains(log, "DOLT_GC") {
+		t.Fatalf("integrity failure moved HEAD back or ran GC:\n%s\n%s", out, log)
 	}
 	marker, err := os.ReadFile(compactStateMarkerPath(fixture, "compact-quarantine"))
-	if err != nil || !strings.Contains(string(marker), "restored_head=headcommit") {
-		t.Fatalf("quarantine marker does not record the restore: %v\n%s", err, marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(marker), "flatten_preflight_head=headcommit") {
+		t.Fatalf("quarantine marker does not keep the pre-flatten head:\n%s", marker)
+	}
+	if strings.Contains(string(marker), "restored_head=") {
+		t.Fatalf("quarantine marker records a restore that must not happen:\n%s", marker)
 	}
 }
 

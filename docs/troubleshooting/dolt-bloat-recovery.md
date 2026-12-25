@@ -317,6 +317,12 @@ it. Where the tag goes:
 - **Root commit**: when the operator created
   `<cityPath>/.beads/dolt/<database>/.compact-full-history` before compact
   first saw the database.
+- The file is read only on that first sight. Afterwards the tag alone decides
+  what is compactable: commits after it are squashed at the threshold even if
+  the file has since been deleted. That is intended — new commits since the
+  first run may be flattened at the limit without the file. To keep a commit,
+  move the tag: `CALL DOLT_TAG('-d', 'gc-compact-base')`, then
+  `CALL DOLT_TAG('-m', '<message>', 'gc-compact-base', '<commit>')`.
 - **HEAD**: in every other case, such as `gc rig add --adopt` of an existing
   `.beads/`, a `bd bootstrap` or `dolt clone`, or a database that was never
   compacted before the upgrade. Everything up to that point is kept as it is.
@@ -585,6 +591,7 @@ should treat these strings as the current vocabulary:
 | `post-flatten value hash probe returned empty value` | The database hash query returned an empty value after flatten. |
 | `post-flatten value hash changed with row-count increase` | The database hash changed after at least one stable-table row-count gain. *(auto-clearable — see below)* |
 | `post-flatten value hash changed without row-count increase` | The database hash changed without a row-count gain. *(auto-clearable — see below)* |
+| `preflight branch not proven equal to HEAD` | A run found the `flatten_preflight_ref` branch holding history that HEAD does not contain and whose database value HEAD does not have. HEAD was not moved, the branch was kept. *(never auto-cleared)* |
 | `live database unavailable after compaction` | After a flatten or GC, the database's data-dir entry was gone or the server no longer served it with a resolvable HEAD. *(never auto-cleared — see below)* |
 
 Four of these reasons are known writer-race false positives and are
@@ -625,6 +632,24 @@ row preservation cannot be proven — **leave the marker in place**. The
 race-class auto-clear proves preservation from the same branch, and compact
 drops the branch itself once preservation is proven (auto-clear, or the next
 flatten whose integrity check passes), so full GC can reclaim the old history.
+
+While the branch exists, that proof is not taken on trust. At the start of each
+run, before anything can clear a marker or flatten, compact compares the branch
+with HEAD: HEAD must contain the branch's commit, or have the same database
+value (`DOLT_HASHOF_DB`, data and schema) as that commit or as the later commit
+the flatten squashed, which it reads from the reflog. Otherwise it quarantines
+the database with `preflight branch not proven equal to HEAD`, leaves HEAD and
+the branch alone, and the branch keeps the only copy of that history until you
+compare the two with `DOLT_DIFF_STAT('<branch>', HEAD)` / `DOLT_DIFF` and
+decide. A run that dies between the flatten commit and its check, or defers on a
+writer race, therefore cannot lead to a later flatten deleting history that was
+never proven equal.
+
+Two more rules make a restore safe. A flatten that fails its verification
+leaves HEAD where it is, so nothing a writer committed on top of the flatten
+commit falls off the branch. A restore that moves HEAD back (`--soft`) also puts
+back a commit that landed between its check and its reset, reading the reflog;
+when it cannot, it fails and names the commit instead of dropping it.
 
 Alert-cadence bookkeeping is deliberately separate from that evidence. The
 compactor stores `seen_count`, `notify_count`, and last-notified fields under

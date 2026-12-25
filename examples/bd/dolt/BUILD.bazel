@@ -106,6 +106,7 @@ go_test(
         "cleanup_test.go",
         "compact_backup_remotes_test.go",
         "compact_empty_git_remote_test.go",
+        "compact_flatten_proof_real_dolt_test.go",
         "compact_gc_quiescence_test.go",
         "compact_history_protection_real_dolt_test.go",
         "compact_history_protection_test.go",

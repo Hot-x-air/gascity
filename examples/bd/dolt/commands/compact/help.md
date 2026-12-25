@@ -103,6 +103,13 @@ author: every commit after the watermark is squashed, whichever city wrote it.
     `.compact-full-history` exists. Create that marker before deleting the tag
     only if no other city, clone, or client outside this city has ever written
     to this database, including before this city started using it.
+  - `.compact-full-history` is read only the first time compact sees a
+    database. After that the tag decides: commits after it are squashed when
+    the threshold is reached, and deleting the file later does not keep them.
+    That is intended: new commits since the first run may be flattened at the
+    limit without the file. To keep a commit, put the tag on it, or on the one
+    before it: `CALL DOLT_TAG('-d', 'gc-compact-base')` then
+    `CALL DOLT_TAG('-m', '<message>', 'gc-compact-base', '<commit>')`.
 
 ## Flags
 
@@ -231,15 +238,30 @@ quiet sample is enough to proceed: the check does not wait for a quiet period.
 
 Compact takes no backup and does not ask for one. Before it moves HEAD it puts
 the branch `__gc_compact_preflight_<database>` on the old HEAD; if that fails,
-the database is not flattened. The branch keeps the full old history until the
-flattened state is checked against the counts and hashes taken before, and is
-dropped just before the full GC that reclaims that history.
+the database is not flattened. Until the run proves that HEAD still has the
+old state, that branch may be the only copy of the history a flatten squashes,
+so nothing moves or drops it.
 
-A flatten that fails, is interrupted or does not pass verification moves HEAD
-back to where it was with `DOLT_RESET('--soft', ...)`, which leaves the working
-set alone. The quarantine marker records `restored_head`; the drift proof that
-can clear a marker then compares against the flatten commit. If a writer committed on top of the flatten commit, HEAD stays
-and the marker asks for manual repair.
+- A flatten commit that fails or is interrupted moves HEAD back to where it was
+  with `DOLT_RESET('--soft', ...)`, which leaves the working set alone. A commit
+  that landed between the check and that reset goes back onto the branch too,
+  from the reflog, so a restore never drops a commit; when it cannot be put
+  back, the run fails and names it.
+- A flatten that does not pass verification leaves HEAD where it is, so nothing
+  a writer committed on top of the flatten commit falls off the branch. It
+  quarantines the database for review and keeps the branch.
+- At the start of every run, while the branch exists, compact compares it with
+  HEAD before anything else can clear a marker or flatten: HEAD must contain the
+  branch's commit, or have the same database value (`DOLT_HASHOF_DB`, data and
+  schema) as that commit or as the later commit the flatten squashed. Anything
+  else quarantines the database as `preflight branch not proven equal to HEAD`
+  and keeps the branch. To accept HEAD, compare the two with
+  `DOLT_DIFF_STAT('<branch>', HEAD)` and `DOLT_DIFF`, then delete the branch and
+  the marker.
+- A run that defers on a proven writer race has just verified the flattened
+  state. It records the proof in its pending-GC marker and drops the branch, so
+  the retry's full GC can reclaim the old history. So does a flatten that
+  passes its check, just before that GC.
 
 ## Live-database gate
 

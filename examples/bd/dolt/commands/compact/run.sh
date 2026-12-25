@@ -94,9 +94,11 @@
 #     DOLT_GC --full but drops the deferred push; a pending-push marker is held
 #     for operator review.
 #   * No backup is taken or required: the pinned preflight branch (step 1a)
-#     keeps the old history until the flattened state is verified.
-#   * Restore on failure: a failed, interrupted or unverified flatten moves HEAD
-#     back with DOLT_RESET --soft, unless a later commit sits on top of it.
+#     keeps the old history. No run moves or drops it before proving HEAD's
+#     history still has that state; unproven means quarantine.
+#   * Restore on failure: a failed or interrupted flatten commit moves HEAD back
+#     with DOLT_RESET --soft and never drops a commit. A flatten that fails
+#     verification leaves HEAD where it is.
 #   * Provenance watermark: the Dolt tag gc-compact-base, stamped the first time
 #     the compactor sees a database (never under --dry-run). It goes on the root
 #     commit when root's child is a "compaction: flatten history" commit (a
@@ -3192,6 +3194,31 @@ reconcile_backup_remotes() {
   return 0
 }
 
+# head_before_reset_to DB COMMIT — the commit the branch held just before its
+# newest move to COMMIT, from the reflog; empty when unknown.
+head_before_reset_to() {
+  _hb_out=$(mktemp)
+  if dolt_query "$1" "SELECT commit_hash FROM dolt_reflog('main') LIMIT 20" >"$_hb_out" 2>/dev/null; then
+    awk -v t="$2" '{gsub(/[| ]/, "")} found {print; exit} $0 == t {found = 1}' "$_hb_out"
+  fi
+  rm -f "$_hb_out"
+}
+
+# squashed_commit DB BASE PIN — what the newest reset to BASE squashed: past the
+# preflight commit PIN when a writer committed after the pin, else PIN.
+squashed_commit() {
+  _sq=$(head_before_reset_to "$1" "$2")
+  case "$_sq" in
+    ''|*[!A-Za-z0-9]*) _sq="$3" ;;
+  esac
+  if [ "$_sq" != "$3" ]; then
+    _sq_common=$(query_single_cell "$1" "squashed commit ancestry probe failed" \
+      "SELECT DOLT_MERGE_BASE('$3', '$_sq')") || return 1
+    [ "$_sq_common" = "$3" ] || _sq="$3"
+  fi
+  printf '%s\n' "$_sq"
+}
+
 restore_head_if_current() {
   db="$1"
   head="$2"
@@ -3222,7 +3249,32 @@ restore_head_if_current() {
     rm -f "$restore_err_tmp"
     return 1
   fi
+  # A commit that landed between the HEAD check and the reset is no longer on
+  # the branch. Go back to it: a restore never drops a commit.
+  restore_target="$head"
+  restore_from="$expected_current"
+  for restore_attempt in 1 2 3; do
+    restore_dropped=$(head_before_reset_to "$db" "$restore_target")
+    case "$restore_dropped" in
+      ''|*[!A-Za-z0-9]*) break ;;
+    esac
+    [ "$restore_dropped" != "$restore_from" ] || break
+    if ! dolt_query "$db" "CALL DOLT_RESET('--soft', '$restore_dropped')" >/dev/null 2>"$restore_err_tmp"; then
+      printf 'compact: db=%s commit=%s landed during the restore and could not be put back (attempt %s) — manual repair required\n' \
+        "$db" "$restore_dropped" "$restore_attempt" >&2
+      emit_error_file "$db" "$restore_err_tmp"
+      rm -f "$restore_err_tmp"
+      return 1
+    fi
+    restore_from="$restore_target"
+    restore_target="$restore_dropped"
+  done
   rm -f "$restore_err_tmp"
+  if [ "$restore_target" != "$head" ]; then
+    printf 'compact: db=%s a commit landed while restoring pre-flatten HEAD=%s after %s; HEAD left at that commit=%s, older history stays on the preflight branch — manual repair required\n' \
+      "$db" "$head" "$reason" "$restore_target" >&2
+    return 1
+  fi
 
   restored_head=$(head_commit "$db" || true)
   if [ "$restored_head" != "$head" ]; then
@@ -3242,33 +3294,21 @@ restore_head_after_flatten_failure() {
   restore_head_if_current "$db" "$head" "$root" "flatten failure"
 }
 
-# restore_head_after_integrity_failure DB FLATTEN_HEAD — put the pre-flatten
-# HEAD back when the flatten commit is still the tip. A commit made on top of
-# it would drop off the branch, so then HEAD stays for manual repair. The
-# restored_head marker line tells the quarantine auto-clear to diff against
-# the flatten commit, not the restored HEAD.
-restore_head_after_integrity_failure() {
+preserve_head_after_integrity_failure() {
   db="$1"
   flatten_head="$2"
-  restore_target="${head_before_reset:-$head}"
   current_head=$(head_commit "$db" || true)
-  if [ -n "$restore_target" ] && [ -n "$flatten_head" ] && [ "$current_head" = "$flatten_head" ]; then
-    if restore_head_if_current "$db" "$restore_target" "$flatten_head" "integrity failure"; then
-      restore_marker=$(compact_marker_path "$quarantine_dir" "$db")
-      if [ -f "$restore_marker" ]; then
-        printf 'restored_head=%s\n' "$restore_target" >> "$restore_marker"
-      fi
-      return 0
-    fi
+  if [ -z "$current_head" ]; then
+    current_head="$flatten_head"
   fi
   printf 'compact: db=%s leaving post-flatten HEAD=%s in place after integrity failure; manual repair required before compaction or GC to avoid discarding possible writer data\n' \
-    "$db" "${current_head:-${flatten_head:-<empty>}}" >&2
+    "$db" "${current_head:-<empty>}" >&2
   return 0
 }
 
 # restore_interrupted_flatten DB — a run killed between the flatten's reset
 # and its commit leaves HEAD at the watermark with the pinned preflight branch
-# still ahead of it. Move HEAD back to the pin.
+# still ahead of it. Move HEAD back to what that reset left behind.
 restore_interrupted_flatten() {
   db="$1"
   interrupted_ref=$(preflight_evidence_ref "$db") || return 0
@@ -3282,12 +3322,91 @@ restore_interrupted_flatten() {
   [ -n "$interrupted_base" ] && [ "$interrupted_head" != "$interrupted_base" ] || return 0
   interrupted_now=$(head_commit "$db") || return 1
   [ "$interrupted_now" = "$interrupted_base" ] || return 0
+  interrupted_head=$(squashed_commit "$db" "$interrupted_base" "$interrupted_head") || return 1
   if [ -n "$dry_run" ]; then
     printf 'compact: db=%s an earlier flatten was interrupted — dry-run (would restore HEAD=%s)\n' \
       "$db" "$interrupted_head"
     return 0
   fi
   restore_head_if_current "$db" "$interrupted_head" "$interrupted_base" "interrupted flatten"
+}
+
+# commit_value DB COMMIT — database value hash (data and schema) at COMMIT.
+commit_value() {
+  query_single_cell "$1" "database value probe at commit $2 failed" \
+    "USE \`$1/$2\`; SELECT DOLT_HASHOF_DB('HEAD')"
+}
+
+# check_preflight_branch DB — the preflight branch may hold the only copy of
+# history a flatten squashed: a run can die between the flatten commit and its
+# comparison, or defer on a writer. No run moves or drops it before proving that
+# HEAD's history still has that state: HEAD contains the commit, or HEAD or the
+# first commit after the watermark has the same database value as that commit
+# or as the later one the flatten squashed (reflog). Otherwise the database is
+# quarantined and the branch stays for the operator.
+check_preflight_branch() {
+  db="$1"
+  pb_ref=$(preflight_evidence_ref "$db") || return 0
+  valid_branch_name "$pb_ref" || return 0
+  pb_pin=$(query_single_cell "$db" "preflight branch probe failed" \
+    "SELECT hash FROM dolt_branches WHERE name = '$pb_ref'") || return 1
+  [ -n "$pb_pin" ] || return 0
+  pb_head=$(head_commit "$db") || return 1
+  case "$pb_pin$pb_head" in
+    *[!A-Za-z0-9]*)
+      printf 'compact: db=%s preflight branch probe returned invalid commit=%s HEAD=%s — fail\n' \
+        "$db" "$pb_pin" "$pb_head" >&2
+      return 1
+      ;;
+  esac
+  [ -n "$pb_head" ] || return 1
+  [ "$pb_pin" != "$pb_head" ] || return 0
+  pb_common=$(query_single_cell "$db" "preflight branch ancestry probe failed" \
+    "SELECT DOLT_MERGE_BASE('$pb_pin', '$pb_head')") || return 1
+  [ "$pb_common" != "$pb_pin" ] || return 0
+
+  pb_kept=$(commit_value "$db" "$pb_pin") || return 1
+  pb_found=$(commit_value "$db" "$pb_head") || return 1
+  if [ -z "$pb_kept" ]; then
+    printf 'compact: db=%s database value probe at commit %s returned empty value — fail\n' "$db" "$pb_pin" >&2
+    return 1
+  fi
+  if [ "$pb_found" != "$pb_kept" ]; then
+    pb_base=$(compact_base_tag_hash "$db") || return 1
+    if [ -n "$pb_base" ]; then
+      pb_first=$(query_single_cell "$db" "flatten commit probe failed" \
+        "SELECT l.commit_hash FROM DOLT_LOG('$pb_base..$pb_head') l JOIN dolt_commit_ancestors a ON a.commit_hash = l.commit_hash WHERE a.parent_hash = '$pb_base' LIMIT 1") || return 1
+      if [ -n "$pb_first" ]; then
+        pb_found=$(commit_value "$db" "$pb_first") || return 1
+      fi
+      if [ "$pb_found" != "$pb_kept" ]; then
+        pb_squashed=$(squashed_commit "$db" "$pb_base" "$pb_pin") || return 1
+        if [ "$pb_squashed" != "$pb_pin" ]; then
+          pb_kept=$(commit_value "$db" "$pb_squashed") || return 1
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$pb_found" = "$pb_kept" ]; then
+    if [ -n "$dry_run" ]; then
+      printf 'compact: db=%s preflight branch=%s is proven equal to HEAD history — dry-run (would drop it)\n' "$db" "$pb_ref"
+      return 0
+    fi
+    unpin_preflight_evidence "$db"
+    printf 'compact: db=%s preflight branch=%s commit=%s is proven equal to HEAD history — dropped\n' \
+      "$db" "$pb_ref" "$pb_pin"
+    return 0
+  fi
+
+  printf 'compact: db=%s preflight branch=%s commit=%s is not proven equal to HEAD=%s — keeping the branch, quarantine. Compare them with DOLT_DIFF; to accept HEAD delete the branch and the quarantine marker\n' \
+    "$db" "$pb_ref" "$pb_pin" "$pb_head" >&2
+  [ -z "$dry_run" ] || return 1
+  head="$pb_pin"
+  flatten_head="$pb_head"
+  flatten_preflight_ref="$pb_ref"
+  write_quarantine_marker "$db" "preflight branch not proven equal to HEAD" || return 1
+  return 1
 }
 
 preserve_head_after_writer_race_defer() {
@@ -3322,6 +3441,15 @@ defer_writer_race_after_flatten() {
       "$db" "${current_head:-<empty>}" >&2
     return 1
   fi
+  # This run verified the flattened state and proved preservation: record why
+  # the branch may go, then drop it so the retry's full GC can reclaim the old
+  # history. A run that dies before the marker exists keeps the branch.
+  defer_marker=$(compact_marker_path "$pending_gc_dir" "$db")
+  {
+    printf 'preflight_proven_head=%s\n' "$flatten_head"
+    printf 'preflight_proven_ref=%s\n' "$(preflight_evidence_ref "$db" || true)"
+  } >> "$defer_marker"
+  unpin_preflight_evidence "$db"
   preserve_head_after_writer_race_defer "$db" "$flatten_head" || true
   return 0
 }
@@ -3696,6 +3824,12 @@ flatten_database() {
     return 0
   fi
 
+  # Before the marker logic, which can clear a marker and drop the branch:
+  # history the branch may be the only copy of is never moved or dropped
+  # without the proof in check_preflight_branch.
+  restore_interrupted_flatten "$db" || return 1
+  check_preflight_branch "$db" || return 1
+
   if has_compact_marker "$quarantine_dir" "$db"; then
     quarantine_marker=$(compact_marker_path "$quarantine_dir" "$db")
     quarantine_reason=$(compact_marker_value "$quarantine_dir" "$db" reason || true)
@@ -3714,12 +3848,7 @@ flatten_database() {
           autoclear_diff_from="$autoclear_marker_ref"
         fi
         autoclear_preserved_tables_tmp=$(mktemp)
-        # A run that moved HEAD back leaves nothing to compare against HEAD;
-        # compare with the flatten commit it moved off instead.
         autoclear_current_head=$(head_commit "$db" || true)
-        if [ -n "$(compact_marker_value "$quarantine_dir" "$db" restored_head || true)" ]; then
-          autoclear_current_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_head || true)
-        fi
         if [ -n "$autoclear_current_head" ] && \
            diff_stat_preserved_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" > "$autoclear_preserved_tables_tmp" && \
            db_root_drift_within_verified_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" "$autoclear_preserved_tables_tmp"; then
@@ -3984,8 +4113,6 @@ flatten_database() {
     push_remote_after_compaction "$db" "$pending_remote" "$pending_expected_remote_head" "${pending_expected_remote_head_verified:-0}" "retry" "$pending_compacted_from_head" "$pending_local_branch" "$pending_remote_branch"
     return $?
   fi
-
-  restore_interrupted_flatten "$db" || return 1
 
   if ! count=$(commit_count "$db"); then
     return 1
@@ -4443,11 +4570,11 @@ flatten_database() {
       "integrity_table_drift=${verify_counts_drift_details#;}" \
       "integrity_failure_guidance=$integrity_guidance" \
       "integrity_defer_blocked_by=${integrity_defer_blocked_by:-}" || {
-      restore_head_after_integrity_failure "$db" "$flatten_head" || true
+      preserve_head_after_integrity_failure "$db" "$flatten_head" || true
       rm -f "$preflight_tmp"
       return 1
     }
-    restore_head_after_integrity_failure "$db" "$flatten_head" || true
+    preserve_head_after_integrity_failure "$db" "$flatten_head" || true
     rm -f "$preflight_tmp"
     return 1
   fi
@@ -4456,11 +4583,11 @@ flatten_database() {
     printf 'compact: db=%s post-flatten value hash probe failed — quarantine and investigate before GC\n' \
       "$db" >&2
     write_quarantine_marker "$db" "post-flatten value hash probe failed" || {
-      restore_head_after_integrity_failure "$db" "$flatten_head" || true
+      preserve_head_after_integrity_failure "$db" "$flatten_head" || true
       rm -f "$preflight_tmp"
       return 1
     }
-    restore_head_after_integrity_failure "$db" "$flatten_head" || true
+    preserve_head_after_integrity_failure "$db" "$flatten_head" || true
     rm -f "$preflight_tmp"
     return 1
   fi
@@ -4468,11 +4595,11 @@ flatten_database() {
     printf 'compact: db=%s post-flatten value hash probe returned empty value — quarantine and investigate before GC\n' \
       "$db" >&2
     write_quarantine_marker "$db" "post-flatten value hash probe returned empty value" || {
-      restore_head_after_integrity_failure "$db" "$flatten_head" || true
+      preserve_head_after_integrity_failure "$db" "$flatten_head" || true
       rm -f "$preflight_tmp"
       return 1
     }
-    restore_head_after_integrity_failure "$db" "$flatten_head" || true
+    preserve_head_after_integrity_failure "$db" "$flatten_head" || true
     rm -f "$preflight_tmp"
     return 1
   fi
@@ -4539,11 +4666,11 @@ flatten_database() {
         "$db" "$preflight_hash" "$postflight_hash" >&2
       write_quarantine_marker "$db" "post-flatten value hash changed with row-count increase" \
         "database_value_hash_drift=before=$preflight_hash,after=$postflight_hash,category=row_count_gain_db_hash_drift" || {
-        restore_head_after_integrity_failure "$db" "$flatten_head" || true
+        preserve_head_after_integrity_failure "$db" "$flatten_head" || true
         rm -f "$preflight_tmp"
         return 1
       }
-      restore_head_after_integrity_failure "$db" "$flatten_head" || true
+      preserve_head_after_integrity_failure "$db" "$flatten_head" || true
       rm -f "$preflight_tmp"
       return 1
     else
@@ -4572,11 +4699,11 @@ flatten_database() {
       write_quarantine_marker "$db" "post-flatten value hash changed without row-count increase" \
         "database_value_hash_drift=before=$preflight_hash,after=$postflight_hash,category=same_row_count_db_hash_drift" \
         "db_root_drift_stat_tables=${db_root_drift_stat_tables:-unavailable}" || {
-        restore_head_after_integrity_failure "$db" "$flatten_head" || true
+        preserve_head_after_integrity_failure "$db" "$flatten_head" || true
         rm -f "$preflight_tmp"
         return 1
       }
-      restore_head_after_integrity_failure "$db" "$flatten_head" || true
+      preserve_head_after_integrity_failure "$db" "$flatten_head" || true
       rm -f "$preflight_tmp"
       return 1
     fi
