@@ -18,11 +18,14 @@ type poolAvailability struct {
 }
 
 // poolAvailabilityReads shares availability reads between the guarded creates
-// of one build. A create asks while it holds its identifier locks, and only a
+// of one build, or of one v2 create pass. A create asks while it holds its identifier locks, and only a
 // read that starts after it asked answers it, so the proof is as current as a
 // read of its own. One read runs at a time and every create that asks
 // meanwhile shares the next one: creates that ask together cost at most two
-// reads, however many they are. A nil *poolAvailabilityReads shares nothing.
+// reads, however many they are. In a longer wave a finished create's
+// successor asks during the next read and waits for the one after, so with n
+// creates at a time every two reads serve n of them. A nil
+// *poolAvailabilityReads shares nothing.
 type poolAvailabilityReads struct {
 	mu     sync.Mutex
 	next   *poolAvailabilityRead // not started; a create may still join it
@@ -71,5 +74,5 @@ func (v poolCreateView) readAvailability() poolAvailability {
 	if err != nil {
 		return poolAvailability{err: err}
 	}
-	return poolAvailability{open: open, sessions: session.ReadAvailabilityRows(beads.SessionStore{Store: v.store})}
+	return poolAvailability{open: open, sessions: sessionFrontDoor(v.store).ReadAvailabilityRows()}
 }

@@ -48,7 +48,7 @@ func TestReadAvailabilityRowsAnswersChecksLikeTheStore(t *testing.T) {
 	seed(false, "task", map[string]string{"session_name": "not-a-session"})
 
 	store := &countingListStore{Store: mem}
-	view := ReadAvailabilityRows(beads.SessionStore{Store: store})
+	view := NewStore(beads.SessionStore{Store: store}).ReadAvailabilityRows()
 	read := store.lists.Load()
 	held := map[string]bool{
 		"open-name": true, "open-alias": true, "open-agent": true, "open-template": true, "open-common": true,
@@ -72,13 +72,52 @@ func TestReadAvailabilityRowsAnswersChecksLikeTheStore(t *testing.T) {
 }
 
 func TestReadAvailabilityRowsKeepsEphemeralRows(t *testing.T) {
-	view := &availabilityRowsStore{rows: []beads.Bead{{
-		ID: "gc-wisp-1", Type: BeadType, Status: "open", Ephemeral: true,
+	mem := beads.NewMemStore()
+	if _, err := mem.Create(beads.Bead{
+		Title: "s", Type: BeadType, Labels: []string{LabelSession}, Ephemeral: true,
 		Metadata: map[string]string{"session_name": "held"},
-	}}}
-	err := EnsureSessionNameAvailableWithConfigForOwner(beads.SessionStore{Store: view}, nil, "held", "", "")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view := NewStore(beads.SessionStore{Store: mem}).ReadAvailabilityRows()
+	err := EnsureSessionNameAvailableWithConfigForOwner(view, nil, "held", "", "")
 	if !errors.Is(err, ErrSessionNameExists) {
 		t.Fatalf("name held by an ephemeral row = %v, want ErrSessionNameExists", err)
+	}
+}
+
+// TestReadAvailabilityRowsSeesPastTheCache pins that a name another process
+// put on a row is seen while the cache still prefers its own copy of that row,
+// which it does for seconds after a write of its own.
+func TestReadAvailabilityRowsSeesPastTheCache(t *testing.T) {
+	backing := beads.NewMemStore()
+	row, err := backing.Create(beads.Bead{
+		Title: "s", Type: BeadType, Labels: []string{LabelSession}, Metadata: map[string]string{"session_name": "old"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	if err := cache.Prime(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.SetMetadata(row.ID, "state", "active"); err != nil {
+		t.Fatal(err)
+	}
+	if err := backing.SetMetadataBatch(row.ID, map[string]string{"session_name": "taken", "alias": "taken-alias"}); err != nil {
+		t.Fatal(err)
+	}
+	live, err := cache.List(beads.ListQuery{Type: BeadType, IncludeClosed: true, Live: true})
+	if err != nil || len(live) != 1 || live[0].Metadata["session_name"] != "old" {
+		t.Fatalf("live list through the cache = %v, %v; want its own copy, or this test proves nothing", live, err)
+	}
+
+	view := NewStore(beads.SessionStore{Store: cache}).ReadAvailabilityRows()
+	if err := EnsureSessionNameAvailableWithConfigForOwner(view, nil, "taken", "", ""); !errors.Is(err, ErrSessionNameExists) {
+		t.Errorf("name taken behind the cache = %v, want ErrSessionNameExists", err)
+	}
+	if err := EnsureAliasAvailableWithConfig(view, nil, "taken-alias", ""); !errors.Is(err, ErrSessionAliasExists) {
+		t.Errorf("alias taken behind the cache = %v, want ErrSessionAliasExists", err)
 	}
 }
 
@@ -88,7 +127,7 @@ func TestReadAvailabilityRowsFailsClosed(t *testing.T) {
 		"partial": &beads.PartialResultError{Op: "list", Err: errors.New("leg failed")},
 	} {
 		store := &countingListStore{Store: beads.NewMemStore(), err: listErr}
-		view := ReadAvailabilityRows(beads.SessionStore{Store: store})
+		view := NewStore(beads.SessionStore{Store: store}).ReadAvailabilityRows()
 		if err := EnsureSessionNameAvailableWithConfigForOwner(view, nil, "free", "", ""); !errors.Is(err, listErr) {
 			t.Errorf("%s: name check = %v, want the read's error", name, err)
 		}

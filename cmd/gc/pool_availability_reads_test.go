@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +14,9 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// slowListStore makes each List take a second and counts them. closedErr,
-// when set, fails the reads that include closed rows.
+// slowListStore makes each List take a second of its synctest bubble's clock
+// and counts them. closedErr, when set, fails the reads that include closed
+// rows.
 type slowListStore struct {
 	*beads.MemStore
 	lists     atomic.Int64
@@ -23,7 +25,7 @@ type slowListStore struct {
 
 func (s *slowListStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.lists.Add(1)
-	time.Sleep(time.Second)
+	<-time.After(time.Second)
 	if query.IncludeClosed && s.closedErr != nil {
 		return nil, s.closedErr
 	}
@@ -38,9 +40,25 @@ func onePoolCity(requests int) *config.City {
 	}
 }
 
+// assertSharedReads checks a wave of creates against what one create costs.
+// With parallel creates at a time every two shared reads serve that many
+// (poolAvailabilityReads), so the wave may cost two reads per batch of them:
+// an upper bound, since which create asks first is up to the scheduler.
+func assertSharedReads(t *testing.T, creates, parallel int, measure func(creates int) (lists int64, took time.Duration)) {
+	t.Helper()
+	oneLists, oneTook := measure(1)
+	lists, took := measure(creates)
+	reads := 2 * ((creates + parallel - 1) / parallel)
+	t.Logf("1 create: %d lists, %v; %d creates: %d lists, %v, bound %d reads", oneLists, oneTook, creates, lists, took, reads)
+	if oneLists == 0 || lists > int64(reads)*oneLists || took > time.Duration(reads)*oneTook {
+		t.Fatalf("%d creates cost %d lists and %v, want at most %d times the %d lists and %v of one", creates, lists, took, reads, oneLists, oneTook)
+	}
+}
+
 // TestRealizePools_CreatesShareAvailabilityReads pins the cost of a create
-// wave: its creates prove their identifiers against shared reads, so more
-// creates do not read the session store more often or take longer.
+// wave: at most two reads of the session store for each
+// poolRealizeParallelism creates, the number that run at once, also in a wave
+// larger than that.
 func TestRealizePools_CreatesShareAvailabilityReads(t *testing.T) {
 	measure := func(creates int) (lists int64, took time.Duration) {
 		synctest.Test(t, func(t *testing.T) {
@@ -55,12 +73,36 @@ func TestRealizePools_CreatesShareAvailabilityReads(t *testing.T) {
 		})
 		return lists, took
 	}
-	twoLists, twoTook := measure(2)
-	allLists, allTook := measure(poolRealizeParallelism)
-	t.Logf("2 creates: %d lists, %v; %d creates: %d lists, %v", twoLists, twoTook, poolRealizeParallelism, allLists, allTook)
-	if allLists != twoLists || allTook != twoTook {
-		t.Fatalf("%d creates cost %d lists and %v, want the %d lists and %v of 2 creates", poolRealizeParallelism, allLists, allTook, twoLists, twoTook)
+	for _, creates := range []int{poolRealizeParallelism, 2*poolRealizeParallelism + 4} {
+		assertSharedReads(t, creates, poolRealizeParallelism, measure)
 	}
+}
+
+// TestCreateEffect_PassSharesAvailabilityReads is the same bound for the v2
+// allocator: the pool creates of one pass, run together, share their reads.
+func TestCreateEffect_PassSharesAvailabilityReads(t *testing.T) {
+	measure := func(creates int) (lists int64, took time.Duration) {
+		synctest.Test(t, func(t *testing.T) {
+			store := &slowListStore{MemStore: beads.NewMemStore()}
+			cfg := workerCity(20)
+			h := newCreateHarness(t, nil)
+			plans := make([]createPlan, creates)
+			for i := range plans {
+				plans[i] = workerPlan(cfg, fmt.Sprintf("c%d", i+1), i+1)
+				h.reserve(t, plans[i].ID)
+			}
+			start := time.Now()
+			h.runAll(t, &createPass{cfg: cfg, store: store}, plans...)
+			lists, took = store.lists.Load(), time.Since(start)
+			for _, plan := range plans {
+				if s := h.settlementOf(t, plan.ID); !s.Landed {
+					t.Fatalf("settlement %+v, want a landed create", s)
+				}
+			}
+		})
+		return lists, took
+	}
+	assertSharedReads(t, 6, 6, measure)
 }
 
 // TestRealizePools_UnreadableClosedRowsCreateNothing keeps the fail-closed
@@ -92,13 +134,13 @@ func TestPoolAvailabilityReads_AnswerStartsAfterTheAsk(t *testing.T) {
 			if started.Add(1) == 3 {
 				panic("injected")
 			}
-			time.Sleep(time.Second)
+			<-time.After(time.Second)
 			return poolAvailability{open: []session.Info{{CreatedAt: at}}}
 		}
 		var wg sync.WaitGroup
 		for i := range 5 {
 			wg.Go(func() {
-				time.Sleep(time.Duration(i) * 100 * time.Millisecond)
+				<-time.After(time.Duration(i) * 100 * time.Millisecond)
 				asked := time.Now()
 				got := reads.get(read)
 				if got.err != nil || got.open[0].CreatedAt.Before(asked) {

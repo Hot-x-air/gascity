@@ -78,6 +78,10 @@ type agentBuildParams struct {
 	// availabilityReads shares that lock-time census between the build's
 	// concurrent pool creates.
 	availabilityReads *poolAvailabilityReads
+	// createHistory, set while pools are realized, answers every planned
+	// create's terminal-cooldown check from one read of the session rows. The
+	// check is advisory, so rows as old as the realization are current enough.
+	createHistory func() *session.Store
 
 	// assignedWorkBeads is the actionable assigned-work snapshot for this
 	// build. Pool new-tier materialization uses it to avoid treating sessions

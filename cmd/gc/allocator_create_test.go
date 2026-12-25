@@ -210,7 +210,7 @@ func workerPlan(cfg *config.City, id string, slot int) createPlan {
 // lockedAliasRead reports whether q is a read the locked alias reservation
 // check depends on: an alias-keyed lookup, or the read of every session row,
 // closed ones included, that a guarded create answers that lookup from
-// (session.ReadAvailabilityRows).
+// (session.Store.ReadAvailabilityRows).
 func lockedAliasRead(q beads.ListQuery) bool {
 	if _, ok := q.Metadata["alias"]; ok {
 		return true

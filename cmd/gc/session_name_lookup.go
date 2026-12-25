@@ -384,8 +384,8 @@ func createPoolSessionBeadWithIdentifiers(
 	}
 	identity.AgentName = agentName
 	checkStore := store
-	if identity.AvailabilityRows.Store != nil {
-		checkStore = identity.AvailabilityRows.Store
+	if identity.AvailabilityRows != (beads.SessionStore{}) {
+		checkStore = identity.AvailabilityRows
 	}
 	seg := identity.Segments
 	segStart := seg.mark()

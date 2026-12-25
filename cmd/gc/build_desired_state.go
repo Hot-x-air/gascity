@@ -301,7 +301,11 @@ func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Age
 	if strings.TrimSpace(workDir) == "" {
 		return false
 	}
-	failedAt, found, err := sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
+	history := sessionFrontDoor(bp.beadStore)
+	if bp.createHistory != nil {
+		history = bp.createHistory()
+	}
+	failedAt, found, err := history.LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
 	if err != nil {
 		fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
 		return false
@@ -4453,6 +4457,10 @@ func realizePoolsDesiredSessionsAt(
 	desired map[string]TemplateParams,
 	stderr io.Writer,
 ) poolRealizeStats {
+	bp.createHistory = sync.OnceValue(func() *session.Store {
+		return session.NewStore(sessionFrontDoor(bp.beadStore).ReadAvailabilityRows())
+	})
+	defer func() { bp.createHistory = nil }()
 	var total poolRealizeStats
 	pools := make([]*poolRealization, 0, len(targets))
 	var wave []*poolRealization
@@ -6594,7 +6602,7 @@ type poolCreateView struct {
 	// trace record.
 	segments *poolCreateSegments
 	// reads, when set, shares the lock-time availability reads with the other
-	// creates of the build; nil reads for this create alone.
+	// creates of the build or create pass; nil reads for this create alone.
 	reads *poolAvailabilityReads
 }
 
