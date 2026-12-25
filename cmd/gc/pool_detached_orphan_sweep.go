@@ -208,8 +208,8 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 }
 
 // isDetachedHandoffOrphanCandidate reports whether b has the signature of a
-// fully-detached handoff orphan: open, unassigned, not on a dispatch hold, no
-// pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind, not
+// fully-detached handoff orphan: open, unassigned, not on a dispatch hold, not
+// at stage built, no pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind, not
 // taken over by a graph workflow, gc.work_branch set, and a session
 // back-reference — gc.session_id or gc.session_name — from which the pool route
 // can be recovered.
@@ -244,6 +244,11 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 		// next actor is not the pool that worked it. Restoring a route decides
 		// what to DO with the bead, which a hold answers (DispatchHoldLabels);
 		// once the hold lifts the bead is a candidate again.
+		return false
+	}
+	if strings.TrimSpace(b.Metadata[beadmeta.StageMetadataKey]) == beadmeta.StageBuilt {
+		// A finished handoff, not a failed one: the builder cleared the route so
+		// the pool would not claim the bead again while it waits for delivery.
 		return false
 	}
 	if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) != "" {
