@@ -13,6 +13,79 @@ import (
 	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
+func TestDispatchSkipTotalsSurviveQueueWritesAndRollback(t *testing.T) {
+	city := t.TempDir()
+	// A legacy writer changes the field in state.json, even after an
+	// upgrade and rollback. A re-upgrade must include both increments.
+	legacyWrite := func(n int64) {
+		t.Helper()
+		if err := WithState(city, func(state *State) error {
+			if state.DispatchSkips == nil {
+				state.DispatchSkips = make(map[string]int64)
+			}
+			state.DispatchSkips["not-running"] += n
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacyWrite(2)
+	for _, n := range []int64{4, 5} {
+		if err := RecordDispatchSkipsWithin(city, map[string]int64{"not-running": n}, LockWait()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacyWrite(3)
+
+	state, err := LoadState(city)
+	if err != nil || state.DispatchSkips["not-running"] != 5 {
+		t.Fatalf("state.json: skips = %v, err = %v; want legacy total 5", state.DispatchSkips, err)
+	}
+	got, err := LoadDispatchSkips(city)
+	if err != nil || got["not-running"] != 14 {
+		t.Fatalf("combined skips = %v, err = %v; want 14", got, err)
+	}
+}
+
+func TestZeroDispatchSkipDeltasDoNotWrite(t *testing.T) {
+	city := t.TempDir()
+	if err := RecordDispatchSkipsWithin(city, map[string]int64{"not-running": 0}, LockWait()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dispatchSkipsPath(city)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("zero delta created a sidecar or could not check it: %v", err)
+	}
+}
+
+func TestMalformedDispatchSkipDeltasDoNotBlockQueueWrites(t *testing.T) {
+	city := t.TempDir()
+	if err := WithState(city, func(state *State) error {
+		state.Pending = append(state.Pending, Item{ID: "seed"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dispatchSkipsPath(city), []byte("null"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDispatchSkips(city); err == nil {
+		t.Fatal("malformed sidecar was accepted")
+	}
+	if err := RecordDispatchSkipsWithin(city, map[string]int64{"not-running": 1}, LockWait()); err == nil {
+		t.Fatal("malformed sidecar was replaced")
+	}
+	if err := WithState(city, func(state *State) error {
+		state.Pending = append(state.Pending, Item{ID: "next"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadState(city)
+	if err != nil || len(state.Pending) != 2 {
+		t.Fatalf("queue pending count = %d, err = %v; want 2", len(state.Pending), err)
+	}
+}
+
 // holdQueueLock takes the city's nudge-queue lock from an independent handle
 // and holds it for the rest of the test, the way a separate controller process
 // would. It takes the same kernel lock WithState takes, so the contention it
