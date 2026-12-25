@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -255,6 +256,84 @@ func TestStarvedBypassUnvetoedOutsideItsScope(t *testing.T) {
 	}
 	if n := q.fake.CountCalls("ProgramStatusHoldRead", q.target.sessionName); n != 0 {
 		t.Fatalf("a turn on screen took %d hold reads, want none", n)
+	}
+}
+
+// Kills an unreadable screen that skips the record (PR 62 review, F1): with
+// the switch on and hold_mid_turn declared, a working record holds a starved
+// queue whose turn the screen cannot show, and one that shows no turn lets it
+// go by the default path. A pane whose record does not decide goes as without
+// the declaration.
+func TestStarvedBypassReadsTheRecordOnAnUnreadableTurn(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		state runtime.ProgramState
+		pane  bool // the pane declares the hold, so its record is read
+		want  bool
+	}{
+		{"working", runtime.ProgramWorking, true, false},
+		{"done", runtime.ProgramDone, true, true},
+		{"record not read", runtime.ProgramWorking, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q := newHeldQueue(t, runtime.ProgramStatusOn, c.state, "on", true)
+			q.fake.SetProgramHold(q.target.sessionName, c.pane)
+			q.sp.err = runtime.ErrIdleIndeterminate
+			if got := q.pass(t); got != c.want {
+				t.Fatalf("delivered %t, want %t", got, c.want)
+			}
+			sent := q.sends()
+			if !c.want {
+				if p, f, a := q.queue(t); len(sent) != 0 || p != 1 || f != 0 || a != 0 {
+					t.Fatalf("sends %+v, pending %d in-flight %d attempts %d; want the item held, uncharged", sent, p, f, a)
+				}
+				return
+			}
+			if len(sent) != 1 || sent[0].Method != "Nudge" {
+				t.Fatalf("sends %+v, want one on the default path", sent)
+			}
+		})
+	}
+}
+
+// Kills a starved nudge typed into an open dialog of a program whose dialogs
+// the screen parsers do not know (PR 66 review, F1): its Enter would pick the
+// highlighted option. The program's record says it waits for an answer, with
+// no hold_mid_turn declared, so nothing is sent until it does not.
+func TestStarvedBypassHoldsWhileTheRecordSaysBlocked(t *testing.T) {
+	q := newHeldQueue(t, runtime.ProgramStatusOn, runtime.ProgramBlocked, "on", false)
+	q.target.resolved = &config.ResolvedProvider{Name: "pi", ProgramStatus: holdBinding(false)}
+	q.fake.SetProgramHold(q.target.sessionName, false)
+	q.sp.err = runtime.ErrIdleIndeterminate
+	delivered, err := tryDeliverQueuedNudgesByPoller(q.target, q.store, q.store, q.sp, time.Hour, q.obs)
+	if delivered || !errors.Is(err, runtime.ErrPendingInteraction) || len(q.sends()) != 0 {
+		t.Fatalf("delivered %t, err %v, sends %+v; want held on the open dialog", delivered, err, q.sends())
+	}
+	if p, f, a := q.queue(t); p != 1 || f != 0 || a != 0 {
+		t.Fatalf("pending %d in-flight %d attempts %d; want the item pending, uncharged", p, f, a)
+	}
+	row := holdPaneRow(runtime.ProgramStatusOn, runtime.ProgramWorking, time.Now())
+	row.HoldDeclared = false
+	q.fake.SetProgramPane(q.target.sessionName, row)
+	if !q.pass(t) || len(q.sends()) != 1 {
+		t.Fatalf("sends %+v after the dialog closed, want one", q.sends())
+	}
+}
+
+// Kills a queued follow_up typed into the turn it was to follow (PR 66 review,
+// F4): a starved submit whose turn the screen cannot show waits for the
+// session's quiet, uncharged, and then goes once.
+func TestStarvedFollowUpWaitsOutAnUnreadableTurn(t *testing.T) {
+	f := newBusyQueuedNudgeFixture(t)
+	f.sp.err = runtime.ErrIdleIndeterminate
+	f.enqueue(t, newQueuedNudgeWithOptions("worker", "after this run, handle docs", nudgequeue.SourceSubmit, time.Now().Add(-10*time.Minute), queuedNudgeOptions{}))
+	if delivered, err := f.pass(); delivered || !errors.Is(err, runtime.ErrIdleIndeterminate) || len(f.sends()) != 0 {
+		t.Fatalf("delivered %t, err %v, sends %+v; want the submit held", delivered, err, f.sends())
+	}
+	quietAt := time.Now().Add(-2 * time.Hour)
+	f.obs.LastActivity = &quietAt
+	if delivered, err := f.pass(); !delivered || err != nil || len(f.sends()) != 1 {
+		t.Fatalf("delivered %t, err %v, sends %+v; want the submit once the session is quiet", delivered, err, f.sends())
 	}
 }
 

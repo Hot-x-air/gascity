@@ -926,7 +926,7 @@ func (cs *controllerState) startBeadEventWatcher(ctx context.Context) {
 // and is retained for tests and for a future diagnostic path that wants the
 // whole corpus converged now rather than in chunks.
 func (cs *controllerState) reconcileExecutionCompletions() {
-	ep, graphStores := cs.completionReconcileInputs(reconcilePlane)
+	ep, graphStores, _ := cs.completionReconcileInputs(reconcilePlane)
 	if ep == nil {
 		return
 	}
@@ -946,7 +946,7 @@ func (cs *controllerState) reconcileExecutionCompletionsDelta(ctx context.Contex
 	if len(rootIDs) == 0 {
 		return executionevent.NamedRootsResult{}
 	}
-	ep, graphStores := cs.completionReconcileInputs(runtimePlane)
+	ep, graphStores, _ := cs.completionReconcileInputs(runtimePlane)
 	if ep == nil {
 		return executionevent.NamedRootsResult{}
 	}
@@ -981,10 +981,13 @@ func (cs *controllerState) reconcileExecutionCompletionsDelta(ctx context.Contex
 // runtime-plane intent that cannot HAND a caller a ledger leg. It is expressed
 // here rather than in Plan() because that is the S4 relevance-descriptor surface
 // this slice was told not to grow.
-func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.Provider, []beads.GraphStore) {
+//
+// The third result names each store, position by position: the completions
+// sweep keeps its window of changed steps under that name across restarts.
+func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.Provider, []beads.GraphStore, []string) {
 	ep := cs.EventProvider()
 	if ep == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Graph coordination may be relocated from the city work store, while
@@ -998,6 +1001,7 @@ func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.P
 		// identity in production).
 		splitStrictWorkView(cs.cityBeadStore),
 	}
+	names := []string{"graph", "city"}
 	// A suspended rig is not swept: it runs nothing, and a bd read restarts
 	// its retired proxy and Dolt.
 	suspendedRigs := buildEffectiveSuspendedRigNames(cs.cfg, loadSuspensionStateBestEffort(cs.cityPath))
@@ -1024,11 +1028,13 @@ func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.P
 	sort.Strings(rigNames)
 	for _, name := range rigNames {
 		stores = append(stores, rigStores[name])
+		names = append(names, "rig:"+name)
 	}
 
 	seen := make(map[uintptr]struct{}, len(stores))
 	graphStores := make([]beads.GraphStore, 0, len(stores))
-	for _, store := range stores {
+	storeNames := make([]string, 0, len(stores))
+	for i, store := range stores {
 		store = uncachedBeadStore(store)
 		if store == nil {
 			continue
@@ -1040,13 +1046,14 @@ func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.P
 			seen[key] = struct{}{}
 		}
 		graphStores = append(graphStores, beads.GraphStore{Store: store})
+		storeNames = append(storeNames, names[i])
 		if plane == runtimePlane {
 			// The graph store leads the list, so the first surviving leg IS the
 			// class store this city serves the execution DAG from.
 			break
 		}
 	}
-	return ep, graphStores
+	return ep, graphStores, storeNames
 }
 
 // uncachedBeadStore peels the controller's policy/cache read layers so a

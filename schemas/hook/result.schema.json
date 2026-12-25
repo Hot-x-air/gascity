@@ -74,6 +74,40 @@
     },
     "drain_acknowledged": {
       "type": "boolean"
+    },
+    "timings_ms": {
+      "type": "object",
+      "description": "Where the claim spent its time, in milliseconds. The stages add up to at most total.",
+      "additionalProperties": false,
+      "required": [
+        "drain_probe",
+        "work_query",
+        "input_check",
+        "claim_write",
+        "total"
+      ],
+      "properties": {
+        "drain_probe": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work_query": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input_check": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "claim_write": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   },
   "allOf": [

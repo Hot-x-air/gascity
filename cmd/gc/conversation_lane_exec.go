@@ -490,16 +490,18 @@ func (e *conversationLaneExec) look(ctx context.Context, caps opjournal.Caps, wi
 // quiescence rule. Content short of the threshold, or for such a provider,
 // reads nothing. A look that fails holds, noted, but for a family whose
 // busy reading the runtime does not trust (runtime.ErrIdleIndeterminate),
-// which holds as legacy does, unnoted. As legacy's admit looks again before
-// its send, Deliver takes the look again right before it types
-// (starvedSendLook).
+// which holds unnoted unless its program's record decides (unreadTurnLook):
+// lane content goes after the running turn, and nothing shows that none runs.
+// A program that reports an open dialog holds unnoted too. As legacy's admit
+// looks again before its send, Deliver takes the look again right before it
+// types (starvedSendLook).
 func (e *conversationLaneExec) starvedBoundary(now, contentSince time.Time) bool {
 	if contentSince.IsZero() || now.Sub(contentSince) < laneBoundaryStarvedAfter || e.target.holdMidTurnWithoutRecord() {
 		return false
 	}
 	hold, err := e.starvedHold(e.target, now)
 	switch {
-	case errors.Is(err, runtime.ErrIdleIndeterminate):
+	case errors.Is(err, runtime.ErrIdleIndeterminate), errors.Is(err, runtime.ErrPendingInteraction):
 		return false
 	case err != nil:
 		e.note("boundary_starved", fmt.Errorf("reading session %s's turn for content its activity clock starved: %w", e.info.ID, err))

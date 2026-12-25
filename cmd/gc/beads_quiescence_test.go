@@ -377,7 +377,7 @@ func TestCompletionReconcileInputsSkipSuspendedRigs(t *testing.T) {
 		beadStores:    map[string]beads.Store{"alpha": beads.NewMemStore(), "beta": beads.NewMemStore()},
 		eventProv:     events.NewFake(),
 	}
-	_, fan := cs.completionReconcileInputs(reconcilePlane)
+	_, fan, _ := cs.completionReconcileInputs(reconcilePlane)
 	if len(fan) != 2 {
 		t.Fatalf("the sweep fans out to %d store(s), want 2 (city work + the unsuspended rig)", len(fan))
 	}

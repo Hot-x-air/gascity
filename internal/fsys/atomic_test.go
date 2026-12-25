@@ -1,6 +1,7 @@
 package fsys_test
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -346,4 +347,146 @@ func unusedPID(t *testing.T) int {
 	}
 	t.Skip("no unused PID candidate found on this host")
 	return 0
+}
+
+// methodsOf lists the recorded call methods in order, ignoring reads.
+func methodsOf(f *fsys.Fake) []string {
+	var out []string
+	for _, c := range f.Calls {
+		switch c.Method {
+		case "WriteFile", "Chmod", "SyncFile", "Rename", "SyncDir":
+			out = append(out, c.Method)
+		}
+	}
+	return out
+}
+
+func TestWriteFileAtomicDurable_SyncsFileBeforeRenameAndDirectoryAfter(t *testing.T) {
+	f := fsys.NewFake()
+	f.Dirs["/city/.gc/nudges"] = true
+	path := "/city/.gc/nudges/state.json"
+	if err := fsys.WriteFileAtomicDurable(f, path, []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("WriteFileAtomicDurable: %v", err)
+	}
+	want := []string{"WriteFile", "Chmod", "SyncFile", "Rename", "SyncDir"}
+	got := methodsOf(f)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("call order = %v, want %v", got, want)
+	}
+	var synced string
+	for _, c := range f.Calls {
+		switch c.Method {
+		case "SyncFile":
+			synced = c.Path
+			if c.Path == path {
+				t.Errorf("synced the final path, want the temp file")
+			}
+		case "SyncDir":
+			if c.Path != "/city/.gc/nudges" {
+				t.Errorf("SyncDir(%q), want the parent directory", c.Path)
+			}
+		}
+	}
+	if synced == "" || string(f.Files[path]) != "{}\n" {
+		t.Errorf("content = %q, synced temp = %q", f.Files[path], synced)
+	}
+}
+
+func TestWriteFileAtomic_DoesNotSync(t *testing.T) {
+	f := fsys.NewFake()
+	f.Dirs["/d"] = true
+	if err := fsys.WriteFileAtomic(f, "/d/x", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Calls {
+		if c.Method == "SyncFile" || c.Method == "SyncDir" {
+			t.Errorf("plain WriteFileAtomic called %s", c.Method)
+		}
+	}
+}
+
+func TestWriteFileAtomicDurable_FileSyncFailureLeavesTargetUntouched(t *testing.T) {
+	f := fsys.NewFake()
+	f.Dirs["/d"] = true
+	f.Files["/d/x"] = []byte("old")
+	boom := errors.New("disk on fire")
+	// The temp name is not known up front: fail every SyncFile.
+	failing := &syncFailFS{Fake: f, err: boom}
+	err := fsys.WriteFileAtomicDurable(failing, "/d/x", []byte("new"), 0o644)
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	if string(f.Files["/d/x"]) != "old" {
+		t.Errorf("target = %q, want old content kept", f.Files["/d/x"])
+	}
+	for name := range f.Files {
+		if name != "/d/x" {
+			t.Errorf("temp file %s left behind", name)
+		}
+	}
+}
+
+type syncFailFS struct {
+	*fsys.Fake
+	err error
+}
+
+func (s *syncFailFS) SyncFile(string) error { return s.err }
+
+func TestWriteFileAtomicDurable_DirectorySyncFailureIsReported(t *testing.T) {
+	f := fsys.NewFake()
+	f.Dirs["/d"] = true
+	boom := errors.New("dir sync failed")
+	f.Errors["/d"] = boom
+	err := fsys.WriteFileAtomicDurable(f, "/d/x", []byte("new"), 0o644)
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	var committed *fsys.CommittedWriteError
+	if !errors.As(err, &committed) {
+		t.Fatalf("err = %T %v, want *fsys.CommittedWriteError", err, err)
+	}
+	if committed.Path != "/d" {
+		t.Errorf("CommittedWriteError.Path = %q, want /d", committed.Path)
+	}
+	if string(f.Files["/d/x"]) != "new" {
+		t.Errorf("content = %q: the rename already happened", f.Files["/d/x"])
+	}
+}
+
+// bareFS hides the Syncer methods of the wrapped file system.
+type bareFS struct{ fsys.FS }
+
+func TestWriteFileAtomicDurable_RefusesAFileSystemThatCannotSync(t *testing.T) {
+	f := fsys.NewFake()
+	f.Dirs["/d"] = true
+	err := fsys.WriteFileAtomicDurable(bareFS{f}, "/d/x", []byte("x"), 0o644)
+	if !errors.Is(err, fsys.ErrSyncUnsupported) {
+		t.Fatalf("err = %v, want ErrSyncUnsupported", err)
+	}
+	if _, ok := f.Files["/d/x"]; ok || len(f.Calls) != 0 {
+		t.Errorf("wrote anyway: files=%v calls=%v", f.Files, f.Calls)
+	}
+}
+
+func TestWriteFileAtomicDurable_OSFS(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := fsys.WriteFileAtomicDurable(fsys.OSFS{}, path, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsys.WriteFileAtomicDurable(fsys.OSFS{}, path, []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "two\n" {
+		t.Fatalf("read = %q, %v", got, err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Errorf("directory has %d entries, want only state.json", len(entries))
+	}
+	if err := (fsys.OSFS{}).SyncFile(filepath.Join(dir, "missing")); err == nil {
+		t.Error("SyncFile of a missing file succeeded")
+	}
 }

@@ -589,10 +589,46 @@ func TestLaneStarvedBoundaryReprobeKeepsThePassesContentAge(t *testing.T) {
 	}
 }
 
+// TestLaneStarvedBoundaryReadsTheRecordOnAnUnreadableTurn: where the screen
+// cannot show the turn, the program's record decides for a provider that
+// declares hold_mid_turn under the switch on: a working one holds, one that
+// waits for an answer holds unnoted, and one that shows no turn lets the
+// content go, once.
+func TestLaneStarvedBoundaryReadsTheRecordOnAnUnreadableTurn(t *testing.T) {
+	s := newStarvedLane(t, "codex")
+	s.deps.cfg = codexAgentCity("on")
+	s.f.sp.ScreenReadErrors = map[string]error{s.f.name: runtime.ErrIdleIndeterminate}
+	noted := 0
+	s.deps.note = func(stage string, _ error) {
+		if stage == "boundary_starved" {
+			noted++
+		}
+	}
+	op := s.prompt(t, "k-unread-record", "starved on a turn only the record shows")
+	s.f.clk.Advance(10 * time.Minute)
+	for _, st := range []runtime.ProgramState{runtime.ProgramWorking, runtime.ProgramBlocked} {
+		s.f.sp.SetProgramPane(s.f.name, holdPaneRow(runtime.ProgramStatusOn, st, time.Now()))
+		if got := s.pass(t, op); got.Status == opjournal.StatusClosed {
+			t.Fatalf("op closed %+v while the record says %s; want it held", got.Outcome, st)
+		}
+		s.f.clk.Advance(laneBusyMax)
+	}
+	if typed := s.f.nudges(); len(typed) != 0 || s.looks == 0 || noted != 0 {
+		t.Fatalf("typed %+v, looks %d, noted %d; want nothing typed after a look, nothing noted", typed, s.looks, noted)
+	}
+	s.f.sp.SetProgramPane(s.f.name, holdPaneRow(runtime.ProgramStatusOn, runtime.ProgramDone, time.Now()))
+	if got := s.pass(t, op); got.Status != opjournal.StatusClosed || got.Outcome.Arm != opjournal.ArmSucceeded {
+		t.Fatalf("after the record says done: op %s %+v; want closed succeeded", got.Status, got.Outcome)
+	}
+	if typed := s.f.nudges(); len(typed) != 1 {
+		t.Fatalf("typed %+v; want the prompt once", typed)
+	}
+}
+
 // TestLaneStarvedBoundaryHoldsAnIndeterminateTurn: a family whose busy
 // reading the runtime does not trust (runtime.ErrIdleIndeterminate) cannot
-// show that no turn runs, so its starved content holds, as the legacy
-// poller's does, and the host is not told of a failure on every look.
+// show that no turn runs, so its starved content, which goes after the running
+// turn, holds, and the host is not told of a failure on every look.
 func TestLaneStarvedBoundaryHoldsAnIndeterminateTurn(t *testing.T) {
 	s := newStarvedLane(t, "gemini")
 	s.f.sp.ScreenReadErrors = map[string]error{s.f.name: runtime.ErrIdleIndeterminate}

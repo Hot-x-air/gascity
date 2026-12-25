@@ -124,6 +124,11 @@ type ListQuery struct {
 	// Legacy beads with zero UpdatedAt fall back to CreatedAt. Purge callers
 	// using CachingStore must also set Live: true to avoid stale cached timestamps.
 	UpdatedBefore time.Time
+	// UpdatedAfter matches beads whose UpdatedAt is after this timestamp, with
+	// the same CreatedAt fallback and the same need for Live as UpdatedBefore.
+	// Some backends compare in whole seconds, so a caller that must not miss a
+	// change at the boundary passes a slightly earlier time.
+	UpdatedAfter  time.Time
 	Limit         int
 	IncludeClosed bool
 	AllowScan     bool
@@ -232,13 +237,21 @@ type ReadyQuery struct {
 	// ExcludeLabels leaves out beads that carry any of these labels, as `bd
 	// ready --exclude-label` does. It is advisory on the same terms.
 	ExcludeLabels []string
+	// HasMetadataKey keeps beads whose metadata carries this key, as `bd ready
+	// --has-metadata-key` does. It is advisory on the same terms.
+	HasMetadataKey string
+	// Brief lets a store leave the free-form text (description, notes and the
+	// like) out of each row, as `bd ready --brief` does, for a caller that
+	// reads none of it. A store may return whole rows.
+	Brief bool
 }
 
 // IsZero reports whether q selects nothing beyond Ready's historical default:
 // every open, unblocked, main-tier bead.
 func (q ReadyQuery) IsZero() bool {
 	return q.Assignee == "" && q.Limit == 0 && q.TierMode == TierIssues &&
-		!q.Unassigned && len(q.MetadataEquals) == 0 && len(q.ExcludeLabels) == 0
+		!q.Unassigned && len(q.MetadataEquals) == 0 && len(q.ExcludeLabels) == 0 &&
+		q.HasMetadataKey == "" && !q.Brief
 }
 
 func readyQueryFromArgs(queries []ReadyQuery) ReadyQuery {
@@ -260,6 +273,7 @@ func (q ListQuery) HasFilter() bool {
 		len(q.Metadata) > 0 ||
 		!q.CreatedBefore.IsZero() ||
 		!q.UpdatedBefore.IsZero() ||
+		!q.UpdatedAfter.IsZero() ||
 		q.SeekAfter != nil
 }
 
@@ -337,6 +351,9 @@ func (q ListQuery) Matches(b Bead) bool {
 		return false
 	}
 	if !q.UpdatedBefore.IsZero() && !beadUpdatedReferenceTime(b).Before(q.UpdatedBefore) {
+		return false
+	}
+	if !q.UpdatedAfter.IsZero() && !beadUpdatedReferenceTime(b).After(q.UpdatedAfter) {
 		return false
 	}
 	if q.SeekAfter != nil && !q.SeekAfter.After(b, q.Sort) {

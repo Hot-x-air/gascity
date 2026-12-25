@@ -682,7 +682,28 @@ func enqueueQueuedNudgeUnless(cityPath string, store beads.NudgesStore, item que
 		deadline := clk.Now().Add(nudgeEnqueueMaintenanceBudget)
 		maintainNudgeQueue(state, ledger, now, deadline, clk)
 		if queuedNudgeExists(state, item.ID) {
-			return nil
+			// A duplicate already in flight or dead stays idempotently present.
+			// If the ID is only in Pending it may be the shadow this enqueue just
+			// saved and the recovery hook just rebuilt: drop that copy so the
+			// enqueue's own fields are stored and it still supersedes older
+			// same-reference entries below.
+			inPending := false
+			for _, existing := range state.Pending {
+				if existing.ID == item.ID {
+					inPending = true
+					break
+				}
+			}
+			if !inPending {
+				return nil
+			}
+			filtered := state.Pending[:0]
+			for _, existing := range state.Pending {
+				if existing.ID != item.ID {
+					filtered = append(filtered, existing)
+				}
+			}
+			state.Pending = filtered
 		}
 		if standsIn != nil && absorbQueuedNudge(state, standsIn) {
 			absorbed = true
@@ -1090,6 +1111,39 @@ func sortQueuedNudges(state *nudgeQueueState) {
 	nudgequeue.SortState(state)
 }
 
+func init() {
+	nudgequeue.SetCorruptRecovery(recoverNudgeQueueFromShadows)
+}
+
+// recoverNudgeQueueFromShadows rebuilds pending entries from open gc:nudge
+// shadow beads after state.json was unreadable. It runs outside the queue
+// lock. The shadow stores message and delivery fields but not attempts, batch
+// or lease state or dead/retired history, so recovery is at-least-once: in-flight
+// entries and entries whose committed ack or dead-letter shadow write had not
+// settled return to pending.
+func recoverNudgeQueueFromShadows(cityPath string) (*nudgequeue.State, error) {
+	store, handle, err := openOwnedNudgeBeadStoreErr(cityPath)
+	if handle != nil {
+		defer closeBeadStoreHandle(handle) //nolint:errcheck // best-effort
+	}
+	if err != nil {
+		return nil, fmt.Errorf("opening nudge shadow store: %w", err)
+	}
+	if store == (beads.NudgesStore{}) {
+		// Production cannot reach this pair (an opener returns either a store
+		// or an error), but never mistake a broken opener for a valid empty
+		// rebuild: leave the corrupt queue for retry.
+		return nil, fmt.Errorf("opening nudge shadow store: opener returned no store")
+	}
+	shadows, err := nudgeFrontDoor(store).OpenShadows()
+	if err != nil {
+		return nil, err
+	}
+	state := &nudgequeue.State{Pending: nudgequeue.ItemsFromOpenShadows(shadows)}
+	nudgequeue.SortState(state)
+	return state, nil
+}
+
 // withNudgeQueueState runs fn under the queue lock, waiting for it no longer
 // than nudgeQueueLockWait; verb names the holder for the lock telemetry
 // (observeNudgeQueueLock).
@@ -1471,6 +1525,39 @@ func (q *fileNudgeQueue) NextBatch(ct storebinding.ClaimTarget, now time.Time) (
 		return nil, err
 	}
 	return r.claimed, nil
+}
+
+// DueItems returns, from a lock-free snapshot, every item due at now that ct
+// may claim, in whatever batch: the pending items, then the in-flight ones
+// whose lease ran out. It judges no startup turn.
+func (q *fileNudgeQueue) DueItems(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error) {
+	state, err := q.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	match := fileClaimMatcher(ct)
+	live := func() map[string]struct{} {
+		ids, ok := ct.LiveFenceSessions()
+		if !ok {
+			return nil
+		}
+		return ids
+	}
+	var due []nudgequeue.Item
+	add := func(item nudgequeue.Item) {
+		if !item.DeliverAfter.After(now) && (item.ExpiresAt.IsZero() || item.ExpiresAt.After(now)) && match(item, live) {
+			due = append(due, item)
+		}
+	}
+	for _, item := range state.Pending {
+		add(item)
+	}
+	for _, item := range state.InFlight {
+		if !item.LeaseUntil.After(now) {
+			add(item)
+		}
+	}
+	return due, nil
 }
 
 // previewBatch is ClaimBatch's dry run for ct at now.

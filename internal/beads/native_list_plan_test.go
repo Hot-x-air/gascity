@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ func TestNativeDoltStoreListSendsItsPlan(t *testing.T) {
 		{Type: "message", Assignees: []string{"worker", "gc-1"}},
 		{Metadata: map[string]string{"alias": "worker"}, IncludeClosed: true, TierMode: TierBoth},
 		{Status: "in_progress", Assignees: []string{"worker"}},
+		{Metadata: map[string]string{"alias": "worker"}, TierMode: TierBoth},
 	}
 	for _, query := range queries {
 		var sent []issueops.ListRequest
@@ -38,6 +40,29 @@ func TestNativeDoltStoreListSendsItsPlan(t *testing.T) {
 			if !nativeListRequestsEqual(sent[i], plan[i]) {
 				t.Fatalf("List(%+v) request %d = %+v, plan says %+v", query, i, sent[i], plan[i])
 			}
+		}
+	}
+}
+
+// A lookup by metadata alone must not read the closed history (gc-ib08fr).
+func TestNativeListPlanExcludesClosedForAMetadataLookup(t *testing.T) {
+	metadata := map[string]string{"gc.source_bead_id": "gc-1"}
+	for _, tc := range []struct {
+		name  string
+		query ListQuery
+		want  []string
+	}{
+		{"metadata only", ListQuery{Metadata: metadata, Live: true}, []string{"closed"}},
+		{"closed wanted", ListQuery{Metadata: metadata, IncludeClosed: true}, nil},
+		{"status named", ListQuery{Metadata: metadata, Status: "closed"}, nil},
+		{"label keyed", ListQuery{Metadata: metadata, Label: "gc:session"}, nil},
+		{"assignee keyed", ListQuery{Metadata: metadata, Assignee: "worker"}, nil},
+		{"parent keyed", ListQuery{Metadata: metadata, ParentID: "gc-2"}, nil},
+		{"type keyed", ListQuery{Metadata: metadata, Type: "molecule"}, nil},
+		{"no metadata", ListQuery{AllowScan: true}, nil},
+	} {
+		if got := NativeListPlan(tc.query)[0].ExcludeStatus; !slices.Equal(got, tc.want) {
+			t.Errorf("%s: ExcludeStatus = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -96,7 +121,8 @@ func nativeListRequestsEqual(a, b issueops.ListRequest) bool {
 	if a.Status != b.Status || a.IssueType != b.IssueType || a.Assignee != b.Assignee ||
 		a.ParentID != b.ParentID || a.SortBy != b.SortBy || a.Reverse != b.Reverse ||
 		a.AllFlag != b.AllFlag || a.IncludeEphemeral != b.IncludeEphemeral || a.IncludeInfra != b.IncludeInfra ||
-		a.IncludeGates != b.IncludeGates || a.IncludeTemplates != b.IncludeTemplates {
+		a.IncludeGates != b.IncludeGates || a.IncludeTemplates != b.IncludeTemplates ||
+		!slices.Equal(a.ExcludeStatus, b.ExcludeStatus) {
 		return false
 	}
 	if (a.Limit == nil) != (b.Limit == nil) || (a.Limit != nil && *a.Limit != *b.Limit) {
