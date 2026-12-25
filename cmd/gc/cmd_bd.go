@@ -611,6 +611,20 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	if code, handled := maybeRouteBdByID(cityPath, rigName, bdArgs, stdout, stderr); handled {
 		return code
 	}
+	// A direct claim honors gc.exclude_claimants (bd_claim_exclusion.go). bd
+	// knows nothing of the key, so the bead is read here, before bd is asked,
+	// through the same bd front door the exact-ID write guard reads: one bd
+	// show, which also reports a short id bd resolves to a different bead.
+	// Opening the full store is what the write guard avoids (about 1.6 s on a
+	// production rig), and a store that does not answer refuses the claim
+	// rather than skipping the check.
+	if _, claim, _ := bdPassthroughClaim(bdArgs); claim {
+		store := bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+		if msg, refused := bdPassthroughClaimRefusal(store.Get, cityPath, cfg, bdArgs); refused {
+			fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+	}
 	if id, expectedAssignee, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok || err != nil {
 		if err != nil {
 			fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr

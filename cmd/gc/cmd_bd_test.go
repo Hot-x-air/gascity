@@ -2529,7 +2529,20 @@ exit 0
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			silentFallbackTestSetup(t, echoArgsFakeBdScript)
+			script := echoArgsFakeBdScript
+			// A claim reads the bead before bd runs, so its fake bd must
+			// answer show. The other cases never read.
+			if tc.name == "claim-passes-through" {
+				script = `#!/bin/sh
+if [ "$1" = "show" ]; then
+  printf '[{"id":"demo-abc","status":"open"}]\n'
+  exit 0
+fi
+echo "$@"
+exit 0
+`
+			}
+			silentFallbackTestSetup(t, script)
 
 			var stdout, stderr bytes.Buffer
 			got := doBd(tc.args, &stdout, &stderr)
@@ -3529,7 +3542,10 @@ func TestGcBdPassthroughIgnoresStaleAmbientBdBin(t *testing.T) {
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(`#!/bin/sh
 set -eu
-printf '{"id":"gc-1","status":"in_progress"}\n'
+case "$*" in
+  "show --json gc-1") printf '[{"id":"gc-1","status":"in_progress"}]\n' ;;
+  *) printf '{"id":"gc-1","status":"in_progress"}\n' ;;
+esac
 `), 0o755); err != nil {
 		t.Fatal(err)
 	}

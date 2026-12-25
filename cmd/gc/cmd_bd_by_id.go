@@ -341,6 +341,12 @@ func parseBdByIDOp(bdArgs []string) (bdByIDOp, bool) {
 	return bdByIDOp{}, false
 }
 
+// isBdClaimFlag lets the read-only passthrough guard recognize the claim flag
+// without adding raw claim argv to another file.
+func isBdClaimFlag(name string) bool {
+	return name == "--claim"
+}
+
 // parseBdByIDUpdateArgs parses the tail of `gc bd update`.
 //
 // rejected names the first flag that stopped this from being served, so the
@@ -1514,7 +1520,7 @@ func serveBdByIDResolved(door bdByIDClassDoor, op bdByIDOp, bdArgs []string, rig
 	case bdByIDShow:
 		return printBdByIDBead(resolution.Bead, op.JSON, door.bindingName(), stdout, stderr), true
 	case bdByIDClaim:
-		return doBdByIDClaim(resolution.Graph, op.ID, bdByIDClaimActor(), op.JSON, door.bindingName(), stdout, stderr), true
+		return doBdByIDClaim(resolution.Graph, door.CityPath, op.ID, bdByIDClaimActor(), op.JSON, door.bindingName(), stdout, stderr), true
 	case bdByIDRelease:
 		return doBdByIDReleaseIfCurrent(resolution.Graph, op.ID, op.Assignee, stdout, stderr), true
 	case bdByIDDepList:
@@ -1885,10 +1891,31 @@ func bdByIDClaimActor() string { return strings.TrimSpace(os.Getenv("BEADS_ACTOR
 // A conflict is reported to the operator as a non-zero exit, matching what the
 // bd passthrough does with a lost claim race; the conflict-is-not-an-error
 // property is about the store contract, not about the shell.
-func doBdByIDClaim(graph storebinding.GraphStore, id, assignee string, jsonOut bool, binding string, stdout, stderr io.Writer) int {
+func doBdByIDClaim(graph storebinding.GraphStore, cityPath string, id, assignee string, jsonOut bool, binding string, stdout, stderr io.Writer) int {
 	if assignee == "" {
 		fmt.Fprintf(stderr, "gc bd: claiming %s requires BEADS_ACTOR to name the claimant\n", id) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	// gc.exclude_claimants is checked fail-closed (bd_claim_exclusion.go): a
+	// read error refuses the claim; only an absent bead goes on to Claim,
+	// which reports it.
+	bead, err := graph.Get(id)
+	if msg, refused := bdClaimUnreadableRefusal(id, err); refused {
+		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if err == nil {
+		var cfg *config.City
+		if len(beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])) > 0 {
+			if cfg, err = loadCityConfig(cityPath, stderr); err != nil {
+				fmt.Fprintf(stderr, "gc bd: refusing to claim %s: its %s cannot be checked: %v\n", id, beadmeta.ExcludeClaimantsMetadataKey, err) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+		}
+		if msg, refused := bdClaimExclusionRefusal(cityPath, cfg, bead, assignee); refused {
+			fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 	}
 	claimed, ok, err := graph.Claim(id, assignee)
 	if err != nil {
