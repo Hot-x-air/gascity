@@ -1514,7 +1514,11 @@ func serveBdByIDResolved(door bdByIDClassDoor, op bdByIDOp, bdArgs []string, rig
 	case bdByIDShow:
 		return printBdByIDBead(resolution.Bead, op.JSON, door.bindingName(), stdout, stderr), true
 	case bdByIDClaim:
-		return doBdByIDClaim(resolution.Graph, op.ID, bdByIDClaimActor(), op.JSON, door.bindingName(), stdout, stderr), true
+		code := doBdByIDClaim(resolution.Graph, op.ID, bdByIDClaimActor(), op.JSON, door.bindingName(), stdout, stderr)
+		if code == 0 {
+			stampTargetedStepClaim(resolution.Bead, stderr)
+		}
+		return code, true
 	case bdByIDRelease:
 		return doBdByIDReleaseIfCurrent(resolution.Graph, op.ID, op.Assignee, stdout, stderr), true
 	case bdByIDDepList:
@@ -1870,6 +1874,13 @@ func bdReservedClassIDs(token string) []string {
 // and bd itself claims under — so a routed claim and a passthrough claim record
 // the same owner.
 func bdByIDClaimActor() string { return strings.TrimSpace(os.Getenv("BEADS_ACTOR")) }
+
+// bdArgsCarryClaim reports whether a bd passthrough argv asks for a claim. It
+// lives beside the claim verb because TestClaimCASStaysOnTheWorkerPullPath
+// allows the flag's literal only in the files that may claim.
+func bdArgsCarryClaim(args []string) bool {
+	return slices.Contains(args, "--claim") || slices.Contains(args, "--claim=true")
+}
 
 // doBdByIDClaim acquires a class-store bead for assignee through the closed
 // graph contract.
