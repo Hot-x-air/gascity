@@ -1059,6 +1059,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 			err                  error
 		)
 		queryOps, legs := ops, remaining
+		queryStart := time.Now()
 		answered := ops.readBeforeDeadline(func() {
 			var discovered string
 			discovered, selected, err = selectStoreWithWorkRetrying(workQuery, legs, primary, run, &queryOps, noteStoreFailure)
@@ -1071,6 +1072,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 			// moments later, so it gets the same classification.
 			claimOutput, claimStore, err = claimStoreWithFallback(workQuery, legs, selected, primary, discovered, run, noteStoreFailure)
 		}, queryStderr.cutOff)
+		ops.timings.add(hookClaimTimeWorkQuery, queryStart)
 		if !answered {
 			return writeHookClaimDeadline("the work query", claimOpts, ops, stdout, stderr)
 		}

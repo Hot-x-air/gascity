@@ -75,6 +75,7 @@ func TestNativeCreatedLimitPushdownGates(t *testing.T) {
 		{"desc with opt-in pushes", ListQuery{Sort: SortCreatedDesc, Limit: 5, AllowBackingCreatedLimit: true}, 5},
 		{"desc opt-in but seek strips", ListQuery{Sort: SortCreatedDesc, Limit: 5, AllowBackingCreatedLimit: true, SeekAfter: seek}, 0},
 		{"asc but seek strips", ListQuery{Sort: SortCreatedAsc, Limit: 5, SeekAfter: seek}, 0},
+		{"desc opt-in but updated-after strips", ListQuery{Sort: SortCreatedDesc, Limit: 5, AllowBackingCreatedLimit: true, UpdatedAfter: time.Unix(2, 0).UTC()}, 0},
 		{"desc opt-in but updated-before strips", ListQuery{Sort: SortCreatedDesc, Limit: 5, AllowBackingCreatedLimit: true, UpdatedBefore: time.Unix(2, 0).UTC()}, 0},
 		{"desc opt-in but plural assignees strips", ListQuery{Sort: SortCreatedDesc, Limit: 5, AllowBackingCreatedLimit: true, Assignees: []string{"a", "b"}}, 0},
 		{"wisp tier strips", ListQuery{Sort: SortCreatedDesc, Limit: 5, AllowBackingCreatedLimit: true, TierMode: TierWisps}, 0},

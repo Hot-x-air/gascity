@@ -497,6 +497,33 @@ func TestBdStoreGetInfraNotFoundIsNotErrNotFound(t *testing.T) {
 	}
 }
 
+// TestBdStoreListPushesUpdatedAfter: both legs of a two-tier list carry the
+// bound, so a changed-rows read is not a read of the whole ledger.
+func TestBdStoreListPushesUpdatedAfter(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, strings.Join(args, " "))
+		return []byte(`[]`), nil
+	}
+	s := beads.NewBdStore("/city", runner)
+	if _, err := s.List(beads.ListQuery{
+		UpdatedAfter:  time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC),
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(calls, "\n")
+	for _, want := range []string{"--updated-after 2026-01-03T00:00:00Z", `updated>"2026-01-03T00:00:00Z"`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("bd calls lack %q:\n%s", want, all)
+		}
+	}
+}
+
 func TestBdStoreListUsesDecodedUpdatedAtForUpdatedBefore(t *testing.T) {
 	cutoff := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
 	runner := func(_, name string, args ...string) ([]byte, error) {

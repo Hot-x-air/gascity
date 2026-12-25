@@ -217,7 +217,7 @@ func TestCityRuntimeDemandSnapshotFreshWakeIgnoresBlockedAssignedStep(t *testing
 				},
 				stderr: io.Discard,
 			}
-			cr.buildFnWithSessionBeads = func(cfg *config.City, sp runtime.Provider, store beads.Store, rigStores map[string]beads.Store, sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
+			cr.buildFnWithSessionBeads = func(cfg *config.City, sp runtime.Provider, store beads.Store, rigStores map[string]beads.Store, sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 				return buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now(), cfg, sp, store, rigStores, sessionBeads, trace, io.Discard)
 			}
 			sessionBeads, err := loadSessionBeadSnapshot(store)
@@ -275,7 +275,7 @@ func TestCityRuntimeDemandSnapshotFreshWakeReadinessIsStoreScoped(t *testing.T) 
 				cs:       &controllerState{eventProv: events.NewFake()},
 				stderr:   io.Discard,
 			}
-			cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+			cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 				return DesiredStateResult{
 					State:                 map[string]TemplateParams{},
 					ScaleCheckCounts:      map[string]int{"worker": 0},

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -786,6 +787,9 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 	if !query.CreatedBefore.IsZero() {
 		req.CreatedBefore = zeroTimePtr(query.CreatedBefore)
 	}
+	if !query.UpdatedAfter.IsZero() {
+		req.UpdatedAfter = zeroTimePtr(query.UpdatedAfter)
+	}
 	if nativeListPushableStatus(query.Status) || nativeListPushesRawOpen(query) {
 		req.Status = query.Status
 	}
@@ -832,7 +836,7 @@ func nativeListLimitPushdown(query ListQuery) int {
 	// SeekAfter, UpdatedBefore, plural Assignees and IDs are Go-side too
 	// (ListQuery.Matches), and each is a residual filter for the same reason:
 	// an earlier nonmatching row would take a requested ID's place in the page.
-	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 {
+	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || !query.UpdatedAfter.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 {
 		return 0
 	}
 	switch query.Sort {
@@ -898,6 +902,7 @@ func nativeReadyRequestFromReadyQuery(q ReadyQuery) issueops.ReadyRequest {
 	if len(q.MetadataEquals) > 0 {
 		req.MetadataFields = maps.Clone(q.MetadataEquals)
 	}
+	req.ExcludeLabels = slices.Clone(q.ExcludeLabels)
 	return req
 }
 

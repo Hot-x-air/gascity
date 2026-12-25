@@ -60,7 +60,7 @@ func TestCmdGCRootClosesReadAsControllerClosesOnACrossStoreGate(t *testing.T) {
 	}
 	for name, closeRoot := range map[string]func(store beads.Store, rootID, gateID string) error{
 		"gc hook --claim skipDoneWorkflow": func(store beads.Store, rootID, _ string) error {
-			return skipDoneWorkflow(store, rootID)
+			return skipDoneWorkflow(context.Background(), store, rootID)
 		},
 		"gc hook --claim failPurgedWorkflow": func(store beads.Store, rootID, _ string) error {
 			return failPurgedWorkflow(context.Background(), store, rootID)

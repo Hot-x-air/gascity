@@ -205,6 +205,11 @@ type SlingDeps struct {
 	// DirectSessionResolver optionally materializes direct graph assignee
 	// targets to concrete session bead IDs.
 	DirectSessionResolver graphroute.DirectSessionResolver
+
+	// freshInputConvoy is the input convoy this launch has just created. No
+	// workflow root can name it, so the lookups by it and by the root key it
+	// yields are skipped: each one reads every bead of the store (gc-37lb3u).
+	freshInputConvoy string
 }
 
 // moleculeTargetFor is the molecule target a compiled recipe's molecule is
@@ -1545,7 +1550,7 @@ func materializeCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 	}
 	privatizeAttachedRootOnlyWisp(recipe, sourceBeadID, deps.StoreRef)
 	var replacedRootID string
-	if graphWorkflow {
+	if graphWorkflow && !rootKeyedByFreshConvoy(recipe, deps) {
 		if err := closeFailedGraphV2Roots(graphStore, recipe); err != nil {
 			return nil, err
 		}
@@ -1723,6 +1728,13 @@ func closeFailedGraphV2RootsByKey(store beads.MoleculeTarget, key string) error 
 		}
 	}
 	return nil
+}
+
+// rootKeyedByFreshConvoy reports whether recipe's root is keyed by the input
+// convoy this launch created.
+func rootKeyedByFreshConvoy(recipe *formula.Recipe, deps SlingDeps) bool {
+	return deps.freshInputConvoy != "" && recipe != nil && len(recipe.Steps) > 0 &&
+		recipe.Steps[0].Metadata[beadmeta.InputConvoyIDMetadataKey] == deps.freshInputConvoy
 }
 
 func stampGraphV2RootMetadata(recipe *formula.Recipe, formulaName string, vars map[string]string, scopeKind, scopeRef string) {
