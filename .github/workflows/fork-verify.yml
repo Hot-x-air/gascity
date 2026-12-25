@@ -1,7 +1,7 @@
 name: fork-verify
 
-# Minimal fork-only CI for gascity forks. Verifies WIP feature branches
-# WITHOUT upstream's Blacksmith
+# Minimal fork-only CI for gascity forks. Verifies pull requests and WIP
+# feature branches WITHOUT upstream's Blacksmith
 # self-hosted runners, runner-policy gating, or secrets — none of which a fork
 # has. ubuntu-latest compiles the Dolt go-icu-regex CGO dependency cleanly; the
 # `unicode/regex.h` build failure is macOS-only (icu4c@78 header layout), so a
