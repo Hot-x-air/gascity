@@ -305,6 +305,8 @@ func cancelShellExecProcessGroup(cmd *exec.Cmd, pgid int) error {
 // [order.env], and dispatch vars) replace any inherited value.
 func mergeOrderExecEnv(environ, env []string) []string {
 	out := withoutSessionIdentityEnv(mergeRuntimeEnv(environ, nil))
+	// A nested order owns its outcome; never inherit its caller's file.
+	out = removeEnvKey(out, orders.ExecOutcomeFileEnv)
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
 		if ok {
@@ -1467,6 +1469,11 @@ func (idx *orderDispatchTrackingIndex) cached(key string) (entries map[string]or
 
 // readOnce answers key from the index, or runs read for it. Callers that arrive
 // while a read of key is running wait for that read instead of starting another.
+// Singleflight has no deadline of its own. The gate waiter can time out while
+// the shared read continues under the backend's limits: native Dolt's default
+// retry budget is 90 s (shorter for proxied reads), while the bd CLI fallback
+// allows up to 120 s per bd list invocation and three transient read attempts,
+// plus backoff. The shorter gate timeout bounds the caller, not this read.
 func (idx *orderDispatchTrackingIndex) readOnce(
 	key string,
 	read func() (map[string]orderTrackingSummary, error),
@@ -2285,6 +2292,12 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 	}
 
 	env, err := orderExecEnvWithError(cityPath, m.cfg, target, a, vars)
+	var outcomeFile *orderOutcomeFile
+	if err == nil {
+		// Don't launch an unmarked dispatch: gc bd could then wake a
+		// suspended scope while treating the call as deliberate.
+		outcomeFile, err = newDispatchedOrderOutcomeFile()
+	}
 	var output []byte
 	var execErrMsg string
 	// declared is the outcome file of a run that exited 0; its skipped/partial
@@ -2297,18 +2310,12 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 		outcome = orders.RunOutcomeExecEnvFailed
 		logDispatchError(m.stderr, "gc: order exec %s env failed: %s", scoped, redacted)
 	} else {
-		outcomeFile, outcomeErr := newOrderOutcomeFile()
-		if outcomeErr != nil {
-			// The order still runs; it just has nowhere to declare a skip.
-			logDispatchError(m.stderr, "gc: order %s: %v", scoped, outcomeErr)
-		} else {
-			env = append(env, outcomeFile.envEntry())
-			defer func() {
-				if err := outcomeFile.remove(); err != nil {
-					logDispatchError(m.stderr, "gc: order %s: %v", scoped, err)
-				}
-			}()
-		}
+		env = append(env, outcomeFile.envEntry())
+		defer func() {
+			if err := outcomeFile.remove(); err != nil {
+				logDispatchError(m.stderr, "gc: order %s: %v", scoped, err)
+			}
+		}()
 		output, err = m.execRun(ctx, a.Exec, target.ScopeRoot, env)
 		if err == nil {
 			declared = outcomeFile

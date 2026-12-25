@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/events"
@@ -16,8 +17,14 @@ import (
 // skipped/partial declaration to (see orders.ExecOutcomeFileEnv). It is
 // created before the command runs and removed after its result is read.
 type orderOutcomeFile struct {
-	path string
+	path        string
+	dispatchDir string
 }
+
+const (
+	dispatchedOrderDirPrefix = "gc-dispatched-order-"
+	dispatchedOrderOutcome   = "outcome.json"
+)
 
 // newOrderOutcomeFile creates an empty outcome file for one exec run.
 func newOrderOutcomeFile() (*orderOutcomeFile, error) {
@@ -31,6 +38,34 @@ func newOrderOutcomeFile() (*orderOutcomeFile, error) {
 		return nil, fmt.Errorf("closing exec order outcome file: %w", err)
 	}
 	return &orderOutcomeFile{path: path}, nil
+}
+
+// newDispatchedOrderOutcomeFile gives controller runs a live directory as
+// well as an outcome file. The directory marks the run even if the script
+// replaces or removes the file, and is removed when the run ends.
+func newDispatchedOrderOutcomeFile() (*orderOutcomeFile, error) {
+	dir, err := os.MkdirTemp("", dispatchedOrderDirPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("creating dispatched order outcome directory: %w", err)
+	}
+	f := &orderOutcomeFile{path: filepath.Join(dir, dispatchedOrderOutcome), dispatchDir: dir}
+	if err := os.WriteFile(f.path, nil, 0o600); err != nil {
+		_ = f.remove()
+		return nil, fmt.Errorf("creating dispatched order outcome file: %w", err)
+	}
+	return f, nil
+}
+
+// isDispatchedOrderOutcome distinguishes controller dispatch from a manual
+// order run without adding an environment variable. A process that inherits
+// the path after normal dispatch cleanup is not part of an active order.
+func isDispatchedOrderOutcome(path string) bool {
+	dir := filepath.Dir(path)
+	if filepath.Base(path) != dispatchedOrderOutcome || !strings.HasPrefix(filepath.Base(dir), dispatchedOrderDirPrefix) {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
 }
 
 // envEntry is the exec env entry that hands the file to the order.
@@ -50,6 +85,12 @@ func (f *orderOutcomeFile) read() (orders.ExecOutcome, bool, error) {
 
 // remove deletes the file; a file the order already removed is not an error.
 func (f *orderOutcomeFile) remove() error {
+	if f.dispatchDir != "" {
+		if err := os.RemoveAll(f.dispatchDir); err != nil {
+			return fmt.Errorf("removing dispatched order outcome directory: %w", err)
+		}
+		return nil
+	}
 	if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("removing exec order outcome file: %w", err)
 	}
