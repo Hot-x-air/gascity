@@ -150,16 +150,18 @@ func TestRunInitWithUsageReportsElapsedAndRetries(t *testing.T) {
 		calls := 0
 		cpu := []time.Duration{120 * time.Millisecond, 80 * time.Millisecond}
 		reported := false
+		var clock time.Time
 		out, usage, err := runInitWithUsage(
 			true,
+			func() time.Time { return clock },
 			func() (string, time.Duration, error) {
 				i := calls
 				calls++
 				if i == 0 {
-					time.Sleep(firstWait)
+					clock = clock.Add(firstWait)
 					return stallOut, cpu[i], errExit
 				}
-				time.Sleep(secondWait)
+				clock = clock.Add(secondWait)
 				return "ok", cpu[i], nil
 			},
 			func() error { return nil },
@@ -177,17 +179,19 @@ func TestRunInitWithUsageReportsElapsedAndRetries(t *testing.T) {
 		if usage.Retries != 1 {
 			t.Errorf("Retries = %d, want 1", usage.Retries)
 		}
-		if usage.Elapsed < firstWait+secondWait {
-			t.Errorf("Elapsed = %s, want at least %s across both attempts", usage.Elapsed, firstWait+secondWait)
+		if usage.Elapsed != firstWait+secondWait {
+			t.Errorf("Elapsed = %s, want %s across both attempts", usage.Elapsed, firstWait+secondWait)
 		}
 	})
 
 	t.Run("reports zero retries and elapsed without a stall", func(t *testing.T) {
 		const wait = 10 * time.Millisecond
+		var clock time.Time
 		out, usage, err := runInitWithUsage(
 			true,
+			func() time.Time { return clock },
 			func() (string, time.Duration, error) {
-				time.Sleep(wait)
+				clock = clock.Add(wait)
 				return "ok", 50 * time.Millisecond, nil
 			},
 			func() error { t.Fatal("reset called without a stall"); return nil },
@@ -196,8 +200,8 @@ func TestRunInitWithUsageReportsElapsedAndRetries(t *testing.T) {
 		if err != nil || out != "ok" {
 			t.Fatalf("got (%q, %v), want (ok, nil)", out, err)
 		}
-		if usage.CPU != 50*time.Millisecond || usage.Retries != 0 || usage.Elapsed < wait {
-			t.Fatalf("usage = %+v, want CPU 50ms, retries 0, elapsed >= %s", usage, wait)
+		if usage.CPU != 50*time.Millisecond || usage.Retries != 0 || usage.Elapsed != wait {
+			t.Fatalf("usage = %+v, want CPU 50ms, retries 0, elapsed %s", usage, wait)
 		}
 	})
 }

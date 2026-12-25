@@ -86,28 +86,30 @@ func (c *City) runInit(args ...string) (string, error) {
 // initRecoveringBDProxyOpenStall for an init that reports CPU time, and also
 // measures total elapsed wall time (proxy wait, reset and retry included) and
 // the retry count. The caller can gate on CPU without hiding elapsed time or
-// retries from its receipt.
+// retries from its receipt. now is the wall clock, a parameter so a test can
+// drive elapsed time without sleeping.
 func runInitWithUsage(
 	startedEmpty bool,
+	now func() time.Time,
 	run func() (string, time.Duration, error),
 	reset func() error,
 	report func(out string),
 ) (string, InitUsage, error) {
-	started := time.Now()
+	started := now()
 	out, cpu, err := run()
 	usage := InitUsage{CPU: cpu}
 	if err == nil || !isBDProxyOpenStall(out) || !startedEmpty {
-		usage.Elapsed = time.Since(started)
+		usage.Elapsed = now().Sub(started)
 		return out, usage, err
 	}
 	report(out)
 	if resetErr := reset(); resetErr != nil {
-		usage.Elapsed = time.Since(started)
+		usage.Elapsed = now().Sub(started)
 		return out, usage, fmt.Errorf("%w; resetting the city to retry the bd proxy-open stall: %w", err, resetErr)
 	}
 	retryOut, retryCPU, retryErr := run()
 	usage.CPU += retryCPU
-	usage.Elapsed = time.Since(started)
+	usage.Elapsed = now().Sub(started)
 	usage.Retries = 1
 	return retryOut, usage, retryErr
 }
@@ -121,6 +123,7 @@ func (c *City) runInitUsage(args ...string) (string, InitUsage, error) {
 	startedEmpty := dirIsEmpty(c.Dir)
 	return runInitWithUsage(
 		startedEmpty,
+		time.Now,
 		func() (string, time.Duration, error) { return RunGCWithCPUUsage(c.Env, "", args...) },
 		func() error { return resetBDProxiedCity(c.Dir) },
 		func(out string) {
