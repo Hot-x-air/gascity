@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
@@ -69,6 +71,50 @@ func carriedPoolRoute(b beads.Bead) string {
 		return ""
 	}
 	return strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey])
+}
+
+// openWorkflowHolds reports whether an open graph workflow holds the work bead
+// b. Such a bead carries gc.execution_routed_to from the sling restamp, and the
+// workflow's step is its job's only claimable item: restoring gc.routed_to from
+// the gc.run_target a release stamped let a second seat claim the bead itself
+// (gc-snsf.263). The route stays in gc.run_target, so a later pass restores it
+// once the workflow has ended, however it ended. A workflow member (it names a
+// root or a kind) is routed by its workflow and is never held. The roots are
+// read from b's own store, so a city with a relocated graph store is not covered.
+func openWorkflowHolds(store beads.Store, b beads.Bead) (bool, error) {
+	if strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) == "" ||
+		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" ||
+		strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) != "" {
+		return false, nil
+	}
+	// A --formula launch links the bead by workflow_id; a --on launch, the
+	// default formula included, links it only through its input convoy.
+	if id := strings.TrimSpace(b.Metadata["workflow_id"]); id != "" {
+		root, err := store.Get(id)
+		switch {
+		case errors.Is(err, beads.ErrNotFound):
+		case err != nil:
+			return false, fmt.Errorf("reading workflow %s of %s: %w", id, b.ID, err)
+		case !convoycore.IsTerminalStatus(root.Status):
+			return true, nil
+		}
+	}
+	convoys, err := convoycore.TrackingConvoysForItem(beads.WorkStore{Store: store}, b.ID)
+	if err != nil {
+		return false, fmt.Errorf("listing the convoys tracking %s: %w", b.ID, err)
+	}
+	for _, c := range convoys {
+		roots, err := store.ListByMetadata(map[string]string{beadmeta.InputConvoyIDMetadataKey: c.ID}, 0, beads.WithBothTiers)
+		if err != nil {
+			return false, fmt.Errorf("listing workflows of input convoy %s: %w", c.ID, err)
+		}
+		for _, root := range roots {
+			if !convoycore.IsTerminalStatus(root.Status) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // routeRecoveryLaneOf returns this runtime's lane, creating it on first use so a

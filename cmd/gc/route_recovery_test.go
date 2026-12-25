@@ -2,12 +2,14 @@ package main
 
 import (
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
 
 // TestRouteRecoveryBackstopLegRestoresCarriedWorkRoutes covers ga-n2d.4: after a controller restart,
@@ -490,6 +492,94 @@ func TestBackstopCountsRoutedWorkTheRuntimePlaneCannotSee(t *testing.T) {
 			}
 			if report.offPlaneRouted != tc.want {
 				t.Fatalf("off_plane_routed = %d, want %d: %s", report.offPlaneRouted, tc.want, tc.because)
+			}
+		})
+	}
+}
+
+// A seat that ends releases the ticket or review it held, and the release
+// stamps gc.run_target. While the bead's workflow is open its step is the only
+// claimable item; the pool route comes back once the workflow has ended
+// (gc-snsf.263: two seats started one job).
+func TestRouteRecoveryLeavesOneClaimableItemWhileAWorkflowHoldsTheBead(t *testing.T) {
+	for _, tc := range []struct {
+		name, pool string
+		extra      map[string]string
+		byID       bool // the workflow is named by workflow_id, not by an input convoy
+	}{
+		{name: "ticket", pool: "pi"},
+		{name: "review", pool: "reviewer"},
+		{name: "second ticket of a seat", pool: "pi", extra: map[string]string{"seat_ticket": "2@seat-1"}},
+		{name: "workflow_id link", pool: "pi", byID: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// As the sling restamp leaves it, then claimed by a seat.
+			metadata := map[string]string{beadmeta.ExecutionRoutedToMetadataKey: tc.pool}
+			for k, v := range tc.extra {
+				metadata[k] = v
+			}
+			if tc.byID {
+				metadata["workflow_id"] = "ROOT"
+			}
+			rootMetadata := map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow, beadmeta.WorkflowExpandedMetadataKey: "true"}
+			if !tc.byID {
+				rootMetadata[beadmeta.InputConvoyIDMetadataKey] = "CONVOY"
+			}
+			store := beads.NewMemStoreFrom(0, []beads.Bead{
+				{ID: "W", Title: "work", Type: "task", Status: "in_progress", Assignee: "seat-1", Metadata: metadata},
+				{ID: "CONVOY", Title: "input", Type: "convoy", Status: "open"},
+				{ID: "ROOT", Title: "workflow", Type: "task", Status: "in_progress", Metadata: rootMetadata},
+				{ID: "STEP", Title: "step", Type: "task", Status: "open", Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: tc.pool, beadmeta.RootBeadIDMetadataKey: "ROOT",
+				}},
+			}, nil)
+			if !tc.byID {
+				if err := store.DepAdd("CONVOY", "W", convoycore.TrackingDepType); err != nil {
+					t.Fatal(err)
+				}
+			}
+			claimable := func() []string {
+				t.Helper()
+				open, err := store.List(beads.ListQuery{Status: "open", AllowScan: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var ids []string
+				for _, b := range open {
+					if b.Assignee == "" && b.Metadata[beadmeta.RoutedToMetadataKey] == tc.pool {
+						ids = append(ids, b.ID)
+					}
+				}
+				return ids
+			}
+
+			held, err := store.Get("W")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := workAssignmentForStore(beads.WorkStore{Store: store}).ReleaseWorkBead(held, tc.pool); err != nil {
+				t.Fatal(err)
+			}
+			lane := newRouteRecoveryLane()
+			// Twice: a held bead must not count toward quarantine either.
+			for range 2 {
+				report := lane.backstopLeg(planeLeg{store: store})
+				if report.err != nil || report.quarantined != 0 {
+					t.Fatalf("backstop: err=%v quarantined=%d", report.err, report.quarantined)
+				}
+			}
+			if got := claimable(); !slices.Equal(got, []string{"STEP"}) {
+				t.Fatalf("claimable while the workflow is open = %v, want [STEP]", got)
+			}
+
+			for _, id := range []string{"STEP", "ROOT"} {
+				if err := store.Close(id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lane.backstopLeg(planeLeg{store: store})
+			if got := claimable(); !slices.Equal(got, []string{"W"}) {
+				t.Fatalf("claimable after the workflow ended = %v, want [W]", got)
 			}
 		})
 	}

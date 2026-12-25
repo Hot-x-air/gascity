@@ -1026,6 +1026,10 @@ func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, bac
 		}
 		return routeRestoreOutcome{}
 	}
+	// Held by a workflow is no failed re-check: nothing is counted or quarantined.
+	if held, err := openWorkflowHolds(store, live); held || err != nil {
+		return routeRestoreOutcome{err: err}
+	}
 
 	l.mu.Lock()
 	delete(l.consecutiveRecheckFailures, live.ID)
