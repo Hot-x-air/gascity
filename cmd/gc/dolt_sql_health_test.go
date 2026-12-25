@@ -573,7 +573,7 @@ esac
 			t.Setenv("GC_DOLT_PASSWORD", "")
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+			stubManagedDoltWriteProbeStamp(t)
 
 			state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "hq", false)
 			if err != nil {
@@ -664,7 +664,7 @@ esac
 	t.Setenv("GC_DOLT_PASSWORD", "")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	stubManagedDoltWriteProbeStamp(t)
 
 	report, err := managedDoltHealthCheckFor("127.0.0.1", "3311", "root", true, managedDoltHealthTarget{Database: "hq"})
 	if err != nil {
@@ -680,9 +680,10 @@ esac
 }
 
 // stubManagedDoltWriteProbeStamp gives the test its own stamp dir holding a
-// fresh write probe record for port and database.
-func stubManagedDoltWriteProbeStamp(t *testing.T, port, database string) string {
+// fresh write probe record for the test server's port and database.
+func stubManagedDoltWriteProbeStamp(t *testing.T) string {
 	t.Helper()
+	const port, database = "3311", "hq"
 	dir := t.TempDir()
 	previous := managedDoltWriteProbeStampDir
 	managedDoltWriteProbeStampDir = func() string { return dir }
@@ -724,7 +725,7 @@ esac
 		}
 	}
 
-	stamp := stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	stamp := stubManagedDoltWriteProbeStamp(t)
 	check("recent probe", false, "false", false)
 
 	old := time.Now().Add(-managedDoltWriteProbeInterval - time.Minute)
@@ -734,10 +735,10 @@ esac
 	check("old probe", false, "true", true)
 	check("after a failed probe", false, "true", true)
 
-	stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	stubManagedDoltWriteProbeStamp(t)
 	check("recovery", true, "true", true)
 
-	stamp = stubManagedDoltWriteProbeStamp(t, "3311", "hq")
+	stamp = stubManagedDoltWriteProbeStamp(t)
 	recordManagedDoltWriteProbe(stamp, "1 earlier-server")
 	check("restarted server", false, "true", true)
 }
