@@ -21,9 +21,17 @@ const jobs = [
   { name: 'ci / lint', conclusion: 'success', html_url: 'https://job/2', steps: [] },
 ];
 
-async function ask({ user = app, body = '/rerun-failed', runs = [run()], head = REPO, state = 'open', permission = 'read', onPr = true } = {}) {
+async function ask({ user = app, body = '/rerun-failed', runs = [run()], head = REPO, state = 'open', permission = 'read', onPr = true,
+  later = {}, unreadable } = {}) {
   const calls = [];
   const answers = [];
+  const failures = [];
+  // `later` is what the PR reads as from its second read on.
+  let reads = 0;
+  const pull = () => {
+    const now = { state, sha: 'a'.repeat(40), ...(reads++ && later) };
+    return { data: { state: now.state, head: { sha: now.sha, ref: 'fix/x', repo: { full_name: head } } } };
+  };
   const api = (name, result) => Object.assign(async args => {
     calls.push([name, args]);
     return result(args);
@@ -32,18 +40,21 @@ async function ask({ user = app, body = '/rerun-failed', runs = [run()], head = 
     paginate: async (method, args) => method(args),
     rest: {
       repos: { getCollaboratorPermissionLevel: api('permission', () => ({ data: { permission } })) },
-      pulls: { get: api('pr', () => ({ data: { state, head: { sha: 'a'.repeat(40), ref: 'fix/x', repo: { full_name: head } } } })) },
+      pulls: { get: api('pr', pull) },
       issues: { createComment: api('comment', ({ body }) => answers.push(body)) },
       actions: {
         listWorkflowRunsForRepo: api('runs', () => [...runs]),
-        listJobsForWorkflowRunAttempt: api('jobs', () => jobs),
+        listJobsForWorkflowRunAttempt: api('jobs', ({ run_id }) => {
+          if (run_id === unreadable) throw new Error('Server Error');
+          return jobs;
+        }),
         reRunWorkflowFailedJobs: api('rerun', () => ({})),
       },
     },
   };
   const context = { repo: { owner: 'o', repo: 'r' }, payload: { issue: { number: 7, ...(onPr && { pull_request: {} }) }, comment: { body, user } } };
-  await main(github, context, { info() {}, setFailed: message => assert.fail(message) });
-  return { calls, answer: answers.join('\n'), reran: calls.filter(([n]) => n === 'rerun').map(([, a]) => a.run_id) };
+  await main(github, context, { info() {}, setFailed: message => failures.push(message) });
+  return { calls, failures, answer: answers.join('\n'), reran: calls.filter(([n]) => n === 'rerun').map(([, a]) => a.run_id) };
 }
 
 test('the App reruns the failed jobs of the present head and is told the first failure', async () => {
@@ -104,15 +115,34 @@ test('never cancels and never starts another workflow', async () => {
   assert.match((await ask({ runs: [run({ conclusion: 'success' })] })).answer, /Nothing to rerun/);
 });
 
+test('a head that moves or a PR that closes before the rerun call gets no rerun', async () => {
+  for (const later of [{ sha: 'b'.repeat(40) }, { state: 'closed' }]) {
+    const { reran, answer } = await ask({ later, runs: [run(), run({ id: 2, workflow_id: 11 })] });
+    assert.deepEqual(reran, [], JSON.stringify(later));
+    assert.match(answer, /head moved or the PR closed while this ran, so nothing more was rerun/);
+    assert.doesNotMatch(answer, /Nothing to rerun/);
+  }
+});
+
+test('an error on one run keeps the answer for the runs already started, and the job is red', async () => {
+  const { reran, answer, failures } = await ask({ unreadable: 2, runs: [run(), run({ id: 2, workflow_id: 11, name: 'ci-policy' })] });
+  assert.deepEqual(reran, [1]);
+  assert.match(answer, /Started the failed jobs[\s\S]*tools-ci[\s\S]*first failure[\s\S]*Not rerun:[\s\S]*ci-policy[\s\S]*Server Error/);
+  assert.equal(failures.length, 1);
+});
+
 test('the workflow: a comment only, the two permissions, no checkout, no shell and no comment text in code', () => {
   assert.match(workflow, /\non:\n {2}issue_comment:[^\n]*\n {4}types: \[created\]\n\n/);
-  assert.match(workflow, /\npermissions:\n {2}actions: write\n {2}pull-requests: write\n\njobs:\n/);
-  assert.equal(workflow.match(/permissions:/g).length, 1);
+  // No grant for the workflow as a whole; the one job holds the two scopes.
+  assert.match(workflow, /\npermissions: \{\}\n\njobs:\n/);
+  assert.match(workflow, /\n {4}permissions:\n {6}actions: write\n {6}pull-requests: write\n {4}#/);
+  assert.equal(workflow.match(/permissions:/g).length, 2);
   assert.equal(workflow.match(/uses:/g).length, 1);
   assert.match(workflow, /uses: actions\/github-script@[0-9a-f]{40} /);
   assert.doesNotMatch(workflow, /actions\/checkout|\brun:/);
   // No expression is pasted into the script, so comment text stays data.
   assert.equal(script.includes('${{'), false);
-  assert.match(workflow, /cancel-in-progress: false\n/);
+  // Every request waits its turn: a later comment does not replace a pending one.
+  assert.match(workflow, /cancel-in-progress: false\n {6}queue: max\n/);
   assert.match(workflow, /timeout-minutes: 5\n/);
 });

@@ -115,6 +115,11 @@ func TestWorkflowWritePermissionsAreJobScoped(t *testing.T) {
 		want     map[string]string
 	}{
 		{
+			file:     "rerun-failed.yml",
+			writeJob: "rerun",
+			want:     map[string]string{"actions": "write", "pull-requests": "write"},
+		},
+		{
 			file:     "docs-autofix.yml",
 			writeJob: "autofix",
 			want:     map[string]string{"contents": "write", "pull-requests": "write", "actions": "read"},
