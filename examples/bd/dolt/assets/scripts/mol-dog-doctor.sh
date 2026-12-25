@@ -187,7 +187,7 @@ if ! dolt_sql -q "SELECT active_branch()" >/dev/null 2>&1; then
     exit 0
 fi
 PROBE_END_MS=$(now_ms)
-LATENCY_MS=$((PROBE_END_MS - PROBE_START_MS))
+LATENCY_MS=$(elapsed_ms "$PROBE_START_MS" "$PROBE_END_MS")
 LATENCY_WARN=""
 if latency_should_warn "$LATENCY_MS" "$LATENCY_WARN_MS"; then
     LATENCY_WARN=" [WARN: latency ${LATENCY_MS}ms >= threshold ${LATENCY_WARN_MS}ms]"

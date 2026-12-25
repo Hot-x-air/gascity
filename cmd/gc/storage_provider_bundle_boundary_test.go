@@ -202,11 +202,57 @@ func TestStorageSurfaceCompilesIdenticallyWithAndWithoutCGO(t *testing.T) {
 	}
 }
 
+// sanctionedReplace is the one redirect this fork carries: beads from its own
+// fork at a released tag. Any other redirect, or a second one, is a finding.
+var sanctionedReplace = replaceDirective{
+	oldPath:    "github.com/steveyegge/beads",
+	newPath:    "github.com/Hot-x-air/beads",
+	newVersion: "v1.4.3",
+}
+
+// replaceViolations returns every directive but one sanctionedReplace.
+func replaceViolations(directives []replaceDirective) []replaceDirective {
+	var violations []replaceDirective
+	allowed := false
+	for _, directive := range directives {
+		unplaced := directive
+		unplaced.line = 0
+		if !allowed && unplaced == sanctionedReplace {
+			allowed = true
+			continue
+		}
+		violations = append(violations, directive)
+	}
+	return violations
+}
+
+func TestReplaceViolationsAllowOnlyTheBeadsFork(t *testing.T) {
+	const fork = "replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.3\n"
+	for name, tc := range map[string]struct {
+		goMod string
+		want  int
+	}{
+		"no replace":                {"module m\n", 0},
+		"the beads fork":            {fork, 0},
+		"another owner":             {"replace github.com/steveyegge/beads => github.com/evil/beads v1.4.3\n", 1},
+		"another version":           {"replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v9.9.9\n", 1},
+		"one version of beads only": {"replace github.com/steveyegge/beads v1.4.0 => github.com/Hot-x-air/beads v1.4.3\n", 1},
+		"a second replace":          {fork + "replace example.com/a => ./a\n", 1},
+		"the fork twice":            {fork + fork, 1},
+	} {
+		directives, malformed := replaceDirectives(tc.goMod)
+		if got := len(replaceViolations(directives)); got != tc.want || len(malformed) > 0 {
+			t.Errorf("%s: %d violations (malformed lines %v), want %d", name, got, malformed, tc.want)
+		}
+	}
+}
+
 // TestModuleGraphCarriesNoReplaceDirective is the module-graph guarantee a
 // downstream fork builds on: this repo's dependencies are exactly what its
-// manifest names, at released versions, with nothing redirected. It is the
-// tree-side companion to scripts/check-gomod-replace.sh's released-semver-only
-// policy — that script gates what a change adds, this arm gates the result.
+// manifest names, at released versions, with nothing redirected but
+// sanctionedReplace. It is the tree-side companion to
+// scripts/check-gomod-replace.sh's released-semver-only policy — that script
+// gates what a change adds, this arm gates the result.
 //
 // A replace this parser cannot read is a violation, not a pass: silently
 // ignoring a line we cannot parse is how a guard goes blind.
@@ -220,9 +266,10 @@ func TestModuleGraphCarriesNoReplaceDirective(t *testing.T) {
 	if len(malformed) > 0 {
 		t.Fatalf("go.mod has replace directives this guard cannot parse (lines %v); a manifest we cannot read is a violation, not a pass", malformed)
 	}
-	for _, directive := range directives {
-		t.Errorf("go.mod line %d replaces %q with %q; this module graph carries no replace directive, so a build resolves the dependencies the manifest names and nothing else",
-			directive.line, directive.oldPath, directive.newPath)
+	for _, directive := range replaceViolations(directives) {
+		t.Errorf("go.mod line %d replaces %q with %q %s; the only replace this module graph carries is %q => %q %s",
+			directive.line, directive.oldPath, directive.newPath, directive.newVersion,
+			sanctionedReplace.oldPath, sanctionedReplace.newPath, sanctionedReplace.newVersion)
 	}
 	if anyGoWorkFile(t, root) {
 		t.Error("the tree commits a go.work; a workspace redirects the module graph for every go invocation started at or below it")

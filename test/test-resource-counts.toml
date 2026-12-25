@@ -1085,6 +1085,11 @@ resource = "http_test_server"
 calls = 1
 
 [[count]]
+path = "cmd/gc/metadata_lookup_index_migration_unix_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "cmd/gc/metrics_lifecycle_test.go"
 resource = "cwd"
 calls = 6

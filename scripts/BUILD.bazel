@@ -83,6 +83,12 @@ sh_test(
     env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "270000000"},
 )
 
+sh_test(
+    name = "check_native_dependency_surface_rules_test",
+    srcs = ["test-check-native-dependency-surface.sh"],
+    data = ["check-native-dependency-surface.sh"],
+)
+
 go_test(
     name = "scripts_test",
     srcs = [
@@ -96,6 +102,7 @@ go_test(
         "bazel_callers_permissions_test.go",
         "bazel_darwin_check_test.go",
         "bazel_fork_cache_test.go",
+        "bazel_fork_shards_test.go",
         "bazel_fresh_merge_test.go",
         "bazel_go_repository_tools_test.go",
         "bazel_hermetic_cc_test.go",
