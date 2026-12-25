@@ -210,7 +210,7 @@ func sortedReadKeys[V any](m map[demandReadKey]V) []string {
 // TestDemandReadTrace_RecordsEveryLegOpTierRows is the demand pass's read
 // budget: the EXACT set of store reads one rebuild issues, each with its read
 // point, store label, operation, tier, row count and own duration. An extra
-// read (a second live Ready per store group) or a dropped one fails it.
+// read (a second Ready per store) or a dropped one fails it.
 //
 // The city leg is a plain store. The rig leg is a primed CachingStore over a
 // backing whose reads advance the clock, so its cached reads are in-memory
@@ -271,9 +271,8 @@ func TestDemandReadTrace_RecordsEveryLegOpTierRows(t *testing.T) {
 		{demandReadPointAssigned, rig, "ready", demandReadTierLive}:                 {2, advanceReady},
 		{demandReadPointUnassignedRouted, city, "list_open", demandReadTierLive}:    {0, -1},
 		{demandReadPointUnassignedRouted, rig, "list_open", demandReadTierLive}:     {2, advanceListOpenLive},
-		{demandReadPointDemand, city, "ready", demandReadTierCached}:                {0, -1},
-		{demandReadPointDemand, rig, "ready", demandReadTierCached}:                 {2, -1},
-		{demandReadPointDemand, rig, "ready", demandReadTierLive}:                   {2, advanceReady},
+		// No read at the demand point: no repair wrote, so it counts from the
+		// ready lists the assigned point read.
 	}
 	if got, exp := sortedReadKeys(reads), sortedReadKeys(wants); strings.Join(got, "\n") != strings.Join(exp, "\n") {
 		t.Fatalf("store_read set:\n got %v\nwant %v", got, exp)
@@ -506,7 +505,7 @@ func TestDemandReadTrace_FingerprintLabelsTheLegCanonically(t *testing.T) {
 		routedStepIn(t, binding.Store, "routed graph step")
 		tracer, cycle := demandTraceCycle(t, cr.cityPath, clk)
 
-		cr.readyDemandSnapshotFingerprint(cycle)
+		cr.readyDemandSnapshotFingerprint(cycle, &passReadyReads{})
 
 		records := demandTraceRecords(t, cr.cityPath, tracer, cycle)["demand_snapshot.store_read"]
 		if len(records) != 1 {
@@ -539,9 +538,9 @@ func TestDemandReadTrace_FingerprintLabelsTheLegCanonically(t *testing.T) {
 			},
 			stderr: io.Discard,
 		}
-		before := cr.readyDemandSnapshotFingerprint(nil)
+		before := cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{})
 		tracer, cycle := demandTraceCycle(t, cityPath, nil)
-		if traced := cr.readyDemandSnapshotFingerprint(cycle); traced != before {
+		if traced := cr.readyDemandSnapshotFingerprint(cycle, &passReadyReads{}); traced != before {
 			t.Fatalf("tracing changed the fingerprint: %q -> %q", before, traced)
 		}
 		records := demandTraceRecords(t, cityPath, tracer, cycle)["demand_snapshot.store_read"]
@@ -580,7 +579,7 @@ func TestDemandSubPhaseTrace_SecondPoolComputeExcludesTheBuild(t *testing.T) {
 		},
 		stderr: io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		clk.Advance(advanceCreate)
 		return DesiredStateResult{ScaleCheckCounts: map[string]int{"worker": 2}}
 	}
@@ -695,20 +694,24 @@ func TestBuildDesiredStateRecordsDemandSubPhases(t *testing.T) {
 	fields("assigned_repairs", map[string]int{"repair_ms": 1, "stamp_ms": 1, "canonicalize_ms": 1})
 	fields("unassigned_repairs", map[string]int{"beads": 2, "repair_ms": 1, "canonicalize_ms": 1, "collapse_ms": 1, "dispatcher_repair_ms": 1})
 
-	// Realization: one reuse and one create. The create's 1000ms and the
-	// create path's own metadata write (100ms) are Phase B; the reused seat's
-	// trigger binding is the one bind write (100ms). Each Phase C segment runs
-	// once per item, a step each.
+	// Realization: one reuse and one create, in one create wave. The create's
+	// 1000ms and the create path's own metadata write (100ms) are Phase B, and
+	// both land in the create's write segment; the create's eight segment
+	// clock reads are a step each inside the wave. The reused seat's trigger
+	// binding is the one bind write (100ms). Each Phase C segment runs once
+	// per item, a step each.
 	realize := fields("realize_pools", map[string]int{
-		"pools": 1, "requests": 2, "creates": 1, "create_errors": 0,
+		"pools": 1, "requests": 2, "creates": 1, "create_errors": 0, "create_waves": 1,
 		"bind_attempts": 2, "bind_writes": 1, "bind_errors": 0, "worktree_verifies": 0, "realized": 2,
-		"plan_ms": 1, "create_ms": 1101, "bind_ms": 102, "resolve_ms": 2, "side_effects_ms": 2,
+		"plan_ms": 1, "create_ms": 1109, "bind_ms": 102, "resolve_ms": 2, "side_effects_ms": 2,
+		"create_pre_lock_ms": 1, "create_lock_wait_ms": 1, "create_census_ms": 1,
+		"create_alias_ms": 1, "create_availability_ms": 1, "create_write_ms": 1101,
 	})
-	// The whole record: 1200ms of writes plus one step for each of the 17
+	// The whole record: 1200ms of writes plus one step for each of the 25
 	// clock reads inside it. A start left at the previous boundary would also
 	// count the compute segment.
-	if realize.DurationMS != 1217 {
-		t.Errorf("realize_pools duration_ms = %d, want 1217: its start must be reset at its own boundary", realize.DurationMS)
+	if realize.DurationMS != 1225 {
+		t.Errorf("realize_pools duration_ms = %d, want 1225: its start must be reset at its own boundary", realize.DurationMS)
 	}
 
 	// Sub-phases with no timed work inside measure one step; a start that

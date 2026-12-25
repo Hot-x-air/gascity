@@ -33,11 +33,31 @@ import (
 
 // ConflictError is returned when a graph workflow launch is blocked by one
 // or more already-live workflow roots for the same source bead. The CLI
-// maps this to exit code 3 and renders a `gc workflow delete-source`
-// cleanup hint; the API maps it to HTTP 409.
+// maps this to exit code 3 and renders a cleanup hint (`gc workflow
+// delete-source`, or `gc workflow delete <root> --force` for a convoy-tracked
+// root); the API maps it to HTTP 409.
 type ConflictError struct {
 	SourceBeadID string
 	WorkflowIDs  []string
+	// ConvoyTrackedWorkflowIDs is the subset of WorkflowIDs reachable only
+	// through the source bead's input-convoy tracking edge. Those roots carry
+	// no gc.source_bead_id, so `gc workflow delete-source` cannot clear them.
+	ConvoyTrackedWorkflowIDs []string
+}
+
+// HasSourceBeadRoots reports whether `gc workflow delete-source` can clear at
+// least part of the conflict: some root in WorkflowIDs is not convoy-tracked,
+// or WorkflowIDs names none (nothing to rule delete-source out).
+func (e *ConflictError) HasSourceBeadRoots() bool {
+	if len(e.WorkflowIDs) == 0 {
+		return true
+	}
+	for _, id := range e.WorkflowIDs {
+		if !slices.Contains(e.ConvoyTrackedWorkflowIDs, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // SourceStoreRefMetadataKey is the bead metadata key recording which store
@@ -76,9 +96,19 @@ const RunCanceledCloseReason = "run canceled via POST /runs/{id}/cancel"
 
 // HookSkipDoneWorkflowCloseReason is the close_reason `gc hook --claim`
 // stamps on every open bead under a workflow root (by gc.root_bead_id) whose
-// input convoy work is already terminal (cmd/gc skipDoneWorkflow, which keeps
+// input convoy work is already settled (cmd/gc skipDoneWorkflow, which keeps
 // its own copy; a cmd/gc test pins that the two agree).
-const HookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+const HookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already settled; nothing to do"
+
+// LegacyHookSkipDoneWorkflowCloseReason is the pre-settlement wording that
+// earlier gc hook --claim builds stamped. Gates closed with it before an
+// upgrade still have to read as controller closes, so dispatch keeps it in
+// controllerCloseReasons beside the current reason.
+const LegacyHookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+
+// WorkflowInputSweepCloseReason is the close_reason the controller's workflow
+// input sweep stamps on every open bead of a settled workflow root.
+const WorkflowInputSweepCloseReason = "workflow input sweep: input convoy work already settled; nothing to do"
 
 // HookInputPurgedWorkflowCloseReason is the close_reason `gc hook --claim`
 // stamps on every open bead under a graph.v2 workflow root (by

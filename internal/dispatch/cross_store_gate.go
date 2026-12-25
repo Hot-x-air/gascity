@@ -199,20 +199,23 @@ func crossStoreGateID(store beads.GraphStore, control beads.Bead, blockerID stri
 //   - POST /runs/{id}/cancel (sourceworkflow.RunCanceledCloseReason);
 //   - gc hook --claim's skip of a workflow whose input is already done, its
 //     retirement of a workflow whose input was purged
-//     (HookInputPurgedWorkflowCloseReason), and the order-tracking sweep of
+//     (HookInputPurgedWorkflowCloseReason), the controller's workflow input
+//     sweep (WorkflowInputSweepCloseReason), and the order-tracking sweep of
 //     stale order wisp subtrees (all close by gc.root_bead_id).
 //
 // A scope abort (scopeAbortSkippedCloseReason) closes only the members of one
 // scope, which a gate never is.
 var controllerCloseReasons = map[string]bool{
-	molecule.SubtreeClosedReason:                      true,
-	sourceworkflow.WorkflowSubtreeClosedReason:        true,
-	sourceworkflow.WorkflowSkippedCloseReason:         true,
-	sourceworkflow.RunCanceledCloseReason:             true,
-	workflowCanceledMemberCloseReason:                 true,
-	sourceworkflow.HookSkipDoneWorkflowCloseReason:    true,
-	sourceworkflow.HookInputPurgedWorkflowCloseReason: true,
-	sourceworkflow.StaleOrderWispCloseReason:          true,
+	molecule.SubtreeClosedReason:                         true,
+	sourceworkflow.WorkflowSubtreeClosedReason:           true,
+	sourceworkflow.WorkflowSkippedCloseReason:            true,
+	sourceworkflow.RunCanceledCloseReason:                true,
+	workflowCanceledMemberCloseReason:                    true,
+	sourceworkflow.HookSkipDoneWorkflowCloseReason:       true,
+	sourceworkflow.LegacyHookSkipDoneWorkflowCloseReason: true,
+	sourceworkflow.HookInputPurgedWorkflowCloseReason:    true,
+	sourceworkflow.WorkflowInputSweepCloseReason:         true,
+	sourceworkflow.StaleOrderWispCloseReason:             true,
 }
 
 // IsControllerClosedCrossStoreGate reports whether gate is a closed

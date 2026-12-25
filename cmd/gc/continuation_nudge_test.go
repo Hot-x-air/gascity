@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -813,6 +814,30 @@ func seedContinuationMarker(
 	}
 }
 
+// TestNudgeStalledPoolContinuations_TracesTheNudgeItSent: the phase's trace
+// names what this backstop sent, apart from the claim backstop's counts.
+func TestNudgeStalledPoolContinuations_TracesTheNudgeItSent(t *testing.T) {
+	const sessionName = "session-a"
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	session := continuationPoolSession("session-bead-a", sessionName)
+	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{session}, nil)
+	seedContinuationMarker(t, store, session, candidates[0], 0, now.Add(-idleClaimNudgeGrace-time.Second))
+	session = mustGetTestBead(t, store, session.ID)
+
+	fields := map[string]any{}
+	nudgeStalledPoolContinuations(continuationRunningFake(t, sessionName), continuationNudgeCfg(), store, []beads.Bead{session}, candidates, false, now, &bytes.Buffer{}).record(fields, "continuations")
+	want := map[string]any{
+		"continuations_seats":            1,
+		"continuations_examined":         1,
+		"continuations_nudges_sent":      1,
+		"continuations_notices_proposed": 0,
+	}
+	if !maps.Equal(fields, want) {
+		t.Fatalf("trace fields = %v, want %v", fields, want)
+	}
+}
+
 func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testing.T) {
 	const sessionName = "session-a"
 	sp := continuationRunningFake(t, sessionName)
@@ -866,6 +891,67 @@ func TestNudgeStalledPoolContinuations_ObserveNudgePersistBackoffAndCap(t *testi
 	}
 	if store.metadataWrites != writesAtCap {
 		t.Fatalf("past-cap metadata writes = %d, want unchanged %d", store.metadataWrites, writesAtCap)
+	}
+}
+
+// A continuation candidate on a template that configures a nudge is reminded
+// with the built-in claim line, not the configured text: that is the agent's
+// startup text, which can be a work procedure (issue #9196).
+func TestNudgeStalledPoolContinuations_SendsTheClaimLineNotTheConfiguredNudge(t *testing.T) {
+	const sessionName = "session-a"
+	sp := continuationRunningFake(t, sessionName)
+	cfg := continuationNudgeCfg()
+	cfg.Agents[0].Nudge = idleClaimProcedureNudge
+	session := continuationPoolSession("session-bead-a", sessionName)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{session}, nil)
+	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
+	var out bytes.Buffer
+
+	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+	session = mustGetTestBead(t, store, session.ID)
+	clk.Advance(idleClaimNudgeGrace + time.Second)
+	nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+
+	var got []string
+	for _, call := range sp.SnapshotCalls() {
+		if call.Method == "Nudge" && call.Name == sessionName {
+			got = append(got, call.Message)
+		}
+	}
+	if len(got) != 1 || got[0] != ladderClaimedNudge {
+		t.Fatalf("continuation nudges = %q, want exactly [%q]; out=%s", got, ladderClaimedNudge, out.String())
+	}
+}
+
+// A template whose nudge is blank keeps the continuation backstop silent past
+// its grace: the configured nudge's presence gates this lane, and with none
+// there is nothing to send and nothing else to do.
+func TestNudgeStalledPoolContinuations_BlankNudgeSendsNothing(t *testing.T) {
+	for name, nudge := range map[string]string{"empty": "", "whitespace": " \t "} {
+		t.Run(name, func(t *testing.T) {
+			const sessionName = "session-a"
+			sp := continuationRunningFake(t, sessionName)
+			cfg := continuationNudgeCfg()
+			cfg.Agents[0].Nudge = nudge
+			session := continuationPoolSession("session-bead-a", sessionName)
+			store := beads.NewMemStoreFrom(0, []beads.Bead{session}, nil)
+			clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+			candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
+			var out bytes.Buffer
+
+			for i := 0; i < 2*idleClaimNudgeMaxAttempts; i++ {
+				session = mustGetTestBead(t, store, session.ID)
+				nudgeStalledPoolContinuations(sp, cfg, store, []beads.Bead{session}, candidates, false, clk.Now(), &out)
+				clk.Advance(idleClaimNudgeBackoff + idleClaimNudgeGrace)
+			}
+			if got := sp.CountCalls("Nudge", sessionName); got != 0 {
+				t.Fatalf("Nudge calls with a blank nudge = %d, want 0; out=%s", got, out.String())
+			}
+			if got := sp.CountCalls("Stop", sessionName); got != 0 {
+				t.Fatalf("Stop calls with a blank nudge = %d, want 0", got)
+			}
+		})
 	}
 }
 

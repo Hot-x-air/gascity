@@ -9,11 +9,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // turnBoundRoutedWork is one open, routed, claimable candidate: the shape every
@@ -199,6 +203,7 @@ func TestDirectHookInvocationCarriesNoCallbackLaneMarker(t *testing.T) {
 // spent window is not an idle store, and laundering it into no_work is exactly
 // the "clean drain and killed command are indistinguishable" failure this fixes.
 func TestHookClaimWindowExpiredRefusesFreshClaim(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	ops.InvokedAt = time.Now().Add(-90 * time.Second)
@@ -266,6 +271,7 @@ func TestHookClaimWindowUnspentStillClaims(t *testing.T) {
 // must still be served its own claim after the window is spent. Fencing it would
 // re-open the parked-claim hole from the other side.
 func TestHookClaimWindowExemptsExistingAssignment(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, `[{"id":"own-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"worker"}}]`)
 	ops.InvokedAt = time.Now().Add(-10 * time.Minute)
@@ -295,7 +301,9 @@ func TestHookClaimWindowExemptsExistingAssignment(t *testing.T) {
 }
 
 // TestHookClaimSlowWorkQueryStillClaimsWithinDerivedWindow pins the reconciliation
-// of the claim window with the raised work-query budget. A fresh routed claim whose
+// of the claim window with the raised work-query budget, with the read budget
+// lifted: at its production 10 s the read deadline answers a 70 s read with
+// reason deadline first (gc-snsf.245), so this pins the window alone. A fresh routed claim whose
 // federated work query legitimately runs long — 70s here, the measured loaded worst
 // case and well past the old flat 45s window — must still CLAIM, not trip
 // execution.claim_window_expired. Before hookClaimWindowDefault was derived from
@@ -309,6 +317,7 @@ func TestHookClaimWindowExemptsExistingAssignment(t *testing.T) {
 // TestHookClaimWindowExpiredRefusesFreshClaim, which still refuses a claim whose age
 // exceeds an explicit window.
 func TestHookClaimSlowWorkQueryStillClaimsWithinDerivedWindow(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	// A controlled clock rather than a real sleep: the work query "spends" 70s
@@ -358,8 +367,8 @@ func TestHookClaimWindowDefaultCoversWorkQueryBudget(t *testing.T) {
 }
 
 // TestHookClaimWriteChildGetsReservedBudgetAtWindowEdge pins the reserved claim
-// budget: a claim that reaches the CAS inside its window gets the FULL mutation
-// budget, never the sliver of window the read left over.
+// budget: a claim that reaches the CAS inside its window gets the FULL write
+// cap (hookClaimWriteCap), never the sliver of window the read left over.
 //
 // The old contract bounded the claim-write child by the REMAINING window, so a
 // federated read that finished a few milliseconds before the window closed
@@ -370,6 +379,7 @@ func TestHookClaimWindowDefaultCoversWorkQueryBudget(t *testing.T) {
 // separate from the read budget; the straddle fence still bounds how late the
 // CAS may land (window + reserve).
 func TestHookClaimWriteChildGetsReservedBudgetAtWindowEdge(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	ops.InvokedAt = time.Now().Add(-44 * time.Second)
@@ -389,11 +399,11 @@ func TestHookClaimWriteChildGetsReservedBudgetAtWindowEdge(t *testing.T) {
 	if !ok {
 		t.Fatal("claim ran with no deadline")
 	}
-	if remaining := time.Until(deadline); remaining < hookClaimMutationTimeout-2*time.Second {
-		t.Fatalf("claim-write deadline = %s away, want the reserved mutation budget (~%s): the read must not eat the claim's time", remaining, hookClaimMutationTimeout)
+	if remaining := time.Until(deadline); remaining < hookClaimWriteCap-2*time.Second {
+		t.Fatalf("claim-write deadline = %s away, want the reserved write cap (~%s): the read must not eat the claim's time", remaining, hookClaimWriteCap)
 	}
-	if remaining := time.Until(deadline); remaining > hookClaimMutationTimeout+time.Second {
-		t.Fatalf("claim-write deadline = %s away, want it bounded by the mutation budget %s", remaining, hookClaimMutationTimeout)
+	if remaining := time.Until(deadline); remaining > hookClaimWriteCap+time.Second {
+		t.Fatalf("claim-write deadline = %s away, want it bounded by the write cap %s", remaining, hookClaimWriteCap)
 	}
 }
 
@@ -404,6 +414,7 @@ func TestHookClaimWriteChildGetsReservedBudgetAtWindowEdge(t *testing.T) {
 // under the old leftover-window budget the only candidate errored and the seat
 // drained claims_errored. With the reserved budget the found bead is claimed.
 func TestHookClaimFoundBeadStaysClaimableWhenReadSpendsTheWindow(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	clk := time.Now()
@@ -621,6 +632,7 @@ func TestHookClaimSlowButInsideWindowStands(t *testing.T) {
 // straddle. Under the old window-only landing check it was released, so the
 // found bead was claimed and immediately given back.
 func TestHookClaimLandingInsideReserveStands(t *testing.T) {
+	liftHookClaimReadBudget(t)
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	clock := time.Now()
@@ -784,4 +796,134 @@ func TestHookClaimStraddleLeavesSessionClaimUntouched(t *testing.T) {
 	if len(sessSpy.beadIDs) != 0 {
 		t.Fatalf("session-claim seam writes = %v, want none: the straddle path stamps nothing, so it must clear nothing", sessSpy.beadIDs)
 	}
+}
+
+// invocationWindowClaimCity writes a one-worker city offering work-1, an active
+// session bead for the fence, and a fake bd that records its claimant at ownerPath.
+func invocationWindowClaimCity(t *testing.T) (cityDir, ownerPath string) {
+	t.Helper()
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+	cityDir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(`[workspace]
+name = "test-city"
+
+[[agent]]
+name = "worker"
+work_query = "printf '[{\"id\":\"work-1\",\"status\":\"open\",\"metadata\":{\"gc.routed_to\":\"worker\"}}]'"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := newFenceSessionBead(t, cityDir, session.StateActive, "live-token")
+
+	fakeBin := t.TempDir()
+	ownerPath = filepath.Join(t.TempDir(), "owner")
+	script := `#!/bin/sh
+case "$1" in
+show)
+  if [ -s "$CLAIM_OWNER" ]; then
+    printf '[{"id":"work-1","status":"in_progress","assignee":"%s"}]' "$(cat "$CLAIM_OWNER")"
+  else
+    printf '[{"id":"work-1","status":"open","metadata":{"gc.routed_to":"worker"}}]'
+  fi
+  exit 0 ;;
+update)
+  for arg in "$@"; do
+    if [ "$arg" = "--claim" ]; then
+      printf '%s' "$BEADS_ACTOR" > "$CLAIM_OWNER"
+      printf '[{"id":"work-1","status":"in_progress","assignee":"%s"}]' "$BEADS_ACTOR"
+      exit 0
+    fi
+  done ;;
+esac
+printf '[]'
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CLAIM_OWNER", ownerPath)
+	setFenceClaimEnv(t, cityDir, sessionID, "live-token")
+	t.Setenv("BEADS_ACTOR", "worker-1")
+	return cityDir, ownerPath
+}
+
+// stallFenceStoreOpen makes the first city-store open, the session fence's, which
+// runs before the work query, take d on the hook's claim clock.
+func stallFenceStoreOpen(t *testing.T, d time.Duration) {
+	t.Helper()
+	var stalled atomic.Int64
+	prevClock := hookClaimClock
+	hookClaimClock = func() time.Time { return prevClock().Add(time.Duration(stalled.Load())) }
+	prev := hookCityStoreOpener
+	var opened atomic.Bool
+	hookCityStoreOpener = func(cityPath string, cfg *config.City) (beads.Store, error) {
+		if opened.CompareAndSwap(false, true) {
+			stalled.Add(int64(d))
+		}
+		return prev(cityPath, cfg)
+	}
+	t.Cleanup(func() {
+		hookCityStoreOpener = prev
+		hookClaimClock = prevClock
+	})
+}
+
+// TestHookClaimWindowCountsTimeBeforeTheWorkQuery pins that the claim window opens
+// when `gc hook --claim` starts: the fence's store open alone outlasts it, so the
+// claim must be refused and execution.claim_window_expired recorded.
+func TestHookClaimWindowCountsTimeBeforeTheWorkQuery(t *testing.T) {
+	cityDir, ownerPath := invocationWindowClaimCity(t)
+	t.Setenv("GC_HOOK_CLAIM_WINDOW", "2s")
+	stallFenceStoreOpen(t, 2500*time.Millisecond)
+
+	var stdout, stderr bytes.Buffer
+	code := cmdHookWithOptions(nil, hookCommandOptions{Claim: true, JSON: true}, &stdout, &stderr)
+
+	if owner, _ := os.ReadFile(ownerPath); len(owner) != 0 {
+		t.Fatalf("work-1 was claimed by %q after the claim window was spent before the work query; code=%d stdout=%q stderr=%s", owner, code, stdout.String(), stderr.String())
+	}
+	if code != 1 || stdout.Len() != 0 {
+		t.Fatalf("code = %d, stdout = %q; want 1 and no result for a spent window; stderr=%s", code, stdout.String(), stderr.String())
+	}
+	data, err := os.ReadFile(filepath.Join(cityDir, ".gc", "events.jsonl"))
+	if err != nil || !strings.Contains(string(data), events.ExecutionClaimWindowExpired) {
+		t.Fatalf("event log (%v) does not record %s:\n%s", err, events.ExecutionClaimWindowExpired, data)
+	}
+}
+
+// TestHookClaimWindowStillClaimsAfterAQuickFence is the control: with a quick
+// fence the same city claims the bead, so the refusal above is not the setup's.
+func TestHookClaimWindowStillClaimsAfterAQuickFence(t *testing.T) {
+	_, ownerPath := invocationWindowClaimCity(t)
+	t.Setenv("GC_HOOK_CLAIM_WINDOW", "2s")
+
+	var stdout, stderr bytes.Buffer
+	code := cmdHookWithOptions(nil, hookCommandOptions{Claim: true, JSON: true}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("code = %d, want 0; stdout=%q stderr=%s", code, stdout.String(), stderr.String())
+	}
+	result := decodeTurnBoundResult(t, stdout.String())
+	if result.Action != "work" || result.BeadID != "work-1" {
+		t.Fatalf("result = %+v, want the claim of work-1; stderr=%s", result, stderr.String())
+	}
+	if owner, _ := os.ReadFile(ownerPath); string(owner) != "worker-1" {
+		t.Fatalf("claimant = %q, want worker-1", owner)
+	}
+}
+
+// liftHookClaimReadBudget raises the claim's read budget out of the way for a
+// test of the claim window (F-B). At its production 10 s the read deadline
+// (hookClaimReadBudget, gc-snsf.245) answers long before a window measured in
+// minutes would, so the window's own behavior shows only with it lifted.
+func liftHookClaimReadBudget(t *testing.T) {
+	t.Helper()
+	prev := hookClaimReadBudget
+	hookClaimReadBudget = 24 * time.Hour
+	t.Cleanup(func() { hookClaimReadBudget = prev })
 }

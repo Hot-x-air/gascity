@@ -301,7 +301,11 @@ func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Age
 	if strings.TrimSpace(workDir) == "" {
 		return false
 	}
-	failedAt, found, err := sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
+	history := sessionFrontDoor(bp.beadStore)
+	if bp.createHistory != nil {
+		history = bp.createHistory()
+	}
+	failedAt, found, err := history.LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
 	if err != nil {
 		fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
 		return false
@@ -601,6 +605,9 @@ type desiredStateOptions struct {
 	// readOnly resolves every agent with read-only build params
 	// (agentBuildParams.readOnly): the build writes nothing.
 	readOnly bool
+	// readyReads holds the ready lists this controller pass has already read;
+	// nil starts the build with none.
+	readyReads *passReadyReads
 }
 
 func buildDesiredStateWithSessionBeadsAt(
@@ -697,9 +704,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// fetch per store per assignee. A snapshot must not span a demand-phase
 	// write. The assigned-work pass reads before canonicalizeLegacyBound*
 	// rewrites gc.routed_to on open ready work, so it uses its own cache; the
-	// scale-check and named-session probes read after those writes and share a
-	// second cache created below. See readyDemandCache.
+	// scale-check and named-session probes read after those repairs and share a
+	// second cache created below. The two share one live read per store
+	// (readyReads) unless a repair wrote. See readyDemandCache.
+	readyReads := opts.readyReads
+	if readyReads == nil {
+		readyReads = &passReadyReads{}
+	}
+	repairsWrote := false
 	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	assignedReadyCache.reads = legacyDemandReads{pass: readyReads}
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
@@ -750,7 +764,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// stamp. Repair reads the snapshot it was collected with; the live
 		// stamp gets the last word.
 		repairsStart := trace.demandNow()
-		repairPoolSlotWorkDirClobber(cfg, assignedWorkBeads, assignedWorkStores, stderr)
+		repairsWrote = repairPoolSlotWorkDirClobber(cfg, assignedWorkBeads, assignedWorkStores, stderr) || repairsWrote
 		repairDone := trace.demandNow()
 		// Durably record which session is executing each in-progress work
 		// bead. The Assignee link is transient (cleared on close), so without
@@ -758,14 +772,15 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// stampRunSessionIdentity. Unlike drain decisions, this is not gated on
 		// storePartial: stamping the beads that WERE collected is always
 		// correct, and any bead missed by a partial query simply gets stamped
-		// on a later tick.
+		// on a later tick. It writes in-progress beads only, which no ready
+		// list holds, so it does not count as a repair write.
 		stampRunSessionIdentity(cfg, assignedWorkBeads, assignedWorkStores, sessionBeads, stderr)
 		stampDone := trace.demandNow()
 		// Re-home work pre-assigned to a legacy template identity onto the
 		// configured canonical identity, so the canonical session the awake/scale
 		// accounting wakes for it can actually surface and claim it (the
 		// agent-side work_query/claim path matches identities by raw string).
-		canonicalizeLegacyBoundAssignedWork(cfg, assignedWorkBeads, assignedWorkStores, sessionBeads, stderr)
+		repairsWrote = canonicalizeLegacyBoundAssignedWork(cfg, assignedWorkBeads, assignedWorkStores, sessionBeads, stderr) || repairsWrote
 		// The demand pass's own writes over the assigned snapshot, between the
 		// collect_assigned_work and collect_unassigned_routed records.
 		recordDemandSubPhase(trace, "demand_snapshot.assigned_repairs", repairsStart, map[string]any{
@@ -791,9 +806,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// site: the sweep reads the snapshot it was collected with, before any
 		// later pass writes through the store behind it.
 		repairsStart = trace.demandNow()
-		repairPoolSlotWorkDirClobber(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr)
+		repairsWrote = repairPoolSlotWorkDirClobber(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		repairDone = trace.demandNow()
-		canonicalizeLegacyBoundUnassignedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr)
+		repairsWrote = canonicalizeLegacyBoundUnassignedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		canonicalizeDone := trace.demandNow()
 		// Same pass, same reason, different legacy form: a route stamped at a
 		// live slot ("<base>-N") is a load-balancing HINT that every raw reader
@@ -801,9 +816,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// treats as a different target entirely. Collapsing it here, before
 		// demand is counted below, is what makes the row both countable and
 		// claimable in the same tick instead of neither.
-		collapseSlotSuffixedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr)
+		repairsWrote = collapseSlotSuffixedRoutedWork(cfg, unassignedRoutedBeads, unassignedRoutedStores, stderr) || repairsWrote
 		collapseDone := trace.demandNow()
-		controlDispatcherScopeGaps = repairControlDispatcherRoutesForStoreScope(cityPath, cfg, unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, stderr)
+		var dispatcherWrote bool
+		controlDispatcherScopeGaps, dispatcherWrote = repairControlDispatcherRoutesForStoreScope(cityPath, cfg, unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, stderr)
+		repairsWrote = repairsWrote || dispatcherWrote
 		// Nested inside collect_unassigned_routed, which keeps its boundaries:
 		// the two records overlap and must not be summed.
 		recordDemandSubPhase(trace, "demand_snapshot.unassigned_repairs", repairsStart, map[string]any{
@@ -813,14 +830,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			"collapse_ms":          collapseDone.Sub(canonicalizeDone).Milliseconds(),
 			"dispatcher_repair_ms": trace.demandSince(collapseDone).Milliseconds(),
 		})
-		// canonicalizeLegacyBound* above rewrote gc.routed_to on open ready
-		// work, so the assigned-work snapshot is now stale for demand
-		// bucketing. Read the post-rewrite state from a fresh per-store
-		// snapshot: reusing assignedReadyCache would bucket demand from the
-		// pre-rewrite legacy routes and miss the canonical cold pool, because
-		// an explicit-handle CachingStore returns its memoized pre-write live
-		// snapshot as the authoritative demand read.
+		// When a repair above rewrote open work (canonicalizeLegacyBound*
+		// rewrites gc.routed_to), the pass's ready lists are stale for demand
+		// bucketing: counting from them would use the pre-rewrite legacy
+		// routes and miss the canonical cold pool. Then this cache reads each
+		// store again. The repairs write nothing in the steady state, and it
+		// counts from the lists the pass already read.
 		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		if !repairsWrote {
+			demandReadyCache.reads = legacyDemandReads{pass: readyReads}
+		}
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
 		})
@@ -910,9 +929,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// Realization is where the demand pass writes: fresh pool session-bead
 		// creates, trigger-bead bindings, and template resolution per request.
 		subPhaseStart = trace.demandNow()
-		var realized poolRealizeStats
-		probe := &poolRealizeProbe{now: trace.demandNow}
+		probe := newPoolRealizeProbe(trace.demandNow)
 		bp.realizeProbe = probe
+		targets := make([]poolRealizeTarget, 0, len(poolDesiredStates))
 		for _, poolState := range poolDesiredStates {
 			cfgAgent := findAgentByTemplate(cfg, poolState.Template)
 			if cfgAgent == nil {
@@ -922,14 +941,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			if agentInSuspendedRig(cityPath, cfgAgent, cfg.Rigs, suspendedRigPaths) {
 				continue
 			}
-			realized.add(realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, poolDecisionTime, desired, stderr))
+			targets = append(targets, poolRealizeTarget{cfgAgent: cfgAgent, state: poolState})
 		}
+		realized := realizePoolsDesiredSessionsAt(bp, targets, poolDecisionTime, desired, stderr)
 		bp.realizeProbe = nil
-		recordDemandSubPhase(trace, "demand_snapshot.realize_pools", subPhaseStart, map[string]any{
+		realizeFields := map[string]any{
 			"pools":             len(poolDesiredStates),
 			"requests":          realized.requests,
 			"creates":           realized.creates,
 			"create_errors":     realized.createErrors,
+			"create_waves":      realized.waves,
 			"bind_attempts":     realized.bindAttempts,
 			"bind_writes":       probe.bindWrites.Load(),
 			"bind_errors":       realized.bindErrors,
@@ -940,7 +961,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			"bind_ms":           realized.bind.Milliseconds(),
 			"resolve_ms":        realized.resolve.Milliseconds(),
 			"side_effects_ms":   realized.sideEffects.Milliseconds(),
-		})
+		}
+		probe.segments.recordFields(realizeFields)
+		recordDemandSubPhase(trace, "demand_snapshot.realize_pools", subPhaseStart, realizeFields)
 	} else {
 		// No store — use scale_check counts directly.
 		scaleCheckCounts, _ = evaluatePendingPoolsMap(cfg, targets.pendingPools, stderr, trace)
@@ -3066,6 +3089,14 @@ func openControlDispatcherDemand(cfg *config.City, workBeads []beads.Bead) map[s
 		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
 			continue
 		}
+		// A row the routed-ready query excludes (waiting on a person, or under
+		// a dispatch hold) is served to no dispatcher, so it must not wake a
+		// cold seat; a clean row alongside it still does. This uses the
+		// dispatcher's own serve predicate, so a row it would be served always
+		// still wakes it.
+		if controlReadyLabelExcluded(wb.Labels) {
+			continue
+		}
 		for _, candidate := range controllerDemandRouteCandidates(wb) {
 			if canonical, ok := aliasToCanonical[candidate]; ok {
 				demand[canonical] = true
@@ -3450,9 +3481,10 @@ func (c *readyDemandCache) entry(m map[beads.Store]*readyDemandEntry, store bead
 func (c *readyDemandCache) liveSnapshot(store beads.Store, leg string) ([]beads.Bead, error) {
 	e := c.entry(c.live, store)
 	e.once.Do(func() {
-		start := c.pass.now()
-		e.rows, e.err = c.demandReads().ReadyAll(store)
-		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: demandReadTierLive}, start, len(e.rows), e.err)
+		pass, reads := c.passReady()
+		e.rows, e.err = c.recordReady(leg, demandReadTierLive, func() ([]beads.Bead, bool, error) {
+			return pass.ready(store, func() ([]beads.Bead, error) { return reads.ReadyAll(store) })
+		})
 		e.rows, e.err = c.gateSnapshot(store, e.rows, e.err)
 	})
 	return e.rows, e.err
@@ -3464,12 +3496,41 @@ func (c *readyDemandCache) liveSnapshot(store beads.Store, leg string) ([]beads.
 func (c *readyDemandCache) cachedSnapshot(store beads.Store, leg string) ([]beads.Bead, error) {
 	e := c.entry(c.cached, store)
 	e.once.Do(func() {
-		start := c.pass.now()
-		e.rows, e.err = c.demandReads().CachedReady(store)
-		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: demandReadTierCached}, start, len(e.rows), e.err)
+		pass, reads := c.passReady()
+		e.rows, e.err = c.recordReady(leg, demandReadTierCached, func() ([]beads.Bead, bool, error) {
+			// A store without explicit handles answers both tiers with the
+			// same read, so the cached tier shares the pass's live list too.
+			if pass != nil && !beads.HasExplicitHandles(store) {
+				return pass.ready(store, func() ([]beads.Bead, error) { return reads.ReadyAll(store) })
+			}
+			rows, err := reads.CachedReady(store)
+			return rows, true, err
+		})
 		e.rows, e.err = c.gateSnapshot(store, e.rows, e.err)
 	})
 	return e.rows, e.err
+}
+
+// passReady returns the ready lists the pass shares, when this cache reads
+// through them, and the reads that fill them or stand in for them. A nil pass
+// reads every time (passReadyReads.ready).
+func (c *readyDemandCache) passReady() (*passReadyReads, demandReads) {
+	reads := c.demandReads()
+	if legacy, ok := reads.(legacyDemandReads); ok {
+		return legacy.pass, legacyDemandReads{}
+	}
+	return nil, reads
+}
+
+// recordReady runs read, a full ready read on tier, and records it unless the
+// pass had already made it (read answers false for fetched).
+func (c *readyDemandCache) recordReady(leg, tier string, read func() (rows []beads.Bead, fetched bool, err error)) ([]beads.Bead, error) {
+	start := c.pass.now()
+	rows, fetched, err := read()
+	if fetched {
+		c.pass.read(demandStoreRead{point: c.point, leg: leg, op: "ready", tier: tier}, start, len(rows), err)
+	}
+	return rows, err
 }
 
 // liveReady reproduces liveReadyForControllerDemandQuery from the shared live
@@ -3492,6 +3553,11 @@ func (c *readyDemandCache) liveReady(store beads.Store, leg string, query beads.
 func (c *readyDemandCache) controllerDemandReady(store beads.Store, leg string) ([]beads.Bead, error) {
 	if c == nil {
 		return readyForControllerDemand(store)
+	}
+	if beads.HasExplicitHandles(store) {
+		if liveRows, err := c.liveSnapshot(store, leg); err == nil {
+			return liveRows, nil // complete, so the cached rows would go unused
+		}
 	}
 	rows, err := c.cachedSnapshot(store, leg)
 	if errors.Is(err, beads.ErrCacheUnavailable) {
@@ -4198,20 +4264,20 @@ func desiredHasCanonicalNonExpandingPoolSession(desired map[string]TemplateParam
 }
 
 // poolRealizeParallelism caps the number of concurrent pool session bead
-// creates inside realizePoolDesiredSessions. Each create acquires per-identity
-// session locks + commits to dolt; with N>cap pending creates the work pool
-// drains in O(ceil(N/cap) × commit-latency) wall time instead of the prior
-// O(N × commit-latency). The cap is intentionally modest: dolt commit
-// contention and per-city identity-lock churn put a ceiling on useful
-// parallelism even when many distinct identities are pending. See
-// gastownhall/gascity#2319.
+// creates in one realization wave, across every pool in it. Each create
+// acquires per-identity session locks, re-reads the session census live and
+// commits to dolt; with N>cap pending creates the wave drains in
+// O(ceil(N/cap) × create latency) wall time instead of O(N × create latency).
+// The cap is intentionally modest: dolt commit contention and per-city
+// identity-lock churn put a ceiling on useful parallelism even when many
+// distinct identities are pending. See gastownhall/gascity#2319.
 const poolRealizeParallelism = 8
 
-// poolRealizeStats counts and times what realizePoolDesiredSessionsAt did,
+// poolRealizeStats counts and times what realizePoolsDesiredSessionsAt did,
 // for the demand_snapshot.realize_pools trace record. The durations split the
 // realization pipeline by segment: Phase A selection and planning (plan),
-// Phase B's parallel creates as wall time (create), and Phase C's trigger
-// binding, template resolution and hook installation (bind, resolve,
+// Phase B's parallel create waves as wall time (create), and Phase C's
+// trigger binding, template resolution and hook installation (bind, resolve,
 // sideEffects).
 type poolRealizeStats struct {
 	requests     int // pool requests considered
@@ -4220,6 +4286,7 @@ type poolRealizeStats struct {
 	bindAttempts int // trigger-bead binding calls, including no-op ones
 	bindErrors   int
 	realized     int // sessions placed in desired state
+	waves        int // Phase B create waves run
 
 	plan, create, bind, resolve, sideEffects time.Duration
 }
@@ -4231,6 +4298,7 @@ func (s *poolRealizeStats) add(o poolRealizeStats) {
 	s.bindAttempts += o.bindAttempts
 	s.bindErrors += o.bindErrors
 	s.realized += o.realized
+	s.waves += o.waves
 	s.plan += o.plan
 	s.create += o.create
 	s.bind += o.bind
@@ -4244,6 +4312,13 @@ type poolRealizeProbe struct {
 	now              func() time.Time
 	worktreeVerifies atomic.Int64 // worktree.Verify calls
 	bindWrites       atomic.Int64 // trigger bindings with a non-empty patch
+	segments         poolCreateSegments
+}
+
+func newPoolRealizeProbe(now func() time.Time) *poolRealizeProbe {
+	probe := &poolRealizeProbe{now: now}
+	probe.segments.now = now
+	return probe
 }
 
 // realizeNow is the clock realization segments are timed with.
@@ -4254,9 +4329,78 @@ func (bp *agentBuildParams) realizeNow() time.Time {
 	return bp.realizeProbe.now()
 }
 
+// poolCreateSegment names one segment of a guarded pool create
+// (createPoolSessionBeadWithGuardedAliasUsingLock).
+type poolCreateSegment int
+
+const (
+	// poolCreateSegmentPreLock is transport validation, tmux_alias and
+	// identifier derivation, and the canonical-singleton runtime probe.
+	poolCreateSegmentPreLock poolCreateSegment = iota
+	// poolCreateSegmentLockWait is acquiring the city identifier locks.
+	poolCreateSegmentLockWait
+	// poolCreateSegmentCensus is the session store reads under the locks: the
+	// live census and the closed rows, with any wait for a shared read. The
+	// alias and availability checks after it read no store.
+	poolCreateSegmentCensus
+	// poolCreateSegmentAlias is the public alias reservation checks.
+	poolCreateSegmentAlias
+	// poolCreateSegmentAvailability is the runtime-name and identity-lease checks.
+	poolCreateSegmentAvailability
+	// poolCreateSegmentWrite is the row write and its post-create session_name update.
+	poolCreateSegmentWrite
+	poolCreateSegmentCount
+)
+
+// poolCreateSegmentFields are the realize_pools trace fields, by segment.
+var poolCreateSegmentFields = [poolCreateSegmentCount]string{
+	"create_pre_lock_ms",
+	"create_lock_wait_ms",
+	"create_census_ms",
+	"create_alias_ms",
+	"create_availability_ms",
+	"create_write_ms",
+}
+
+// poolCreateSegments sums, over every guarded create of one realization, the
+// time the creates spent in each segment. Creates run in parallel, so each sum
+// is busy time and the sums together can exceed the create wall time; what
+// they attribute is whether a create's cost is lock waits, store reads or the
+// write. A nil *poolCreateSegments records nothing and reads no clock.
+type poolCreateSegments struct {
+	now   func() time.Time
+	total [poolCreateSegmentCount]atomic.Int64 // nanoseconds
+}
+
+// mark starts a segment.
+func (s *poolCreateSegments) mark() time.Time {
+	if s == nil || s.now == nil {
+		return time.Time{}
+	}
+	return s.now()
+}
+
+// since adds the time from start to now to segment and returns now, the
+// start of the next segment.
+func (s *poolCreateSegments) since(segment poolCreateSegment, start time.Time) time.Time {
+	if s == nil || s.now == nil {
+		return time.Time{}
+	}
+	end := s.now()
+	s.total[segment].Add(int64(end.Sub(start)))
+	return end
+}
+
+// recordFields adds each segment's sum, in milliseconds, to fields.
+func (s *poolCreateSegments) recordFields(fields map[string]any) {
+	for segment, name := range poolCreateSegmentFields {
+		fields[name] = time.Duration(s.total[segment].Load()).Milliseconds()
+	}
+}
+
 // poolRealizeWorkItem holds the per-request state threaded across the
-// three-phase realizePoolDesiredSessions pipeline. Phase A (serial) populates
-// either sessionInfo+slot (reuse path) or plan+slot (create path); Phase B
+// three-phase realization pipeline. Phase A (serial) populates either
+// sessionInfo+slot (reuse path) or plan+slot (create path); Phase B
 // (parallel-bounded) materializes plans into sessionInfo/createErr; Phase C
 // (serial) resolves the template and installs side effects. sessionInfo is the
 // typed session.Info the create/reuse path now returns directly (W-pool), so the
@@ -4270,6 +4414,45 @@ type poolRealizeWorkItem struct {
 	createErr   error
 }
 
+// poolRealizeTarget is one pool a realization materializes: its configured
+// agent and its desired state.
+type poolRealizeTarget struct {
+	cfgAgent *config.Agent
+	state    PoolDesiredState
+}
+
+// poolRealization is one pool's state across the waves of
+// realizePoolsDesiredSessionsAt. used and usedSlots persist across waves, so
+// a refund retry never reclaims a session or slot the pool already holds.
+type poolRealization struct {
+	order         int // the pool's position among the realization's targets
+	cfgAgent      *config.Agent
+	qualifiedName string
+	// template is the pool's desired-state template, the key of its terminal
+	// create cooldown.
+	template  string
+	used      map[string]bool
+	usedSlots map[int]bool
+	// seatsElsewhere observes each of the pool's live seats at most once across
+	// its waves. Nil for a pool whose planning never ran.
+	seatsElsewhere *poolSeatsElsewhere
+	items          []poolRealizeWorkItem // the current wave's items
+	deferred       []SessionRequest      // fresh creates the create budget deferred
+	failed         bool                  // a create of the last wave failed and returned its token
+	stats          poolRealizeStats
+}
+
+func newPoolRealization(order int, cfgAgent *config.Agent, requests int) *poolRealization {
+	return &poolRealization{
+		order:         order,
+		cfgAgent:      cfgAgent,
+		qualifiedName: cfgAgent.QualifiedName(),
+		used:          make(map[string]bool),
+		usedSlots:     make(map[int]bool),
+		stats:         poolRealizeStats{requests: requests},
+	}
+}
+
 func realizePoolDesiredSessions(
 	bp *agentBuildParams,
 	cfgAgent *config.Agent,
@@ -4280,6 +4463,7 @@ func realizePoolDesiredSessions(
 	realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, time.Now(), desired, stderr)
 }
 
+// realizePoolDesiredSessionsAt realizes one pool.
 func realizePoolDesiredSessionsAt(
 	bp *agentBuildParams,
 	cfgAgent *config.Agent,
@@ -4287,23 +4471,142 @@ func realizePoolDesiredSessionsAt(
 	poolDecisionTime time.Time,
 	desired map[string]TemplateParams,
 	stderr io.Writer,
-) poolRealizeStats {
-	stats := poolRealizeStats{requests: len(poolState.Requests)}
-	qualifiedName := cfgAgent.QualifiedName()
-	if err := validateAgentSessionTransportForBuild(bp, cfgAgent, qualifiedName); err != nil {
-		fmt.Fprintf(stderr, "buildDesiredState: pool %q: %v (skipping)\n", qualifiedName, err) //nolint:errcheck
-		return stats
-	}
-	segmentStart := bp.realizeNow()
-	used := make(map[string]bool)
-	usedSlots := make(map[int]bool)
-	seatsElsewhere := newPoolSeatsElsewhere(bp, cfgAgent, qualifiedName)
+) {
+	realizePoolsDesiredSessionsAt(bp, []poolRealizeTarget{{cfgAgent: cfgAgent, state: poolState}}, poolDecisionTime, desired, stderr)
+}
 
-	// Phase A (serial, fast): select an existing session bead to reuse OR
-	// reserve an (alias, slot) for a fresh create. Mutates used/usedSlots
-	// under serial control so dedup and slot allocation remain deterministic.
-	items := make([]poolRealizeWorkItem, 0, len(poolState.Requests))
-	for _, request := range poolState.Requests {
+// realizePoolsDesiredSessionsAt materializes every target pool's requests
+// into desired, in target order, through the three-phase pipeline: Phase A
+// selects a session to reuse or plans a fresh create, Phase B runs the
+// planned creates, Phase C binds, resolves and installs each result.
+//
+// Phases A and C run serially, pool after pool. Phase B runs as a common
+// wave: the planned creates of consecutive pools run together, bounded by
+// poolRealizeParallelism, so a city with many one-create pools pays about one
+// create's latency per wave rather than one per pool. The wave keeps the
+// outcome of realizing the pools one after another:
+//
+//   - A pool whose planning could read a row the wave has planned but not
+//     yet written (wavePlanningDependsOn) plans only after the wave lands, so
+//     slot allocation, singleton exclusion and reuse see what they would have.
+//   - Creates whose identifier lock sets intersect run in one lane, in plan
+//     order (poolCreateLanes), so the earlier pool wins a contested name.
+//   - A failed create returns its budget token. Fresh creates the budget
+//     deferred in later pools are planned again in a follow-up wave, which
+//     is where the serial loop let them claim it. A dependency flush settles
+//     earlier pools' refunds before the next pool plans, so a refund never
+//     skips past an earlier pool's deferred create.
+//
+// Every create keeps its own lock-time availability proof
+// (createPoolSessionBeadWithGuardedAliasUsingLock); the wave changes only
+// which creates may overlap.
+func realizePoolsDesiredSessionsAt(
+	bp *agentBuildParams,
+	targets []poolRealizeTarget,
+	poolDecisionTime time.Time,
+	desired map[string]TemplateParams,
+	stderr io.Writer,
+) poolRealizeStats {
+	bp.createHistory = sync.OnceValue(func() *session.Store {
+		return session.NewStore(sessionFrontDoor(bp.beadStore).ReadAvailabilityRows())
+	})
+	defer func() { bp.createHistory = nil }()
+	var total poolRealizeStats
+	pools := make([]*poolRealization, 0, len(targets))
+	var wave []*poolRealization
+	flush := func() {
+		if len(wave) == 0 {
+			return
+		}
+		total.waves++
+		total.create += executePoolRealizationWave(bp, wave, stderr)
+		for _, pr := range wave {
+			finalizePoolRealization(bp, pr, desired, stderr)
+		}
+		wave = nil
+	}
+	var settleRefunds func(limit int)
+	plan := func(pr *poolRealization, requests []SessionRequest) {
+		if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
+			flush()
+			// A token the flushed wave refunded belongs to an earlier pool's
+			// deferred create before this pool may claim it.
+			settleRefunds(pr.order)
+			if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
+				flush()
+			}
+		}
+		planPoolRealization(bp, pr, requests, poolDecisionTime, stderr)
+		wave = append(wave, pr)
+	}
+	// settleRefunds runs refund follow-ups for pools ordered before limit.
+	// Each one runs only after a create failed, and plans only budget-deferred
+	// requests, each of which a create attempt consumes, so it ends.
+	settleRefunds = func(limit int) {
+		for {
+			firstFailed := -1
+			for _, pr := range pools {
+				if pr.failed && firstFailed < 0 {
+					firstFailed = pr.order
+				}
+				pr.failed = false
+			}
+			if firstFailed < 0 {
+				return
+			}
+			for _, pr := range pools {
+				if pr.order <= firstFailed || pr.order >= limit || len(pr.deferred) == 0 {
+					continue
+				}
+				requests := pr.deferred
+				pr.deferred = nil
+				plan(pr, requests)
+			}
+			if len(wave) == 0 {
+				return
+			}
+			flush()
+		}
+	}
+	for order, target := range targets {
+		pr := newPoolRealization(order, target.cfgAgent, len(target.state.Requests))
+		pr.template = target.state.Template
+		pools = append(pools, pr)
+		if err := validateAgentSessionTransportForBuild(bp, pr.cfgAgent, pr.qualifiedName); err != nil {
+			fmt.Fprintf(stderr, "buildDesiredState: pool %q: %v (skipping)\n", pr.qualifiedName, err) //nolint:errcheck
+			continue
+		}
+		pr.seatsElsewhere = newPoolSeatsElsewhere(bp, pr.cfgAgent, pr.qualifiedName)
+		plan(pr, target.state.Requests)
+	}
+	flush()
+	settleRefunds(len(targets))
+	for _, pr := range pools {
+		for range pr.deferred {
+			fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", pr.qualifiedName, errPoolSessionCreateBudgetExhausted) //nolint:errcheck
+		}
+		total.add(pr.stats)
+	}
+	return total
+}
+
+// planPoolRealization is Phase A for requests of one pool (serial, fast):
+// select an existing session bead to reuse OR reserve an (alias, slot) for a
+// fresh create. It mutates pr.used/pr.usedSlots under serial control so dedup
+// and slot allocation remain deterministic, and replaces pr.items with the
+// wave's items. A fresh create the create budget refuses is held in
+// pr.deferred rather than reported, since a later refund may still serve it.
+func planPoolRealization(
+	bp *agentBuildParams,
+	pr *poolRealization,
+	requests []SessionRequest,
+	poolDecisionTime time.Time,
+	stderr io.Writer,
+) {
+	cfgAgent, qualifiedName := pr.cfgAgent, pr.qualifiedName
+	segmentStart := bp.realizeNow()
+	items := make([]poolRealizeWorkItem, 0, len(requests))
+	for _, request := range requests {
 		// planItem runs the per-request selection and returns the work item;
 		// any early-out (skip path) sets item.skip and returns. The single
 		// append below keeps slice growth in one place.
@@ -4324,18 +4627,18 @@ func realizePoolDesiredSessionsAt(
 					prefer = &candidate
 				}
 			}
-			sessionInfo, slot, plan, err := seatsElsewhere.selectOrPlan(prefer, request, poolDecisionTime, used, usedSlots)
+			sessionInfo, slot, plan, err := pr.seatsElsewhere.selectOrPlan(prefer, request, poolDecisionTime, pr.used, pr.usedSlots)
 			if unnamed, ok := nameOnlyFallback(request, err); ok {
 				fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (starting the seat unnamed)\n", qualifiedName, err) //nolint:errcheck
 				item.request = unnamed
-				sessionInfo, slot, plan, err = seatsElsewhere.selectOrPlan(prefer, unnamed, poolDecisionTime, used, usedSlots)
+				sessionInfo, slot, plan, err = pr.seatsElsewhere.selectOrPlan(prefer, unnamed, poolDecisionTime, pr.used, pr.usedSlots)
 			}
 			if err != nil {
 				switch {
 				case errors.Is(err, errPoolSeatRunsElsewhere):
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (retrying next tick)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionCreateBudgetExhausted):
-					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", qualifiedName, err) //nolint:errcheck
+					pr.deferred = append(pr.deferred, item.request)
 				case errors.Is(err, errPoolSessionCreatePartial):
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (partial demand read, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionCreateProviderRed):
@@ -4355,12 +4658,12 @@ func realizePoolDesiredSessionsAt(
 				return item
 			}
 			if plan != nil {
-				if poolTerminalCreateCooldownActive(bp, cfgAgent, poolState.Template, plan.qualifiedInstance, plan.metadata[beadmeta.LegacyWorkDirMetadataKey], poolDecisionTime) {
+				if poolTerminalCreateCooldownActive(bp, cfgAgent, pr.template, plan.qualifiedInstance, plan.metadata[beadmeta.LegacyWorkDirMetadataKey], poolDecisionTime) {
 					// The plan already claimed a slot and a create-budget
 					// token; give both back so this tick's other requests
 					// can use them.
 					bp.releasePoolSessionCreate()
-					delete(usedSlots, plan.slot)
+					delete(pr.usedSlots, plan.slot)
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: pool session create skipped: terminal cooldown active (fresh create blocked)\n", qualifiedName) //nolint:errcheck
 					item.skip = true
 					return item
@@ -4369,93 +4672,230 @@ func realizePoolDesiredSessionsAt(
 				item.slot = plan.poolSlot
 				return item
 			}
-			if used[sessionInfo.ID] {
+			if pr.used[sessionInfo.ID] {
 				item.skip = true
 				return item
 			}
-			used[sessionInfo.ID] = true
+			pr.used[sessionInfo.ID] = true
 			item.sessionInfo = sessionInfo
 			item.slot = slot
 			return item
 		}
-		items = append(items, planItem())
+		item := planItem()
+		if item.plan != nil {
+			pr.stats.creates++
+		}
+		items = append(items, item)
 	}
-	stats.plan = bp.realizeNow().Sub(segmentStart)
+	pr.items = items
+	pr.stats.plan += bp.realizeNow().Sub(segmentStart)
+}
 
-	// Phase B (parallel, bounded): materialize planned creates. Per-identity
-	// session locks serialize calls that share either the public alias or the
-	// resolved tmux_alias session name; distinct identities proceed in parallel
-	// up to poolRealizeParallelism workers. The store write and alias-conflict
-	// bookkeeping happen here.
-	pending := make([]int, 0, len(items))
-	for idx := range items {
-		if items[idx].plan != nil {
-			pending = append(pending, idx)
+// wavePlanningDependsOn reports whether planning cfgAgent's pool could read a
+// row the wave has planned but not yet written: a row of an equivalent
+// template (reuse), a row the pool's slot allocator would count as one of its
+// own slots, or one that identifies as its canonical singleton. Each planned
+// row is judged by the identity it will carry, with its alias assumed
+// persisted, which can only over-report. Planning such a pool after the wave
+// lands keeps the decision the serial loop made.
+func wavePlanningDependsOn(bp *agentBuildParams, wave []*poolRealization, cfgAgent *config.Agent) bool {
+	template := cfgAgent.QualifiedName()
+	canonical := cfgAgent.UsesCanonicalSingletonPoolIdentity()
+	for _, pr := range wave {
+		for i := range pr.items {
+			plan := pr.items[i].plan
+			if plan == nil {
+				continue
+			}
+			if storedTemplateMatchesPoolTemplate(pr.qualifiedName, template, bp.city) {
+				return true
+			}
+			row := plannedPoolRowInfo(pr.qualifiedName, *plan)
+			if existingPoolSlotWithConfigInfo(bp.city, cfgAgent, row) > 0 {
+				return true
+			}
+			if canonical && infoIdentifiesAsCanonical(row, template) {
+				return true
+			}
 		}
 	}
-	stats.creates = len(pending)
-	segmentStart = bp.realizeNow()
-	if len(pending) > 0 {
-		workerCount := poolRealizeParallelism
-		if workerCount > len(pending) {
-			workerCount = len(pending)
+	return false
+}
+
+// plannedPoolRowInfo is the identity a planned fresh pool row of template
+// will carry once created.
+func plannedPoolRowInfo(template string, plan poolSessionCreatePlan) session.Info {
+	agentName := strings.TrimSpace(plan.qualifiedInstance)
+	if agentName == "" {
+		agentName = template
+	}
+	info := session.Info{
+		Title:         agentName,
+		Template:      template,
+		AgentName:     agentName,
+		Alias:         agentName,
+		MetadataState: string(session.StateStartPending),
+	}
+	if plan.slot > 0 {
+		info.PoolSlot = strconv.Itoa(plan.slot)
+	}
+	return info
+}
+
+// poolCreateRef is one planned create of a wave.
+type poolCreateRef struct {
+	pr  *poolRealization
+	idx int
+}
+
+// poolCreateLanes partitions a wave's planned creates into lanes: creates
+// whose identifier lock sets intersect, directly or through other creates,
+// share a lane in wave order, and every other create runs in a lane of its
+// own. Contending creates would serialize on their locks anyway; a lane fixes
+// the order to the serial loop's. A create whose lock set cannot be derived
+// gets its own lane, where the create reports the same error.
+func poolCreateLanes(bp *agentBuildParams, wave []*poolRealization) [][]poolCreateRef {
+	var refs []poolCreateRef
+	for _, pr := range wave {
+		for idx := range pr.items {
+			if pr.items[idx].plan != nil {
+				refs = append(refs, poolCreateRef{pr: pr, idx: idx})
+			}
 		}
-		jobs := make(chan int)
+	}
+	parent := make([]int, len(refs))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	owner := make(map[string]int)
+	for i, ref := range refs {
+		lockIDs, err := plannedPoolCreateLockIdentifiers(bp, ref.pr.cfgAgent, ref.pr.qualifiedName, *ref.pr.items[ref.idx].plan)
+		if err != nil {
+			continue
+		}
+		for _, id := range lockIDs {
+			first, seen := owner[id]
+			if !seen {
+				owner[id] = i
+				continue
+			}
+			// Union toward the earlier root so each lane's root is its first create.
+			a, b := find(first), find(i)
+			if a > b {
+				a, b = b, a
+			}
+			parent[b] = a
+		}
+	}
+	laneOf := make(map[int]int)
+	var lanes [][]poolCreateRef
+	for i, ref := range refs {
+		root := find(i)
+		lane, ok := laneOf[root]
+		if !ok {
+			lane = len(lanes)
+			laneOf[root] = lane
+			lanes = append(lanes, nil)
+		}
+		lanes[lane] = append(lanes[lane], ref)
+	}
+	return lanes
+}
+
+// plannedPoolCreateLockIdentifiers is the lock set the guarded create of plan
+// will take.
+func plannedPoolCreateLockIdentifiers(bp *agentBuildParams, cfgAgent *config.Agent, template string, plan poolSessionCreatePlan) ([]string, error) {
+	resolvedTmuxAlias, err := bp.resolveTmuxAliasForAgent(cfgAgent)
+	if err != nil {
+		return nil, err
+	}
+	resolvedTmuxAlias, err = validateResolvedPoolTmuxAlias(template, resolvedTmuxAlias)
+	if err != nil {
+		return nil, err
+	}
+	_, _, lockIDs, err := poolCreateLockPlan(bp.city, cfgAgent, template, plan.qualifiedInstance, plan.slot, plan.metadata, resolvedTmuxAlias)
+	return lockIDs, err
+}
+
+// executePoolRealizationWave is Phase B (parallel, bounded) for a wave: it
+// materializes every planned create of the wave's pools, lane by lane, on up
+// to poolRealizeParallelism workers, and returns the wave's wall time. The
+// store write and alias-conflict bookkeeping happen here.
+func executePoolRealizationWave(bp *agentBuildParams, wave []*poolRealization, stderr io.Writer) time.Duration {
+	start := bp.realizeNow()
+	lanes := poolCreateLanes(bp, wave)
+	if len(lanes) > 0 {
+		workerCount := poolRealizeParallelism
+		if workerCount > len(lanes) {
+			workerCount = len(lanes)
+		}
+		jobs := make(chan []poolCreateRef)
 		var wg sync.WaitGroup
 		for w := 0; w < workerCount; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for idx := range jobs {
-					// Recover per job: a dead worker would leave the
-					// sender blocked on jobs.
-					func() {
-						defer recoverLeg(&items[idx].createErr, "pool "+qualifiedName+" create", stderr)
-						plan := *items[idx].plan
-						info, err := executePlannedPoolSessionBeadCreate(bp, cfgAgent, qualifiedName, plan)
-						if err != nil {
-							items[idx].createErr = err
-							return
-						}
-						items[idx].sessionInfo = info
-					}()
+				for lane := range jobs {
+					for _, ref := range lane {
+						// Recover per create: a dead worker would leave the
+						// sender blocked on jobs.
+						func() {
+							item := &ref.pr.items[ref.idx]
+							defer recoverLeg(&item.createErr, "pool "+ref.pr.qualifiedName+" create", stderr)
+							info, err := executePlannedPoolSessionBeadCreate(bp, ref.pr.cfgAgent, ref.pr.qualifiedName, *item.plan)
+							if err != nil {
+								item.createErr = err
+								return
+							}
+							item.sessionInfo = info
+						}()
+					}
 				}
 			}()
 		}
-		for _, idx := range pending {
-			jobs <- idx
+		for _, lane := range lanes {
+			jobs <- lane
 		}
 		close(jobs)
 		wg.Wait()
 	}
-	stats.create = bp.realizeNow().Sub(segmentStart)
+	return bp.realizeNow().Sub(start)
+}
 
-	// Phase C (serial, fast): finalize results in original request order.
-	// Failed creates release their reserved slot here, at end-of-cycle —
-	// unlike the original serial loop, which freed a failed slot before the
-	// next request was planned, letting a same-tick later request reclaim it.
-	// With Phase A planning all requests up front, that intra-tick reuse no
-	// longer happens: a failed create leaves a slot gap for this cycle and the
-	// slot is reclaimed on the next build tick. The pool's active-session
-	// count converges identically; only the transient slot numbering differs.
-	// Template resolution + installAgentSideEffects (hooks.InstallWithResolver
-	// + autoSP.RouteACP) remain serial pending an audit of their thread-safety.
-	for i := range items {
-		item := &items[i]
+// finalizePoolRealization is Phase C (serial, fast) for one pool's wave items:
+// finalize results in original request order. Failed creates release their
+// reserved slot here, at end-of-wave — so a failed slot is not reclaimed by
+// another request planned in the same wave; it is reclaimed by a later wave or
+// the next build tick. The pool's active-session count converges identically;
+// only the transient slot numbering differs. Template resolution +
+// installAgentSideEffects (hooks.InstallWithResolver + autoSP.RouteACP) remain
+// serial pending an audit of their thread-safety.
+func finalizePoolRealization(bp *agentBuildParams, pr *poolRealization, desired map[string]TemplateParams, stderr io.Writer) {
+	cfgAgent, qualifiedName, stats := pr.cfgAgent, pr.qualifiedName, &pr.stats
+	for i := range pr.items {
+		item := &pr.items[i]
 		if item.skip {
 			continue
 		}
 		if item.plan != nil {
 			if item.createErr != nil {
 				stats.createErrors++
+				pr.failed = true
 				fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (skipping)\n", qualifiedName, item.createErr) //nolint:errcheck
-				delete(usedSlots, item.plan.slot)
+				delete(pr.usedSlots, item.plan.slot)
 				continue
 			}
-			if used[item.sessionInfo.ID] {
+			if pr.used[item.sessionInfo.ID] {
 				continue
 			}
-			used[item.sessionInfo.ID] = true
+			pr.used[item.sessionInfo.ID] = true
 		}
 		// item.sessionInfo is the typed session.Info the create/reuse path returns
 		// directly (W-pool), so the former raw pool-loop projection is gone; the
@@ -4474,15 +4914,14 @@ func realizePoolDesiredSessionsAt(
 		} else {
 			resolveAgent, qualifiedInstance, poolSlot = poolDesiredRequestIdentity(cfgAgent, slot)
 		}
-		// Bind using this item's own per-slot qualifiedInstance, not the base
-		// qualifiedName resolved once above the Phase A/B/C pipeline: the work
-		// dir template expands per-request identity (e.g. {{.AgentBase}}), and
-		// qualifiedName is loop-invariant across every item in this pipeline.
-		// cfgAgent (not resolveAgent) matches the Phase A create-time call
-		// (poolTriggerMetadata via selectOrPlanPoolSessionBead), which also
+		// Bind using this item's own per-slot qualifiedInstance, not the pool's
+		// base qualifiedName: the work dir template expands per-request identity
+		// (e.g. {{.AgentBase}}), and qualifiedName is the same for every item of
+		// the pool. cfgAgent (not resolveAgent) matches the Phase A create-time
+		// call (poolTriggerMetadata via selectOrPlanPoolSessionBead), which also
 		// resolves the work dir off the base agent plus the per-slot name.
 		stats.bindAttempts++
-		segmentStart = bp.realizeNow()
+		segmentStart := bp.realizeNow()
 		bound, err := bindPoolSessionTriggerBead(bp, cfgAgent, qualifiedInstance, sbInfo, item.request)
 		if unnamed, ok := nameOnlyFallback(item.request, err); ok && item.plan == nil {
 			// A reused seat binds unnamed: a live one where it runs, and one
@@ -4540,7 +4979,7 @@ func realizePoolDesiredSessionsAt(
 		desired[tp.SessionName] = tp
 		stats.realized++
 	}
-	return stats
+	pr.items = nil
 }
 
 // applyPoolInstanceIdentity gives tp, a non-manual pool row's template, its
@@ -5898,9 +6337,12 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 }
 
 // freshPoolAvailabilityInfos re-reads every configured session-census leg
-// while the caller holds all derived identifier locks, then conservatively
+// while the caller holds all derived identifier locks (sharing the read with
+// other creates of the build, poolAvailabilityReads), then conservatively
 // unions that current view with the original complete census the create was
-// planned against and the mutable primary snapshot. A holder that disappeared
+// planned against and the mutable primary snapshot. It also returns the
+// primary store's session rows from the same read, for the exact alias and
+// name checks. A holder that disappeared
 // after planning therefore cannot open a name during the same build, while a
 // holder created in any foreign leg after planning is visible before mutation.
 //
@@ -5908,17 +6350,12 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 // stable bead ID with different alias/name/identity fields are deliberately
 // retained: either spelling may still be observed by a concurrent runtime and
 // must continue to reserve its namespace for this build.
-func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, error) {
-	fresh, err := collectAllOpenSessionAvailabilityInfos(
-		v.cityPath,
-		v.city,
-		v.store,
-		v.rigStores,
-		v.suspendedRigPaths,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("refreshing complete pool session availability: %w", err)
+func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, beads.SessionStore, error) {
+	availability := v.reads.get(v.readAvailability)
+	if availability.err != nil {
+		return nil, beads.SessionStore{}, fmt.Errorf("refreshing complete pool session availability: %w", availability.err)
 	}
+	fresh := availability.open
 	primary := v.primary.OpenInfos()
 	infos := make([]session.Info, 0, len(fresh)+len(v.planning)+len(primary))
 	seen := make(map[string]bool, cap(infos))
@@ -5944,7 +6381,7 @@ func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, error) {
 	for _, info := range primary {
 		appendInfo(info)
 	}
-	return infos, nil
+	return infos, availability.sessions, nil
 }
 
 // poolAliasCollisionFromInfos mirrors the live-session half of
@@ -6211,6 +6648,12 @@ type poolCreateView struct {
 	// write. The allocator's effect uses it to tell a panic before the write
 	// from one after it, and to check its context last.
 	beforeWrite func(rowID string) error
+	// segments, when set, times the create's segments for the realize_pools
+	// trace record.
+	segments *poolCreateSegments
+	// reads, when set, shares the lock-time availability reads with the other
+	// creates of the build or create pass; nil reads for this create alone.
+	reads *poolAvailabilityReads
 }
 
 // poolCreateViewOf is legacy's view: its build params, unchanged.
@@ -6227,12 +6670,51 @@ func poolCreateViewOf(bp *agentBuildParams) poolCreateView {
 			return validateAgentSessionTransportForBuild(bp, cfgAgent, qualifiedName)
 		},
 		tmuxAlias: bp.resolveTmuxAliasForAgent,
+		reads:     bp.availabilityReads,
 		startedAt: func() time.Time { return poolSessionCreateStartedAt(bp) },
 	}
 	if bp.sp != nil {
 		v.runtimeOccupied = bp.sp.IsRunning
 	}
+	if bp.realizeProbe != nil {
+		v.segments = &bp.realizeProbe.segments
+	}
 	return v
+}
+
+// poolCreateLockPlan derives what a guarded pool create of qualifiedInstance
+// in slot locks: its create identity, its runtime identifiers and the sorted
+// city lock set. It reads only config and the plan, so a realization can tell
+// which creates contend before running any. resolvedTmuxAlias must already be
+// validated.
+func poolCreateLockPlan(
+	city *config.City,
+	cfgAgent *config.Agent,
+	template string,
+	qualifiedInstance string,
+	slot int,
+	metadata map[string]string,
+	resolvedTmuxAlias string,
+) (poolSessionCreateIdentity, poolSessionIdentifiers, []string, error) {
+	// A transient slot is a rebinding chair, not an occupant identity: its
+	// runtime session_name must step aside from the bare slot (TransientSlot,
+	// consumed in derivePoolSessionName).
+	qualifiedInstance = strings.TrimSpace(qualifiedInstance)
+	identityAgentName := qualifiedInstance
+	if identityAgentName == "" {
+		identityAgentName = template
+	}
+	identity := poolSessionCreateIdentity{
+		AgentName:     identityAgentName,
+		Slot:          slot,
+		Metadata:      metadata,
+		TransientSlot: usesTransientPoolSlotIdentity(cfgAgent),
+	}
+	identifiers, err := derivePoolSessionIdentifiers(city, template, identity, resolvedTmuxAlias)
+	if err != nil {
+		return poolSessionCreateIdentity{}, poolSessionIdentifiers{}, nil, err
+	}
+	return identity, identifiers, poolSessionCreateLockIdentifiers(identifiers, qualifiedInstance, resolvedTmuxAlias), nil
 }
 
 func createPoolSessionBeadWithGuardedAliasUsingLock(
@@ -6247,6 +6729,15 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	if withLocks == nil {
 		return session.Info{}, fmt.Errorf("creating pool session for %q: identifier locker unavailable", template)
 	}
+	seg := v.segments
+	segStart := seg.mark()
+	lockStart := time.Time{}
+	defer func() {
+		if lockStart.IsZero() {
+			// Refused before the locks: the whole create was pre-lock work.
+			seg.since(poolCreateSegmentPreLock, segStart)
+		}
+	}()
 	if err := v.validateTransport(cfgAgent, qualifiedInstance); err != nil {
 		return session.Info{}, err
 	}
@@ -6259,23 +6750,16 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		return session.Info{}, err
 	}
 	// A transient slot is a rebinding chair, not an occupant identity. It drives
-	// two decisions here: its runtime session_name must step aside from the bare
-	// slot (TransientSlot, consumed in derivePoolSessionName), and it is never
-	// persisted as an alias (persistAlias below).
-	transientSlot := usesTransientPoolSlotIdentity(cfgAgent)
+	// two decisions: its runtime session_name must step aside from the bare
+	// slot (poolCreateLockPlan), and it is never persisted as an alias
+	// (persistAlias below).
+	identity, identifiers, lockIDs, err := poolCreateLockPlan(v.city, cfgAgent, template, qualifiedInstance, slot, metadata, resolvedTmuxAlias)
+	if err != nil {
+		return session.Info{}, err
+	}
 	qualifiedInstance = strings.TrimSpace(qualifiedInstance)
-	identityAgentName := qualifiedInstance
-	if identityAgentName == "" {
-		identityAgentName = template
-	}
-	identity := poolSessionCreateIdentity{
-		AgentName:     identityAgentName,
-		Slot:          slot,
-		Metadata:      metadata,
-		TransientSlot: transientSlot,
-		InstanceToken: v.instanceToken,
-		BeforeWrite:   v.beforeWrite,
-	}
+	identity.InstanceToken = v.instanceToken
+	identity.BeforeWrite = v.beforeWrite
 	// A transient slot is never reserved as an alias: it is not an identity, so
 	// there is nothing to guard against collision and nothing to persist. The
 	// resolvedTmuxAlias lock lane below is unaffected — that one guards a
@@ -6288,12 +6772,8 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	// the exclusion still applies and the persistence does not.
 	alias := qualifiedInstance
 	persistAlias := alias
-	if transientSlot {
+	if identity.TransientSlot {
 		persistAlias = ""
-	}
-	identifiers, err := derivePoolSessionIdentifiers(v.city, template, identity, resolvedTmuxAlias)
-	if err != nil {
-		return session.Info{}, err
 	}
 	// A retired bead can leave its runtime occupying the canonical singleton
 	// name. Do not mint a fresh bead on every demand tick while it remains.
@@ -6314,28 +6794,33 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	if v.store == nil {
 		return createPoolSessionBeadWithIdentifiers(v.store, template, v.city, v.primary, v.primary, v.startedAt(), identity, identifiers)
 	}
-	lockIDs := poolSessionCreateLockIdentifiers(identifiers, alias, resolvedTmuxAlias)
 
 	var info session.Info
+	lockStart = seg.since(poolCreateSegmentPreLock, segStart)
 	lockErr := withLocks(v.cityPath, lockIDs, func() error {
+		lockedStart := seg.since(poolCreateSegmentLockWait, lockStart)
 		createIdentity := identity
+		createIdentity.Segments = seg
 		// The exact identifier locks fence compliant creators across every store,
 		// but the pre-lock planning census is not current enough to prove absence.
 		// Re-read the full session topology under the lock. Any partial leg makes
 		// both alias and runtime-name answers unprovable, so fail before mutation.
-		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v)
+		availabilityInfos, availabilityRows, availabilityErr := freshPoolAvailabilityInfos(v)
+		lockedStart = seg.since(poolCreateSegmentCensus, lockedStart)
 		if availabilityErr != nil {
 			return fmt.Errorf("checking locked pool availability for template %q: %w", template, availabilityErr)
 		}
+		createIdentity.AvailabilityRows = availabilityRows
 		if alias != "" {
 			// A proven collision retains the long-standing alias-deferral contract:
 			// the pool bead is created without a public alias and sync records
 			// pool_alias_conflict. An unanswerable reservation query is different:
 			// it is not proof of a collision and must fail the entire create closed.
-			aliasErr := session.EnsureAliasAvailableWithConfig(beads.SessionStore{Store: v.store}, v.city, alias, "")
+			aliasErr := session.EnsureAliasAvailableWithConfig(availabilityRows, v.city, alias, "")
 			if aliasErr == nil {
 				aliasErr = poolAliasCollisionFromInfos(availabilityInfos, alias)
 			}
+			seg.since(poolCreateSegmentAlias, lockedStart)
 			switch {
 			case aliasErr == nil:
 				createIdentity.Alias = persistAlias
@@ -6682,15 +7167,15 @@ func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, 
 // what is already on the bead, so steady-state reconciles perform no writes. A
 // write failure is logged and skipped — recovery is best-effort and must never
 // block reconciliation.
-func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) {
+func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) (wrote bool) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return false
 	}
 	// A nil or load-errored snapshot is incomplete: the live-session guard below
 	// cannot prove a legacy owner is gone, so re-homing could strand a live
 	// session's in-flight work. Skip and let a later complete tick converge it.
 	if sessionBeads == nil || sessionBeads.LoadError() != nil {
-		return
+		return false
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	for i, wb := range workBeads {
@@ -6728,10 +7213,12 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 		if routedChanged {
 			opts.Metadata = map[string]string{beadmeta.RoutedToMetadataKey: canonicalRouted}
 		}
+		wrote = true
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "canonicalizeLegacyBoundAssignedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return wrote
 }
 
 // canonicalizeLegacyBoundUnassignedRoutedWork rewrites the gc.routed_to of open,
@@ -6760,9 +7247,10 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 // no writes, and a route that is already canonical or resolves to no configured
 // agent is left untouched. A write failure is logged and skipped — recovery is
 // best-effort and must never block reconciliation.
-func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) {
+// It reports whether it wrote, or tried to: a failed write may still have landed.
+func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) (wrote bool) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return false
 	}
 	for i, wb := range workBeads {
 		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
@@ -6787,10 +7275,12 @@ func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []b
 			continue
 		}
 		opts := beads.UpdateOpts{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: canonicalRouted}}
+		wrote = true
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "canonicalizeLegacyBoundUnassignedRoutedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return wrote
 }
 
 // collectOpenUnassignedRoutedWork gathers open, unassigned, pool-routed work from
@@ -7432,7 +7922,8 @@ func controlDispatcherRouteRepairCursorForDomain(repairDomain string) *atomic.Ui
 //
 // It returns one summary per scope whose control-dispatcher is missing entirely
 // — a config gap the repair cannot fix, only report — so the caller can emit a
-// counted event alongside the per-scope stderr line.
+// counted event alongside the per-scope stderr line. It also reports whether it
+// wrote, or tried to: a failed write may still have landed.
 func repairControlDispatcherRoutesForStoreScope(
 	repairDomain string,
 	cfg *config.City,
@@ -7440,9 +7931,9 @@ func repairControlDispatcherRoutesForStoreScope(
 	workStores []beads.Store,
 	workStoreRefs []string,
 	stderr io.Writer,
-) []ControlDispatcherScopeGap {
+) (gaps []ControlDispatcherScopeGap, wrote bool) {
 	if cfg == nil || len(workBeads) == 0 {
-		return nil
+		return nil, false
 	}
 	if len(workBeads) != len(workStores) || len(workBeads) != len(workStoreRefs) {
 		if stderr != nil {
@@ -7453,7 +7944,7 @@ func repairControlDispatcherRoutesForStoreScope(
 		// single scope, so it proves nothing about which scopes lack a
 		// dispatcher. The diagnostic above already covers it; reporting the
 		// blanket suppression as a scope gap would fabricate a config finding.
-		return nil
+		return nil, false
 	}
 	repair := newControlDispatcherRouteRepair(cfg, stderr)
 	cursor := controlDispatcherRouteRepairCursorForDomain(repairDomain)
@@ -7462,7 +7953,7 @@ func repairControlDispatcherRoutesForStoreScope(
 		i := (start + offset) % len(workBeads)
 		repair.repairBead(&workBeads[i], workStores[i], workStoreRefs[i])
 	}
-	return repair.scopeGaps
+	return repair.scopeGaps, repair.writesRemaining < controlDispatcherRouteRepairLimitPerTick
 }
 
 // controlDispatcherRouteLookup memoizes whether a scope (the city, or one rig)

@@ -250,6 +250,11 @@ func TestMain(m *testing.M) {
 	// Infrastructure spawns never probe the host's systemd user manager from
 	// tests; tests that exercise scoping install a fake (infra_scope_test.go).
 	disableInfraScopeForTests()
+	// A seat's GC_HOOK_CLAIM_READ_BUDGET and GC_HOOK_CLAIM_WRITE_CAP are read at
+	// package init; tests run against the defaults so they behave the same
+	// inside a city and in CI.
+	hookClaimReadBudget = hookClaimReadBudgetDefault
+	hookClaimWriteCap = hookClaimWriteCapDefault
 
 	// testscript re-executes the test binary as "gc" or "bd" for each txtar
 	// command. On that path we must not create a new temp root — the parent
@@ -6042,13 +6047,17 @@ func TestDoStop_UsesDependencyAwareOrdering(t *testing.T) {
 	}
 	sp.release("db")
 
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("doStop = %d, want 0; stderr: %s", code, stderr.String())
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("doStop did not finish")
+	}, "doStop finishing")
+	if code != 0 {
+		t.Fatalf("doStop = %d, want 0; stderr: %s", code, stderr.String())
 	}
 }
 

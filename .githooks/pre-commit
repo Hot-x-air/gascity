@@ -24,7 +24,23 @@ if [ -n "$staged_go_files" ]; then
   # Lint and vet: nogo (//tools/nogo) over the staged files' Bazel packages,
   # the same analyzers bazel.yml gates on. Findings fail the commit; nogo
   # prints a `patch -p1` command for the ones with suggested fixes.
-  make lint-changed LINT_CHANGED_SCOPE=staged || exit 1
+  # GC_PRECOMMIT_LINT=ci is the route for a lint that cannot run on this host
+  # (killed at the heavy-build memory cap, say): every other check in this
+  # hook still runs, which --no-verify would skip too.
+  case "${GC_PRECOMMIT_LINT:-local}" in
+  local) make lint-changed LINT_CHANGED_SCOPE=staged || exit 1 ;;
+  ci)
+    {
+      echo "pre-commit: GC_PRECOMMIT_LINT=ci: nogo lint and vet NOT run here."
+      echo "pre-commit: do not merge until CI nogo has passed on the exact head (fork: fork-verify, job nogo)."
+      echo "pre-commit: fork-verify starts by itself only for feat/** and fix/** branches; for any other, after the push: gh workflow run fork-verify.yml -R <your-fork> --ref $(git branch --show-current)"
+    } >&2
+    ;;
+  *)
+    echo "pre-commit: GC_PRECOMMIT_LINT=$GC_PRECOMMIT_LINT is not one of local, ci" >&2
+    exit 2
+    ;;
+  esac
 
   # Regenerate the OpenAPI spec from the live Huma API and stage both
   # canonical copies. Keeps the committed spec and the published
@@ -40,7 +56,7 @@ if [ -n "$staged_go_files" ]; then
   # stage every generated artifact so commits do not leave the
   # worktree dirty.
   go run ./cmd/genschema
-  git add docs/reference/schema/city-schema.json docs/reference/schema/city-schema.txt docs/reference/config.md docs/reference/cli.md
+  git add docs/reference/schema/city-schema.json docs/reference/schema/city-schema.txt docs/reference/schema/pack-schema.json docs/reference/schema/pack-schema.txt docs/reference/config.md docs/reference/cli.md
 
   # Heavy `go test` fan-out runs in .githooks/pre-push, not here (#3628).
   # Invoking `make test-fast-parallel` on every commit fired an
@@ -50,8 +66,8 @@ if [ -n "$staged_go_files" ]; then
 fi
 
 # make check-docs gates on the same Bazel docsync target CI runs. Where this
-# host cannot run Bazel (no bazel, or a loader that cannot resolve the pinned
-# ICU runtime, lib/local-runtime.sh), auto runs the go twin behind a banner
+# host cannot run Bazel (no bazel, or unknown platform per
+# lib/local-runtime.sh), auto runs the go twin behind a banner
 # instead: it is not the Bazel gate, but a genuine docs failure still blocks
 # the commit. GC_PRECOMMIT_DOCS=auto|bazel|go picks the engine; the explicit
 # values are never replaced.

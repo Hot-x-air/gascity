@@ -67,7 +67,18 @@ const (
 	// could clear the key. It names its seat, not the step: a claim released
 	// and taken by another seat is that seat's work, whatever the key still
 	// says, and no dispatch path reads it.
-	AwaitingHumanMetadataKey  = "gc.awaiting_human"
+	AwaitingHumanMetadataKey = "gc.awaiting_human"
+	// BackoffCountMetadataKey, BackoffLastSetMetadataKey and
+	// BackoffUntilMetadataKey are the wake-backoff metadata an external actor
+	// writes on a work bead it is blocked on, out of band (the controller never
+	// writes them): the backoff's streak count, the RFC3339 instant it was last
+	// set (the anchor the controller's external-update invalidation measures
+	// from), and the RFC3339 deadline before which that one bead does not wake
+	// its assignee. The controller only reads them
+	// (applyWakeBackoffMetadata, cmd/gc/compute_awake_backoff.go).
+	BackoffCountMetadataKey   = "gc.backoff_count"
+	BackoffLastSetMetadataKey = "gc.backoff_last_set"
+	BackoffUntilMetadataKey   = "gc.backoff_until"
 	BondMetadataKey           = "gc.bond"
 	BondVarsMetadataKey       = "gc.bond_vars"
 	BoundStepIDMetadataKey    = "gc.bound_step_id"
@@ -244,10 +255,21 @@ const (
 	Graphv2RootKeyMetadataKey            = "gc.graphv2_root_key"
 	IdempotencyKeyMetadataKey            = "gc.idempotency_key"
 	InputConvoyIDMetadataKey             = "gc.input_convoy_id"
-	InstantiatingMetadataKey             = "gc.instantiating"
-	IterationMetadataKey                 = "gc.iteration"
-	ItemRootKeyMetadataKey               = "gc.item_root_key"
-	KindMetadataKey                      = "gc.kind"
+	// InputSettleKeyMetadataKey and InputSettleValueMetadataKey declare a
+	// workflow root's input-member settlement rule: an unassigned tracked
+	// member whose metadata[key] equals value has left the workflow's lane.
+	InputSettleKeyMetadataKey   = "gc.input_settle_key"
+	InputSettleValueMetadataKey = "gc.input_settle_value"
+	// InputSweepTouchMetadataKey carries a fresh guard value written to a
+	// non-terminal input member by the workflow input sweep's revision-guarded
+	// close batch. It advances the member revision on every store while leaving
+	// status untouched, so normalized SourceStatus and IndefinitelyDeferred
+	// survive.
+	InputSweepTouchMetadataKey = "gc.input_sweep_touch"
+	InstantiatingMetadataKey   = "gc.instantiating"
+	IterationMetadataKey       = "gc.iteration"
+	ItemRootKeyMetadataKey     = "gc.item_root_key"
+	KindMetadataKey            = "gc.kind"
 	// CompletionFactsConvergedMetadataKey stamps a graph.v2 workflow root whose
 	// completion facts the completions backstop has fully reconciled: the root
 	// is closed, every listed step is closed, and every emittable fact is in
@@ -417,6 +439,7 @@ const (
 	WorkBranchMetadataKey          = "gc.work_branch"
 	WorkCommitMetadataKey          = "gc.work_commit"
 	WorkDirMetadataKey             = "gc.work_dir"
+	WorkDirReleasedAtMetadataKey   = "gc.work_dir_released_at"
 	WorkOutcomeMetadataKey         = "gc.work_outcome"
 	WorkVerificationMetadataKey    = "gc.work_verification"
 	WorktreeBaseRefMetadataKey     = "gc.worktree_base_ref"
@@ -437,6 +460,11 @@ const (
 	// through any route, an explicit RoutedToMetadataKey included — see
 	// workflowTopologyIsNonExecutable in cmd/gc (#5900).
 	WorkflowExpandedMetadataKey = "gc.workflow_expanded"
+	// HandoffBeadIDMetadataKey is the optional successor pointer a closer may
+	// stamp alongside WorkOutcomeMetadataKey = "blocked": the bead that now
+	// carries the blocked work. It is read-only information (`gc graph` shows
+	// it next to the blocker); nothing rewires dependents from it.
+	HandoffBeadIDMetadataKey = "gc.handoff_bead_id"
 )
 
 // InitiatorMetadataKey records who launched a piece of work: the key id (kid)
@@ -481,9 +509,19 @@ const OwnerNamespaceMetadataKey = "gc.owner_namespace"
 //     (not a bare "gc.commit") to avoid collision with future commit concepts.
 //   - WorkVerificationMetadataKey ("gc.work_verification") — the verification
 //     record (gate result, "manual", or a link) backing a shipped outcome.
+//   - HandoffBeadIDMetadataKey ("gc.handoff_bead_id") — optional; on a
+//     "blocked" close, the successor bead carrying the work. Never required by
+//     the close gate and never acted on automatically: dependents stay wired to
+//     the blocked bead until an agent re-points them.
 //
 // The set of valid WorkOutcomeMetadataKey values and the "shipped requires a
 // commit on the branch" rule live with the close gate in cmd/gc.
+
+// WorkDirReleasedAtMetadataKey ("gc.work_dir_released_at") is a best-effort
+// RFC3339 timestamp stamped onto a workflow root by workflow-finalize when the
+// workflow's outcome is Pass and the root carries WorkDirMetadataKey. It is a
+// voluntary end-of-use hint for the borrow-veto reaper scan, never
+// authoritative on its own — a write failure here must not abort finalize.
 
 // FormulaVarPrefix is the dynamic key prefix under which formula-supplied
 // variables are written as gc.var.<name>. The suffix is open-world (a
@@ -571,7 +609,17 @@ const (
 
 	// MergeStrategyMetadataKey records the merge strategy chosen for a slung bead.
 	MergeStrategyMetadataKey = "merge_strategy"
+
+	// StageMetadataKey records how far a work bead's delivery has come. Pack
+	// formulas write it; StageBuilt is the one value the core reads.
+	StageMetadataKey = "stage"
 )
+
+// StageBuilt is the StageMetadataKey value of a work bead whose build is handed
+// off and waits for someone else to deliver it. Its builder released it with no
+// route on purpose, so route recovery must not return it to the builder pool.
+// An explicit route (a sling, for a fix round) still applies.
+const StageBuilt = "built"
 
 // Accepted MergeStrategyMetadataKey values. They are part of the bead-metadata
 // contract shared by `gc sling`, the HTTP sling endpoint, rig config, and the
@@ -621,6 +669,9 @@ var KnownMetadataKeys = []string{
 	AttemptLogMetadataKey,
 	AttemptMetadataKey,
 	AwaitingHumanMetadataKey,
+	BackoffCountMetadataKey,
+	BackoffLastSetMetadataKey,
+	BackoffUntilMetadataKey,
 	BondMetadataKey,
 	BondVarsMetadataKey,
 	BoundStepIDMetadataKey,
@@ -707,9 +758,13 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	Graphv2RootKeyMetadataKey,
+	HandoffBeadIDMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
+	InputSettleKeyMetadataKey,
+	InputSettleValueMetadataKey,
+	InputSweepTouchMetadataKey,
 	InstantiatingMetadataKey,
 	IterationMetadataKey,
 	ItemRootKeyMetadataKey,
@@ -798,6 +853,7 @@ var KnownMetadataKeys = []string{
 	WorkBranchMetadataKey,
 	WorkCommitMetadataKey,
 	WorkDirMetadataKey,
+	WorkDirReleasedAtMetadataKey,
 	WorkOutcomeMetadataKey,
 	WorkVerificationMetadataKey,
 	WorktreeBaseRefMetadataKey,

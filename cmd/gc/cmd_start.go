@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 	cityName, cityPath string,
 	beaconTime time.Time,
 	stderr io.Writer,
-) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 	return func(
 		c *config.City,
 		currentSP runtime.Provider,
@@ -49,8 +50,9 @@ func standaloneBuildAgentsFnWithSessionBeads(
 		rigStores map[string]beads.Store,
 		sessionBeads *sessionBeadSnapshot,
 		trace *sessionReconcilerTraceCycle,
+		readyReads *passReadyReads,
 	) DesiredStateResult {
-		return buildDesiredStateWithSessionBeadsAt(
+		return buildDesiredStateWithSessionBeadsAtOpts(
 			cityName,
 			cityPath,
 			beaconTime,
@@ -62,6 +64,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 			sessionBeads,
 			trace,
 			stderr,
+			desiredStateOptions{readyReads: readyReads},
 		)
 	}
 }
@@ -230,7 +233,12 @@ var startVerboseMode bool
 //     template lookup when the per-name lookup misses, so canonical and
 //     namepool members keep their per-name hit while bead-derived names
 //     pick up the template's timeout.
+//
+// The tracker also carries the progress-stall content anchor, so it is built
+// whenever a progress or claim-holder stall timeout is set, even with no
+// idle_timeout registered.
 func buildIdleTracker(cfg *config.City, cityName, _ string, sp runtime.Provider) idleTracker {
+	stall := cfg.Session.ProgressStallTimeoutDuration() > 0 || cfg.Session.ClaimHolderStallTimeoutDuration() > 0
 	var hasAny bool
 	st := cfg.Workspace.SessionTemplate
 	for _, a := range cfg.Agents {
@@ -240,7 +248,10 @@ func buildIdleTracker(cfg *config.City, cityName, _ string, sp runtime.Provider)
 		}
 	}
 	if !hasAny {
-		return nil
+		if !stall {
+			return nil
+		}
+		return newIdleTracker()
 	}
 	it := newIdleTracker()
 	var registeredAny bool
@@ -300,7 +311,7 @@ func buildIdleTracker(cfg *config.City, cityName, _ string, sp runtime.Provider)
 		it.setTimeout(sn, timeout)
 		registeredAny = true
 	}
-	if !registeredAny {
+	if !registeredAny && !stall {
 		return nil
 	}
 	return it
@@ -458,6 +469,10 @@ Use "gc supervisor run" for foreground operation.`,
 			if jsonOut && (foregroundMode || dryRunMode) {
 				fmt.Fprintln(stderr, "gc start: --json is only supported for supervisor-managed start") //nolint:errcheck // best-effort stderr
 				return errExit
+			}
+			if err := symlinkPreflight(goruntime.GOOS, os.Symlink); err != nil {
+				fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+				return err
 			}
 			if doStartJSON(args, foregroundMode, jsonOut, stdout, stderr) != 0 {
 				return errExit
@@ -1021,6 +1036,10 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		}
 	}
 
+	// The controller outlives every provider it builds, so its pod informer
+	// lives until this function returns.
+	_, releaseInformer := leaseK8sPodInformer(controllerMode)
+	defer releaseInformer()
 	sp, err := newSessionProviderForCity(cfg, cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr

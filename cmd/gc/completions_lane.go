@@ -20,10 +20,16 @@ package main
 //
 // # The split
 //
-//   - The tick runs the DELTA pass: the roots the journal named since the last
-//     pass, and nothing else. Roots are named by an execution.step_* fact's RunID
-//     and by a bead.closed step snapshot's gc.root_bead_id. A steady tick names
-//     none and reads neither the stores nor the journal.
+//   - The DELTA pass visits the roots the journal named since the last pass, and
+//     nothing else. Roots are named by an execution.step_* fact's RunID and by a
+//     bead.closed step snapshot's gc.root_bead_id. The tick only wakes it; the
+//     pass runs on its own goroutine (gc-snsf.438.1). Each root costs one read of
+//     its steps, by metadata and with the closed ones, straight from the store:
+//     about 3 s on a loaded city, with 12 to 32 roots named per tick. It almost
+//     always emits nothing, because a root is named by the very facts a close
+//     already recorded; the read only proves that no other step's fact is missing.
+//     On the tick that was 60 s of every pass, and nothing later in the tick
+//     depends on the answer.
 //   - The full pass becomes a background sweep, chunked and resumable so a corpus
 //     bigger than one chunk cannot starve its own convergence, plus the startup
 //     pass that was already there.
@@ -73,6 +79,11 @@ const (
 	// and no tick time at all, which is the trade this lane exists to make.
 	completionsBackstopChunkInterval = 30 * time.Second
 
+	// completionsDeltaBackstop runs a delta pass when no tick has asked for one
+	// for this long. It also bounds how long a wake can wait for the lane's duty
+	// cycle (startPacedLane).
+	completionsDeltaBackstop = 10 * time.Minute
+
 	// completionsCandidateCap bounds the pending root set. Overflow is a gap:
 	// the feed can no longer claim to name every changed root, so the sweep
 	// answers instead of candidates being dropped.
@@ -84,6 +95,11 @@ type completionsLane struct {
 	mu sync.Mutex
 
 	pending map[string]struct{}
+
+	// deltaWake asks the delta goroutine for a pass. deltaLast is what its last
+	// finished pass did, kept for the tick's trace record.
+	deltaWake chan struct{}
+	deltaLast completionsDeltaPass
 
 	forced          bool
 	sweepRan        bool
@@ -111,9 +127,10 @@ type completionsLane struct {
 
 func newCompletionsLane() *completionsLane {
 	return &completionsLane{
-		pending:  map[string]struct{}{},
-		interval: completionsBackstopInterval,
-		poll:     clock.Backstop(completionsBackstopChunkInterval),
+		pending:   map[string]struct{}{},
+		deltaWake: make(chan struct{}, 1),
+		interval:  completionsBackstopInterval,
+		poll:      clock.Backstop(completionsBackstopChunkInterval),
 		// Nothing has converged yet, so the first thing this lane does is sweep —
 		// expressed by sweepRan being false rather than by pre-setting the forced
 		// latch. Both make the first pass due; only this one lets it report itself
@@ -146,14 +163,22 @@ func (l *completionsLane) observe(evt events.Event) {
 	if rootID == "" {
 		return
 	}
+	l.namePending(rootID)
+}
+
+// namePending adds roots to the pending set. Past the cap the sweep answers for
+// all of them instead.
+func (l *completionsLane) namePending(rootIDs ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.pending) >= completionsCandidateCap {
-		l.pending = map[string]struct{}{}
-		l.forced = true
-		return
+	for _, rootID := range rootIDs {
+		if len(l.pending) >= completionsCandidateCap {
+			l.pending = map[string]struct{}{}
+			l.forced = true
+			return
+		}
+		l.pending[rootID] = struct{}{}
 	}
-	l.pending[rootID] = struct{}{}
 }
 
 // completionRootFromEvent extracts the execution run a journal event names.
@@ -190,6 +215,51 @@ func (l *completionsLane) takePending() []string {
 	}
 	l.pending = map[string]struct{}{}
 	return out
+}
+
+// completionsDeltaPass is what one delta pass did.
+type completionsDeltaPass struct {
+	At      time.Time // when it finished; zero means none has
+	Took    time.Duration
+	Roots   int
+	Unread  int // of Roots, those it could not check and named again
+	Emitted int
+}
+
+// wakeDelta asks for a delta pass over the pending roots. Non-blocking: a wake
+// that lands during a pass joins the one that follows.
+func (l *completionsLane) wakeDelta() {
+	select {
+	case l.deltaWake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *completionsLane) noteDeltaPass(pass completionsDeltaPass) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.deltaLast = pass
+}
+
+// deltaFields is the delta lane as the tick's trace record shows it: the roots
+// waiting now, and the last finished pass. The tick is the only place a lane on
+// its own goroutine can be seen from the trace.
+func (l *completionsLane) deltaFields(now time.Time) map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fields := map[string]any{
+		"lane":        "delta",
+		"named_roots": len(l.pending),
+		"delta_ran":   !l.deltaLast.At.IsZero(),
+	}
+	if !l.deltaLast.At.IsZero() {
+		fields["delta_age_seconds"] = int(now.Sub(l.deltaLast.At).Round(time.Second) / time.Second)
+		fields["delta_last_ms"] = l.deltaLast.Took.Milliseconds()
+		fields["delta_last_roots"] = l.deltaLast.Roots
+		fields["delta_last_unread"] = l.deltaLast.Unread
+		fields["delta_last_emitted"] = l.deltaLast.Emitted
+	}
+	return fields
 }
 
 // sweepDue reports whether the full convergence sweep should run now, and WHY.
@@ -329,6 +399,56 @@ func (cr *CityRuntime) invalidateCompletionFacts() {
 		return
 	}
 	cr.cs.completionsDeltaIndex.Invalidate()
+}
+
+// startCompletionsDeltaLane starts the delta goroutine and returns a channel
+// closed when it exits. The tick wakes it; startPacedLane keeps it idle at least
+// as long as its last pass ran, so a slow store is not read back to back.
+func (cr *CityRuntime) startCompletionsDeltaLane(ctx context.Context, lane *completionsLane) <-chan struct{} {
+	return startPacedLane(ctx, completionsDeltaBackstop, 0, lane.deltaWake, func(bool) {
+		cr.safeTick(func() { cr.runCompletionsDeltaPass(ctx, lane) }, "completions-delta")
+	})
+}
+
+// runCompletionsDeltaLane starts the delta goroutine under a child of ctx and
+// returns its stop: cancel the lane, then wait for the pass it is in.
+func (cr *CityRuntime) runCompletionsDeltaLane(ctx context.Context) (stop func()) {
+	laneCtx, cancel := context.WithCancel(ctx)
+	done := cr.startCompletionsDeltaLane(laneCtx, cr.completionsLaneOf())
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// runCompletionsDeltaPass repairs the completion facts of the roots the journal
+// named since the last pass. With none named it reads nothing. Roots it could
+// not check, because a read failed (a config reload can close the store under a
+// pass) or ctx was canceled, wait for the next pass.
+//
+// The pass is store work (beginStoreWork) from before the quiescence check, so a
+// city that goes quiescent during it keeps its stores up until it ends.
+func (cr *CityRuntime) runCompletionsDeltaPass(ctx context.Context, lane *completionsLane) {
+	if cr.cs == nil || ctx.Err() != nil {
+		return
+	}
+	defer cr.cs.beginStoreWork()()
+	if cr.beadsQuiescent.Load() {
+		// Suspended with nothing running: no store is read until resume, and
+		// the named roots wait for it.
+		return
+	}
+	roots := lane.takePending()
+	if len(roots) == 0 {
+		return
+	}
+	start := time.Now()
+	result := cr.cs.reconcileExecutionCompletionsDelta(ctx, roots)
+	lane.namePending(result.Unread...)
+	lane.noteDeltaPass(completionsDeltaPass{At: time.Now(), Took: time.Since(start), Roots: len(roots), Unread: len(result.Unread), Emitted: result.Emitted})
+	if len(result.Unread) > 0 && ctx.Err() == nil {
+		fmt.Fprintf(cr.stderr, "%s: completions delta: %d of %d named root(s) not checked, retrying on the next pass: %v\n", cr.logPrefix, len(result.Unread), len(roots), result.Err) //nolint:errcheck // best-effort stderr
+	}
 }
 
 // runCompletionsSweepLoop drives the whole-corpus convergence sweep off-tick,

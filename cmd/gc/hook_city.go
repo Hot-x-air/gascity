@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -35,9 +36,18 @@ import (
 type hookCity struct {
 	path string
 	cfg  *config.City
+	// invokedAt is when the invocation started, the start of its claim window
+	// (hookClaimOps.InvokedAt). Zero leaves applyDefaults to stamp it.
+	invokedAt time.Time
 
 	mu    sync.Mutex
 	front *session.Store
+
+	// startedAt is when the `gc hook` invocation began. A claim measures its
+	// window and its answer deadline from here, so the config load, session
+	// fence and work query that run before the claim ops exist count against
+	// the caller's patience too (gc-snsf.238).
+	startedAt time.Time
 }
 
 // hookCityStoreOpener opens the city store behind a hook invocation's session
@@ -47,7 +57,7 @@ var hookCityStoreOpener = openCityStoreAtWithConfig
 // newHookCity is the city a `gc hook` invocation resolved at path and loaded
 // as cfg.
 func newHookCity(path string, cfg *config.City) *hookCity {
-	return &hookCity{path: path, cfg: cfg}
+	return &hookCity{path: path, cfg: cfg, startedAt: time.Now()}
 }
 
 // sessionFront returns the invocation's session front door, opening the city
@@ -83,6 +93,7 @@ func (h *hookCity) recorder() events.Recorder {
 // seam is left to its default (hookClaimOps.applyDefaults).
 func (h *hookCity) claimOps() hookClaimOps {
 	var ops hookClaimOps
+	ops.InvokedAt = h.invokedAt
 	ops.DrainPending = func(sessionID string) (bool, error) {
 		return sessionDrainPendingVia(h.sessionFront, sessionID)
 	}

@@ -1,0 +1,26 @@
+diff --git a/internal/icu/BUILD.bazel b/internal/icu/BUILD.bazel
+--- a/internal/icu/BUILD.bazel
++++ b/internal/icu/BUILD.bazel
+@@ -36,6 +36,9 @@
+         "@io_bazel_rules_go//go/platform:linux": [
+             "-licui18n -licuuc -licudata",
+         ],
++        "@io_bazel_rules_go//go/platform:linux_amd64": [
++            "-l:libicui18n.a -l:libicuuc.a -l:libicudata.a",
++        ],
+         "@io_bazel_rules_go//go/platform:netbsd": [
+             "-licui18n -licuuc -licudata",
+         ],
+diff --git a/internal/icu/icu.go b/internal/icu/icu.go
+--- a/internal/icu/icu.go
++++ b/internal/icu/icu.go
+@@ -1,7 +1,8 @@
+ package icu
+ 
+ // #cgo CXXFLAGS: -std=c++17
+-// #cgo !windows LDFLAGS: -licui18n -licuuc -licudata
++// #cgo !windows,!linux !windows,!amd64 LDFLAGS: -licui18n -licuuc -licudata
++// #cgo linux,amd64 LDFLAGS: -l:libicui18n.a -l:libicuuc.a -l:libicudata.a
+ // #cgo icu_static CPPFLAGS: -DU_STATIC_IMPLEMENTATION
+ // #cgo windows,icu_static LDFLAGS: -lsicuin -lsicuuc -lsicudt
+ // #cgo windows,!icu_static LDFLAGS: -licuin -licuuc -licudt

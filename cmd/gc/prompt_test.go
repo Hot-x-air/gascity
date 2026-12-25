@@ -987,6 +987,39 @@ func TestPoolWorkerPromptResolvesClaimProtocolFragment(t *testing.T) {
 	}
 }
 
+// TestCoreWorkerPromptsRetryADeadlineDrain pins review note N2 of gc-x7tgu
+// (gc-snsf.267): a claim that runs out of time answers drain with reason
+// deadline and acknowledges nothing, so every core prompt that reads drain as
+// done also says that this drain is not done and the seat claims again.
+func TestCoreWorkerPromptsRetryADeadlineDrain(t *testing.T) {
+	chdirToRealPackageDir(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("filepath.Abs(repo root): %v", err)
+	}
+	for _, rel := range []string{
+		"internal/bootstrap/packs/core/assets/prompts/graph-worker.md",
+		"internal/bootstrap/packs/core/assets/prompts/pool-worker.template.md",
+		claimProtocolFragmentRel,
+	} {
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", rel, err)
+			}
+			text := strings.Join(strings.Fields(string(data)), " ")
+			for _, want := range []string{
+				"A `drain` with reason `" + hookClaimReasonDeadline + "` is not done",
+				"run the same claim again in a new tool call",
+			} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("%s missing %q", rel, want)
+				}
+			}
+		})
+	}
+}
+
 func TestCoreWorkerPromptsUseHookClaimProtocol(t *testing.T) {
 	chdirToRealPackageDir(t)
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))

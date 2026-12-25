@@ -57,7 +57,7 @@ func TestLocalRuntimeProbePlatformSelection(t *testing.T) {
 	}{
 		{name: "macOS has no pinned sysroot", os: "Darwin", arch: "arm64", want: "n/a Darwin/arm64\n"},
 		{name: "Linux arm64 has no pinned sysroot", os: "Linux", arch: "aarch64", want: "n/a Linux/aarch64\n"},
-		{name: "Linux x86 needs a bounded runner", os: "Linux", arch: "x86_64", want: "unknown "},
+		{name: "Linux x86_64 links ICU statically", os: "Linux", arch: "x86_64", want: "n/a Linux/x86_64\n"},
 		{name: "unreadable uname is unknown", want: "unknown "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

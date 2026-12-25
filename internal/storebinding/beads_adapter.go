@@ -296,6 +296,11 @@ func (a *beadsOrdersAdapter) graphRootHasOpenWork(root beads.Bead) (bool, error)
 // never the reason an order is reported as finished. The fallback deliberately
 // re-checks the root id on every dependency hop, which keeps the walk from
 // escaping the molecule through an out-of-molecule blocker edge.
+//
+// The membership query must lift bd's default status exclusions, which hide
+// pinned rows and done or frozen custom statuses as well as closed rows.
+// gc treats the hidden non-closed statuses as open. A member with no edges would
+// otherwise be invisible to both the membership query and the walk.
 func (a *beadsOrdersAdapter) graphHasOpenDescendants(rootID string) (bool, error) {
 	members, err := a.graph.List(beads.ListQuery{
 		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},

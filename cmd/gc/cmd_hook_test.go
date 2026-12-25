@@ -584,9 +584,9 @@ func TestDoHookClaimReadyAssignmentLostRaceFallsThrough(t *testing.T) {
 }
 
 func TestReadyHookAssignmentDeadlineDoesNotFallThroughToFreshWork(t *testing.T) {
-	oldTimeout := hookClaimMutationTimeout
-	hookClaimMutationTimeout = 0
-	t.Cleanup(func() { hookClaimMutationTimeout = oldTimeout })
+	oldCap := hookClaimWriteCap
+	hookClaimWriteCap = 0
+	t.Cleanup(func() { hookClaimWriteCap = oldCap })
 
 	candidates := []beads.Bead{
 		{ID: "hw-ready", Status: "open", Assignee: "worker-1"},

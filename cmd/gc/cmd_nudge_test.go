@@ -5732,7 +5732,7 @@ func TestNudgeShadowProducersLandInTheCityNudgesStore(t *testing.T) {
 			target := asleepTarget(cityPath)
 			target.sessionID = ""
 			item := newQueuedNudgeWithOptions(target.agentKey(), "hello", "session", time.Now(), queuedNudgeOptionsFromTarget(target))
-			if _, err := enqueueManagedNudgeThenWake(target, openNudgeBeadStore(cityPath).Store, item); err != nil {
+			if _, err := enqueueManagedNudgeThenWake(target, openNudgeBeadStore(cityPath).Store, item, enqueueNudgeCopyWithStore); err != nil {
 				t.Fatalf("enqueueManagedNudgeThenWake: %v", err)
 			}
 		}},

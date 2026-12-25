@@ -4,7 +4,8 @@ package dolt
 import "embed"
 
 // PackFS contains the dolt pack files: pack.toml, doctor/, commands/,
-// formulas/, orders/, agents/, and assets/.
+// formulas/, orders/, agents/, assets/,
+// and the operator guides in docs/.
 //
-//go:embed pack.toml doctor commands formulas orders agents all:assets
+//go:embed pack.toml docs doctor commands formulas orders agents all:assets
 var PackFS embed.FS

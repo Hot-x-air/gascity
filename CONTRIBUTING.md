@@ -63,19 +63,19 @@ Markdown/docs/spec changes. The pre-push hook runs `bazel test //...` when a
 push changes Go sources.
 
 Both hooks fall back to a plain-Go twin (`make test-fast-parallel` for the
-push, `make check-docs-go` for docs) when this host cannot run Bazel-built
-test binaries: Bazel is not installed, there is no Go at `/usr/local/go` for
-the push's cache mode, or the host's dynamic loader cannot resolve the ICU 74
-runtime that `MODULE.bazel`'s sysroot pins (a host with only a newer ICU).
+push, `make check-docs-go` for docs) when Bazel is unavailable or the host platform
+cannot be identified. The push hook also checks for Go at `/usr/local/go`
+in cache mode. On Linux x86_64 the pinned ICU 74 libraries link statically.
 The fallback is announced before it runs, naming the reason, what CI still
 enforces and the knob that forces Bazel, because that run is not what CI
 gates on: nogo, formatting, generated-artifact and policy targets, and
 Bazel's hermetic view of the docs inputs, are CI-only until you can run
-Bazel. Two knobs choose the engine, `GC_PREPUSH_SUITE=auto|rbe|cache|go` and
-`GC_PRECOMMIT_DOCS=auto|bazel|go`; neither has a value that skips the check,
-and an explicit value is never replaced. To get Bazel back, use a remote
-executor or make `libicu74` resolvable to the loader (TESTING.md "Hosts that
-cannot load the pinned ICU runtime"). Do not reach for a blanket `git commit
+Bazel. Two knobs choose the engine, `GC_PREPUSH_SUITE=auto|rbe|cache|go|ci`
+and `GC_PRECOMMIT_DOCS=auto|bazel|go`; an explicit value is never replaced.
+Only `GC_PREPUSH_SUITE=ci` runs no suite on your host: like
+`GC_PRECOMMIT_LINT=ci`, it is for a check that cannot run there, and the merge
+then waits for CI. See TESTING.md for the platform
+requirements. Do not reach for a blanket `git commit
 --no-verify`, which skips the gates that do run on your host.
 
 **Dashboard SPA.** The dashboard at `internal/api/dashboardspa/web/` is a
@@ -406,7 +406,7 @@ remove them.
 | `status/human-review-required` | Opt-out from auto-merge; waits for a co-maintainer |
 | `needs-architectural-review` | Permanent hold pending architectural review; blocks auto-merge |
 | `status/needs-bugflow` | Bugflow investigation requested on an issue |
-| `needs-mac`, `needs-review-formulas` | Run optional CI lanes on this PR (`needs-mac` adds the full Mac tier; the Mac smoke tier runs on every non-docs PR) |
+| `needs-mac`, `needs-review-formulas` | Run optional CI lanes on this PR. On a non-draft PR from a branch of this repository, `needs-mac` runs the Mac smoke and full tiers on each new head. Without the label, that PR runs the Mac smoke tier when it targets a `hotfix/**` or `release/**` branch, and no Mac tier when it targets `main` (the nightly schedule runs them there). On a fork PR, `needs-mac` runs both tiers once, when the label is added, and only for a trusted author |
 
 ## Questions
 
