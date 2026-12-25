@@ -3985,6 +3985,12 @@ func bdReadyArgs(q ReadyQuery, includeEphemeral bool) []string {
 	for _, label := range q.ExcludeLabels {
 		args = append(args, "--exclude-label", label)
 	}
+	if q.HasMetadataKey != "" {
+		args = append(args, "--has-metadata-key", q.HasMetadataKey)
+	}
+	if q.Brief {
+		args = append(args, "--brief")
+	}
 	args = append(args, "--limit", "0")
 	return args
 }

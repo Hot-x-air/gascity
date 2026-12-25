@@ -311,8 +311,13 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 // been drawn from and the one that includes wisps; --exclude-type is applied in
 // Go because ReadyQuery carries no type selector; and the limit is taken after
 // that exclusion.
+//
+// It asks only for what control can work: a bead with no gc.kind has no control
+// handler (dispatch.ProcessControl refuses it). And it asks for brief rows, as
+// the queue reads no text. The whole frontier with every column is thousands of
+// rows, each read of it a second of the database's time (gc-15yox0).
 func controlReadyLegReady(dir string, binding beads.Store) ([]beads.Bead, error) {
-	ready, err := binding.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	ready, err := binding.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, HasMetadataKey: beadmeta.KindMetadataKey, Brief: true})
 	if err != nil {
 		return nil, fmt.Errorf("control-ready scan: reading the ready leg for %s: %w", dir, err)
 	}

@@ -276,3 +276,18 @@ func TestBdReadyArgsExcludesLabels(t *testing.T) {
 		t.Fatal("a read that left labels out counts as the whole frontier")
 	}
 }
+
+func TestBdReadyArgsNarrowsByMetadataKeyAndBrief(t *testing.T) {
+	q := ReadyQuery{HasMetadataKey: "gc.kind", Brief: true}
+	got := bdReadyArgs(q, true)
+	want := []string{"ready", "--json", "--include-ephemeral", "--has-metadata-key", "gc.kind", "--brief", "--limit", "0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("bdReadyArgs = %q, want %q", got, want)
+	}
+	if q.IsZero() || readyReadIsWholeFrontier(q) {
+		t.Fatal("a read that asked for one metadata key counts as the whole frontier")
+	}
+	if key := nativeReadyRequestFromReadyQuery(q).HasMetadataKey; key != "gc.kind" {
+		t.Fatalf("native request HasMetadataKey = %q, want gc.kind", key)
+	}
+}
