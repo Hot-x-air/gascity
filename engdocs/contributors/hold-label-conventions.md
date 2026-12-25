@@ -126,7 +126,10 @@ finished work on a hold usually clears its `gc.routed_to` at the same time,
 because the next actor is not the pool that worked it. The controller's
 route-restore lanes (the detached-orphan sweep and `gc.run_target` route
 recovery) leave a held bead's route empty. Once the hold lifts, the bead is
-recoverable again. These lanes know only the two canonical values. A pack
+recoverable again. They also leave a bead at metadata `stage=built` alone:
+its build is handed off and someone else delivers it. A `gc sling` that sends
+such a bead back to a builder drops the stage, so it is recoverable again.
+Of the labels, these lanes know only the two canonical values. A pack
 that parks with a label of its own should also set a bd status (`blocked` or
 `deferred`) or a canonical hold, or the controller will treat the bead as
 detached and restore its route.
@@ -140,7 +143,8 @@ stamps `gc.session_name` on in-progress assigned work. `gc.work_branch` is
 where the claimer was, not proof that anything was pushed, so the residue never
 argues for restoring a route. The park vocabulary
 the sweep honors is exactly this: a bd status other than `open`, or a
-canonical hold (`hold:mayor`, `hold:external`). A park recorded only in a bead
+canonical hold (`hold:mayor`, `hold:external`). Besides a park, it skips a
+bead at `stage=built`, which is finished rather than parked. A park recorded only in a bead
 note, or only in a label of a pack's own, is not honored, and the sweep will
 restore the route. The status half has one known gap: the scan and a batched
 re-read filter on the raw status, but a single-candidate re-read folds it into

@@ -790,6 +790,73 @@ func TestDoSlingRoutesBuiltBeadForAFixRound(t *testing.T) {
 	}
 }
 
+// A built ticket slung again as a workflow is being built again: when the new
+// builder's seat closes, the ticket goes back to the pool.
+func TestBuiltBeadSlungAsAWorkflowReturnsToThePool(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	applyFeatureFlags(cfg)
+	t.Cleanup(func() { applyFeatureFlags(&config.City{}) })
+	cfg.FormulaLayers.City = []string{testFormulaDir(t)}
+	a := config.Agent{Name: "pi", StartCommand: "true", MaxActiveSessions: intPtr(3)}
+	cfg.Agents = []config.Agent{a}
+	graphFormula := `
+formula = "graph-work"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "step"
+title = "Do work"
+`
+	if err := os.WriteFile(filepath.Join(cfg.FormulaLayers.City[0], "graph-work.toml"), []byte(graphFormula), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := beads.NewMemStoreFrom(1, []beads.Bead{{
+		ID: "BL-42", Title: "Work", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt},
+	}}, nil)
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps = slingDepsWithStore(deps, store)
+	config.InjectImplicitAgents(cfg)
+	addTestControlDispatcherAgents(cfg, "", "frontend")
+	opts := testOpts(a, "BL-42")
+	opts.OnFormula = "graph-work"
+	opts.ScopeKind = "city"
+	opts.ScopeRef = "test-city"
+	if code := doSling(opts, deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+	}
+
+	// The new builder claims the ticket, then its seat closes.
+	seat, err := store.Create(beads.Bead{
+		Title:    "builder session",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel},
+		Metadata: map[string]string{"session_name": "pi-session", "template": "pi"},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	if err := store.Update("BL-42", beads.UpdateOpts{
+		Status:   stringPtr("in_progress"),
+		Assignee: stringPtr(seat.ID),
+		Metadata: map[string]string{beadmeta.SessionIDMetadataKey: seat.ID, beadmeta.SessionNameMetadataKey: "pi-session"},
+	}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	unclaimWorkAssignedToRetiredSessionBead(testWorkLegs("", cfg, store, nil), store, seat, retiredSessionFallbackRoute(seat), stderr)
+	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, stderr: io.Discard}
+	cr.runRouteRecoveryBackstop(backstopReasonCadence)
+
+	got, err := store.Get("BL-42")
+	if err != nil {
+		t.Fatalf("store.Get(BL-42): %v", err)
+	}
+	if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.RoutedToMetadataKey] != "pi" {
+		t.Fatalf("status=%q assignee=%q gc.routed_to=%q, want an open, unassigned ticket routed to pi", got.Status, got.Assignee, got.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+}
+
 func TestDoSlingRefusesCrossStoreRoute(t *testing.T) {
 	cityPath := t.TempDir()
 	rigPath := filepath.Join(cityPath, "alpha")

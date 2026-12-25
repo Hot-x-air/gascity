@@ -3161,6 +3161,7 @@ func TestRestampWorkBeadRoutingClearsStaleRoutedTo(t *testing.T) {
 			},
 		},
 		{name: "run target without a route", metadata: map[string]string{beadmeta.RunTargetMetadataKey: "myrig/polecat"}},
+		{name: "built bead is being built again", metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3188,6 +3189,9 @@ func TestRestampWorkBeadRoutingClearsStaleRoutedTo(t *testing.T) {
 			}
 			if got := after.Metadata[beadmeta.RunTargetMetadataKey]; got != "" {
 				t.Fatalf("gc.run_target = %q after graph.v2 wrap, want cleared (route recovery re-stamps gc.routed_to from it)", got)
+			}
+			if got := after.Metadata[beadmeta.StageMetadataKey]; got != "" {
+				t.Fatalf("stage = %q after graph.v2 wrap, want cleared (route recovery skips a built bead)", got)
 			}
 		})
 	}
@@ -3267,6 +3271,7 @@ func TestSlingAttachGraphFormulaReportsRestampWriteFailure(t *testing.T) {
 // as the takeover, so it never re-routes the bead. A plain sling hands the bead
 // back to the pool, as a single bead or as a batch child, so it drops the key.
 // A workflow member keeps it: its execution route is its workflow's routing.
+// The same sling drops stage=built, which route recovery reads as finished.
 func TestPlainSlingClearsGraphTakeoverRoute(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 	tests := []struct {
@@ -3277,6 +3282,8 @@ func TestPlainSlingClearsGraphTakeoverRoute(t *testing.T) {
 	}{
 		{name: "taken over", metadata: map[string]string{beadmeta.ExecutionRoutedToMetadataKey: "mayor"}},
 		{name: "taken over batch child", metadata: map[string]string{beadmeta.ExecutionRoutedToMetadataKey: "mayor"}, batch: true},
+		{name: "built", metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt}},
+		{name: "built batch child", metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt}, batch: true},
 		{
 			name: "workflow member",
 			metadata: map[string]string{
@@ -3333,6 +3340,9 @@ func TestPlainSlingClearsGraphTakeoverRoute(t *testing.T) {
 			}
 			if got := after.Metadata[beadmeta.ExecutionRoutedToMetadataKey]; got != tt.wantExec {
 				t.Fatalf("gc.execution_routed_to = %q after the plain sling, want %q", got, tt.wantExec)
+			}
+			if got := after.Metadata[beadmeta.StageMetadataKey]; got != "" {
+				t.Fatalf("stage = %q after the plain sling, want cleared", got)
 			}
 		})
 	}
@@ -3415,6 +3425,7 @@ func TestSourceWorkflowLaunchRollbackRestoresSourceRouting(t *testing.T) {
 		Metadata: map[string]string{
 			beadmeta.RoutedToMetadataKey:  "polecat",
 			beadmeta.RunTargetMetadataKey: "polecat",
+			beadmeta.StageMetadataKey:     beadmeta.StageBuilt,
 		},
 	})
 	if err != nil {
@@ -3450,6 +3461,7 @@ func TestSourceWorkflowLaunchRollbackRestoresSourceRouting(t *testing.T) {
 		beadmeta.RoutedToMetadataKey:          "polecat",
 		beadmeta.RunTargetMetadataKey:         "polecat",
 		beadmeta.ExecutionRoutedToMetadataKey: "",
+		beadmeta.StageMetadataKey:             beadmeta.StageBuilt,
 		"workflow_id":                         "",
 	} {
 		if got := after.Metadata[key]; got != want {
