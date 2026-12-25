@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1013,6 +1015,13 @@ func routedHookClaimOps(base hookClaimOps, opened *hookClaimClassRoute, err erro
 func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, ops hookClaimOps, run hookStoreRunner, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	ops.applyDefaults()
 	ops.ClassRoute.observeWorkLegs(stores)
+	claimOpts.Stores = slices.Clone(stores)
+	for i := range claimOpts.Stores {
+		if len(claimOpts.Stores[i].env) == 0 {
+			claimOpts.Stores[i].env = queryEnv
+		}
+		claimOpts.Stores[i].dir = cmp.Or(strings.TrimSpace(claimOpts.Stores[i].dir), workDir)
+	}
 	// primary is the agent's own store (the first entry). It is captured once
 	// here, before the loop shrinks remaining: only the primary's error is
 	// surfaced as itself and emitted as this session's work-query failure. Once
