@@ -2036,13 +2036,16 @@ func TestCityRuntimeSweepReconcilesGraphStepClosedWithNoEvent(t *testing.T) {
 		t.Fatalf("completed events after a second sweep = %#v, want exact-fact no-op", got)
 	}
 
-	// And the delta lane agrees: a tick that DOES name the root emits nothing
-	// further. Without this row, "the tick emits nothing" above would be
-	// satisfied by a delta lane that is wired to nothing at all.
+	// And the delta lane agrees: a pass over the root the journal DOES name
+	// emits nothing further.
 	lane.observe(events.Event{Type: events.ExecutionStepCompleted, RunID: root.ID})
 	cr.tick(ctx, &dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "patrol")
+	cr.runCompletionsDeltaPass(lane)
+	if lane.deltaLast.Roots != 1 {
+		t.Fatalf("delta pass = %+v, want it to have visited the one named root", lane.deltaLast)
+	}
 	if got := completedFacts(); len(got) != 1 {
-		t.Fatalf("completed events after a tick that named the root = %#v, want the one fact", got)
+		t.Fatalf("completed events after a delta pass that named the root = %#v, want the one fact", got)
 	}
 }
 

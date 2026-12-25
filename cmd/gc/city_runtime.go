@@ -1949,13 +1949,8 @@ func (cr *CityRuntime) tickReconcileExecutionCompletions(p *tickPass) bool {
 	if cr.cs != nil {
 		phaseStart := time.Now()
 		completionsLane := cr.completionsLaneOf()
-		namedRoots := completionsLane.takePending()
-		emitted := cr.cs.reconcileExecutionCompletionsDelta(namedRoots)
-		completionFields := map[string]any{
-			"lane":        "delta",
-			"named_roots": len(namedRoots),
-			"emitted":     emitted,
-		}
+		completionFields := completionsLane.deltaFields(phaseStart)
+		completionsLane.wakeDelta()
 		sweptAt, sweptReason, swept := completionsLane.lastSweep()
 		addBackstopAgeFields(completionFields, sweptAt, sweptReason, swept)
 		p.recordPhase(TraceSiteControllerTickPhase, "reconcile_execution_completions", phaseStart, completionFields)

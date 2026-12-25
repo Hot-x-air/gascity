@@ -613,7 +613,7 @@ const completedFactIndexGrowthCap = 50000
 // # Ownership
 //
 // One index belongs to one lane, and the lock is what lets the journal feed write
-// to it from its own goroutine while the tick reads. It is held per key lookup,
+// to it from its own goroutine while a pass reads. It is held per key lookup,
 // never across a store read.
 type CompletedFactIndex struct {
 	mu sync.Mutex

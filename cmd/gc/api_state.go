@@ -161,7 +161,7 @@ type controllerState struct {
 	beadEventStartSeqOK bool // false when LatestSeq errored at construction; 0+true = genuinely empty log
 
 	// completionsDeltaIndex is the controller's warm completion-fact
-	// idempotency record, shared by the tick delta pass and the close path
+	// idempotency record, shared by the delta pass and the close path
 	// (emitCompletedFact: a bead.closed, a confirmed inferred close, the
 	// autoclose sweep), so one close is one fact whichever path records it.
 	// It is loaded from the journal once, then kept current by the same
@@ -913,8 +913,8 @@ func (cs *controllerState) startBeadEventWatcher(ctx context.Context) {
 // lifecycle events.
 //
 // It is deliberately not on the tick. Walking every workflow root ever created,
-// closed ones included, was 72.4s of a ~360s tick (ga-l7jdg); the tick runs
-// reconcileExecutionCompletionsDelta instead.
+// closed ones included, was 72.4s of a ~360s tick (ga-l7jdg); the tick wakes
+// the delta lane (reconcileExecutionCompletionsDelta) instead.
 //
 // It is deliberately not on the BOOT path either, for the same reason at a
 // larger scale: paying the whole corpus once per city, serially, dominated fleet
@@ -935,13 +935,13 @@ func (cs *controllerState) reconcileExecutionCompletions() {
 
 // reconcileExecutionCompletionsDelta repairs completion facts for the roots the
 // journal named since the last pass. With no named roots it reads nothing at
-// all — neither the graph stores nor the journal — which is the steady tick.
+// all — neither the graph stores nor the journal.
 //
 // The idempotency record is kept WARM across ticks. Rebuilding it per pass was
 // a full O(retained-history) journal read on every tick that named a root, which
 // on maintainer-city is every tick: 69.7s of a 373s tick, paid to re-derive a
-// set that had not changed (ga-l7jdg). The index is owned by this method — the
-// tick goroutine is its only caller, and the off-tick sweep holds its own.
+// set that had not changed (ga-l7jdg). The delta lane's goroutine is this
+// method's only caller (runCompletionsDeltaPass), and the sweep holds its own index.
 func (cs *controllerState) reconcileExecutionCompletionsDelta(rootIDs []string) int {
 	if len(rootIDs) == 0 {
 		return 0

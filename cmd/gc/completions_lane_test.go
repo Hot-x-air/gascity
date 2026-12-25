@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -408,5 +409,126 @@ func TestCompletionsLaneForceBeforeFirstSweepStaysStartup(t *testing.T) {
 	lane.force()
 	if r, due := lane.sweepDue(now.Add(time.Second)); !due || r != backstopReasonCursorGap {
 		t.Fatalf("a gap after the first sweep is due=%t reason=%q, want due with reason %q", due, r, backstopReasonCursorGap)
+	}
+}
+
+// gatedStepStore holds every metadata list until the gate opens, standing in for
+// a store that takes seconds per workflow root.
+type gatedStepStore struct {
+	beads.Store
+	reading chan struct{}
+	gate    chan struct{}
+}
+
+func (s gatedStepStore) ListByMetadata(filter map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	s.reading <- struct{}{}
+	<-s.gate
+	return s.Store.ListByMetadata(filter, limit, opts...)
+}
+
+// TestCompletionsDeltaPassDoesNotHoldTheTick pins the split of gc-snsf.438.1:
+// the tick's phase returns while the delta pass is still reading the steps of a
+// named root, a root named meanwhile waits for the next pass, and the stranded
+// completion fact is still repaired.
+func TestCompletionsDeltaPassDoesNotHoldTheTick(t *testing.T) {
+	backing := beads.NewMemStore()
+	root, err := backing.Create(beads.Bead{ID: "gcg-run", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err := backing.Create(beads.Bead{ID: "gcg-build", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: root.ID,
+		beadmeta.StepIDMetadataKey:     "build",
+		beadmeta.SessionIDMetadataKey:  "gcs-session",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backing.Close(step.ID); err != nil {
+		t.Fatal(err)
+	}
+	store := gatedStepStore{Store: backing, reading: make(chan struct{}), gate: make(chan struct{})}
+	ep := events.NewFake()
+	cs := &controllerState{
+		cfg:           &config.City{Workspace: config.Workspace{Name: "test-city"}},
+		cityBeadStore: store,
+		eventProv:     ep,
+	}
+	cr := &CityRuntime{cityName: "test-city", cityPath: t.TempDir(), cfg: cs.cfg, cs: cs, logPrefix: "gc", stderr: &bytes.Buffer{}}
+	lane := cr.completionsLaneOf()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := cr.startCompletionsDeltaLane(ctx, lane)
+	await := func(what string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+	phase := func() {
+		t.Helper()
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			cr.tickReconcileExecutionCompletions(&tickPass{ctx: ctx})
+		}()
+		await("the tick's phase to return", returned)
+	}
+
+	lane.observe(closedStepEvent(t, step.ID, root.ID))
+	if got := lane.deltaFields(time.Now()); got["named_roots"] != 1 || got["delta_ran"] != false {
+		t.Fatalf("trace fields before any pass = %v, want one named root and no pass", got)
+	}
+	phase()
+	await("the delta pass to read the root's steps", store.reading)
+
+	// The pass is held inside the store. The next tick's phase still returns, and
+	// a root named meanwhile waits for the next pass.
+	lane.observe(events.Event{Type: events.ExecutionStepStarted, RunID: "gcg-other"})
+	phase()
+	if got := lane.deltaFields(time.Now()); got["named_roots"] != 1 || got["delta_ran"] != false {
+		t.Fatalf("trace fields during the first pass = %v, want the second root waiting and no finished pass", got)
+	}
+
+	// Stopping the lane waits for the pass it is in, so its result is settled.
+	cancel()
+	close(store.gate)
+	await("the delta lane to stop", done)
+	completed, err := ep.List(events.Filter{Type: events.ExecutionStepCompleted, Subject: step.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(completed) != 1 {
+		t.Fatalf("completed events after the delta pass = %#v, want the one repaired fact", completed)
+	}
+}
+
+// TestCompletionsDeltaPassKeepsNamedRootsWhileQuiescent pins that a suspended
+// city's delta pass reads no store and forgets no root.
+func TestCompletionsDeltaPassKeepsNamedRootsWhileQuiescent(t *testing.T) {
+	cs := &controllerState{
+		cfg:           &config.City{Workspace: config.Workspace{Name: "test-city"}},
+		cityBeadStore: beads.NewMemStore(),
+		eventProv:     events.NewFake(),
+	}
+	cr := &CityRuntime{cityName: "test-city", cityPath: t.TempDir(), cfg: cs.cfg, cs: cs, logPrefix: "gc", stderr: &bytes.Buffer{}}
+	lane := cr.completionsLaneOf()
+	lane.observe(events.Event{Type: events.ExecutionStepCompleted, RunID: "gcg-run"})
+
+	cr.beadsQuiescent.Store(true)
+	cr.runCompletionsDeltaPass(lane)
+	if got := lane.deltaFields(time.Now()); got["named_roots"] != 1 || got["delta_ran"] != false {
+		t.Fatalf("trace fields after a pass on a suspended city = %v, want the root kept and no pass", got)
+	}
+
+	cr.beadsQuiescent.Store(false)
+	cr.runCompletionsDeltaPass(lane)
+	got := lane.deltaFields(time.Now())
+	if got["named_roots"] != 0 || got["delta_ran"] != true || got["delta_last_roots"] != 1 || got["delta_last_emitted"] != 0 {
+		t.Fatalf("trace fields after resume = %v, want one pass over the one root", got)
 	}
 }
