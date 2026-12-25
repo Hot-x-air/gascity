@@ -227,16 +227,13 @@ counts as idle. That is safe under Dolt's default session-aware GC, which this
 gate depends on; do not run the server in the `kill_connections` GC mode. One
 quiet sample is enough to proceed: the check does not wait for a quiet period.
 
-## Backup and restore on failure
+## Restore on failure
 
-Before a database's first flatten, compact syncs a full Dolt backup to
-`$GC_CITY_PATH/.gc/dolt-compact-backups/<database>/<timestamp>.<id>`
-(`GC_DOLT_COMPACT_BACKUP_DIR` changes the root), restores it into a scratch
-directory and checks that the restored head is a commit the database has. If
-any step fails, or the disk cannot hold two copies of the database above the
-floor, the database is not flattened and the run fails. The backup is never
-synced again, so it keeps the unflattened history. Compact never deletes it;
-remove it by hand once you no longer want it.
+Compact takes no backup and does not ask for one. Before it moves HEAD it puts
+the branch `__gc_compact_preflight_<database>` on the old HEAD; if that fails,
+the database is not flattened. The branch keeps the full old history until the
+flattened state is checked against the counts and hashes taken before, and is
+dropped just before the full GC that reclaims that history.
 
 A flatten that fails, is interrupted or does not pass verification moves HEAD
 back to where it was with `DOLT_RESET('--soft', ...)`, which leaves the working

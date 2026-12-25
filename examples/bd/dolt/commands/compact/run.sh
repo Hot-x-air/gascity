@@ -93,9 +93,8 @@
 #     (announced windows only). A pending-GC retry still runs its local
 #     DOLT_GC --full but drops the deferred push; a pending-push marker is held
 #     for operator review.
-#   * Verified backup: before a database's first flatten, a full Dolt backup is
-#     synced to its own directory and restored once to prove it works. No
-#     backup, no flatten.
+#   * No backup is taken or required: the pinned preflight branch (step 1a)
+#     keeps the old history until the flattened state is verified.
 #   * Restore on failure: a failed, interrupted or unverified flatten moves HEAD
 #     back with DOLT_RESET --soft, unless a later commit sits on top of it.
 #   * Provenance watermark: the Dolt tag gc-compact-base, stamped the first time
@@ -131,11 +130,6 @@
 #                                         remote. Use only during a
 #                                         compaction window announced to
 #                                         every clone of that history.
-#   GC_DOLT_COMPACT_BACKUP_DIR
-#     (default: $GC_CITY_PATH/.gc/dolt-compact-backups) — absolute path for
-#                     the backup taken before a database's first flatten.
-#                     Needs free space for twice the database above
-#                     GC_DOLT_COMPACT_MIN_FREE_BYTES.
 #   GC_DOLT_COMPACT_CALL_TIMEOUT_SECS
 #     (default: 1800) — wall-clock bound for each SQL CALL.
 #   GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS
@@ -606,8 +600,6 @@ pending_gc_dir="$PACK_STATE_DIR/compact-pending-gc"
 pending_push_dir="$PACK_STATE_DIR/compact-pending-push"
 pending_push_backup_dir="$PACK_STATE_DIR/compact-pending-push-backup"
 quarantine_dir="$PACK_STATE_DIR/compact-quarantine"
-verified_backup_dir="$PACK_STATE_DIR/compact-verified-backup"
-compact_backup_root="${GC_DOLT_COMPACT_BACKUP_DIR:-$GC_CITY_PATH/.gc/dolt-compact-backups}"
 notify_state_root="$PACK_STATE_DIR/compact-notify-state"
 
 # DB discovery uses rig metadata.json files first (authoritative), with a
@@ -3298,108 +3290,6 @@ restore_interrupted_flatten() {
   restore_head_if_current "$db" "$interrupted_head" "$interrupted_base" "interrupted flatten"
 }
 
-# --- Verified backup before the first flatten ------------------------------
-# df_available_kb reads "df -Pk" output and prints the Available column.
-df_available_kb() {
-  awk 'NR==2{
-    for (i = 4; i <= NF; i++) {
-      if ($i ~ /^[0-9]+%$/ && $(i-1) ~ /^-?[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-3) ~ /^[0-9]+$/) {
-        print $(i-1)
-        exit
-      }
-    }
-  }'
-}
-
-# backup_has_room DB DIR — the backup and its test restore are each about the
-# size of the database, on top of the disk floor.
-backup_has_room() {
-  [ "$explicit_external_local_dolt" != "1" ] || return 0
-  [ -d "$DOLT_DATA_DIR/$1" ] || return 1
-  room_db_kb=$(du -sk "$DOLT_DATA_DIR/$1" 2>/dev/null | awk '{print $1; exit}')
-  room_free_kb=$(df -Pk "$2" 2>/dev/null | df_available_kb)
-  case "$room_db_kb" in ''|*[!0-9]*) return 1 ;; esac
-  case "$room_free_kb" in ''|*[!0-9]*) return 1 ;; esac
-  awk -v db_kb="$room_db_kb" -v free_kb="$room_free_kb" -v floor="${_dp_min_free:-0}" \
-    'BEGIN { exit !(free_kb >= 2 * db_kb + floor / 1024) }'
-}
-
-# verify_backup DB DIR BRANCH — restore DIR into a scratch directory, offline,
-# and require its BRANCH head to be a commit the live database has. Prints
-# that head.
-verify_backup() {
-  verify_tmp=$(mktemp -d "$compact_backup_root/$1/.verify.XXXXXX") || return 1
-  # dolt backup restore refuses to run without an author name, which this host
-  # may not have configured. The check gets its own throwaway config.
-  mkdir -p "$verify_tmp/config/.dolt" || return 1
-  printf '{"user.name":"gc-dolt-compact","user.email":"gc-dolt-compact@localhost"}\n' \
-    > "$verify_tmp/config/.dolt/config_global.json" || return 1
-  verify_head=""
-  if (cd "$verify_tmp" && run_bounded "$call_timeout" env -u DOLT_CLI_PASSWORD DOLT_ROOT_PATH="$verify_tmp/config" dolt backup restore "file://$2" restored) >/dev/null; then
-    verify_head=$(cd "$verify_tmp/restored" &&
-      run_bounded "$call_timeout" env -u DOLT_CLI_PASSWORD DOLT_ROOT_PATH="$verify_tmp/config" dolt sql -r csv -q "SELECT HASHOF('$3')" | awk 'NR==2 {print; exit}')
-  fi
-  rm -rf "$verify_tmp"
-  case "$verify_head" in
-    ''|*[!A-Za-z0-9]*) return 1 ;;
-  esac
-  verify_in_log=$(commit_exists_in_local_log "$1" "$verify_head") || return 1
-  [ "$verify_in_log" = "1" ] || return 1
-  printf '%s\n' "$verify_head"
-}
-
-# ensure_verified_backup DB — before a database's first flatten, sync a full
-# Dolt backup to its own new directory and prove it restores. Later runs reuse
-# the record while the backup is still there. The directory is never synced
-# again, so it keeps the unflattened history; remove it by hand when it is no
-# longer wanted.
-ensure_verified_backup() {
-  db="$1"
-  if has_compact_marker "$verified_backup_dir" "$db"; then
-    backup_path=$(compact_marker_value "$verified_backup_dir" "$db" backup_path || true)
-    if [ -n "$backup_path" ] && [ -s "$backup_path/manifest" ]; then
-      return 0
-    fi
-  fi
-  case "$compact_backup_root" in
-    *\'*|*\\*)
-      printf 'compact: db=%s backup directory %s has a quote or backslash — refusing flatten\n' "$db" "$compact_backup_root" >&2
-      return 1
-      ;;
-    /*) ;;
-    *)
-      printf 'compact: db=%s backup directory %s is not an absolute path — refusing flatten\n' "$db" "$compact_backup_root" >&2
-      return 1
-      ;;
-  esac
-  backup_branch=$(query_single_cell "$db" "active branch probe failed" "SELECT active_branch()") || return 1
-  valid_branch_name "$backup_branch" || backup_branch=main
-  if ! (umask 077 && mkdir -p "$compact_backup_root/$db") ||
-    ! backup_path=$(mktemp -d "$compact_backup_root/$db/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX"); then
-    printf 'compact: db=%s cannot create a backup directory under %s — refusing flatten\n' "$db" "$compact_backup_root" >&2
-    return 1
-  fi
-  if ! backup_has_room "$db" "$backup_path"; then
-    printf 'compact: db=%s not enough free disk for a verified backup under %s — refusing flatten\n' "$db" "$compact_backup_root" >&2
-    rmdir "$backup_path" 2>/dev/null || true
-    return 1
-  fi
-  printf 'compact: db=%s taking a backup before the first flatten: %s\n' "$db" "$backup_path"
-  backup_err_tmp=$(mktemp)
-  if ! dolt_query "$db" "CALL DOLT_BACKUP('sync-url', 'file://$backup_path')" >/dev/null 2>"$backup_err_tmp" ||
-    ! backup_head=$(verify_backup "$db" "$backup_path" "$backup_branch" 2>"$backup_err_tmp"); then
-    printf 'compact: db=%s backup failed or did not restore — refusing flatten\n' "$db" >&2
-    emit_error_file "$db" "$backup_err_tmp"
-    rm -f "$backup_err_tmp"
-    rm -rf "$backup_path"
-    return 1
-  fi
-  rm -f "$backup_err_tmp"
-  write_compact_marker "$verified_backup_dir" "$db" "verified backup before first flatten" \
-    "backup_path=$backup_path" "backup_head=$backup_head" "branch=$backup_branch" || return 1
-  printf 'compact: db=%s backup verified head=%s path=%s\n' "$db" "$backup_head" "$backup_path"
-}
-
 preserve_head_after_writer_race_defer() {
   db="$1"
   flatten_head="$2"
@@ -4154,7 +4044,6 @@ flatten_database() {
   # which mutates nothing. The watermark above is an ancestor of anything this
   # commits, so it stays valid.
   if [ -z "$dry_run" ]; then
-    ensure_verified_backup "$db" || return 1
     version_dirty_dolt_ignore "$db"
   fi
 
@@ -4946,7 +4835,14 @@ disk_preflight() {
     printf 'compact: disk pre-flight probe failed: %s\n' "$DOLT_DATA_DIR" >&2
     return 1
   fi
-  _dp_available_kb=$(printf '%s\n' "$_dp_df_out" | df_available_kb)
+  _dp_available_kb=$(printf '%s\n' "$_dp_df_out" | awk 'NR==2{
+    for (i = 4; i <= NF; i++) {
+      if ($i ~ /^[0-9]+%$/ && $(i-1) ~ /^-?[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-3) ~ /^[0-9]+$/) {
+        print $(i-1)
+        exit
+      }
+    }
+  }')
   case "${_dp_available_kb:-}" in
     -[0-9]*)
       case "${_dp_available_kb#-}" in

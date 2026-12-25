@@ -68,34 +68,64 @@ func (c safetyCity) compact(extraEnv ...string) (string, error) {
 	return runCompactScriptForRealDoltTest(c.t, c.doltPath, c.root, c.cityPath, c.dataDir, c.port, nil, env...)
 }
 
-func TestCompactRealDoltBacksUpThenFlattens(t *testing.T) {
+func TestCompactRealDoltFlattensWithoutABackup(t *testing.T) {
 	city := startSafetyCity(t)
-	before := doltServerHeadForCompactTest(t, city.doltPath, city.port)
-	// No Dolt identity on the host: the restore check must not need one.
-	out, err := city.compact("DOLT_ROOT_PATH=" + t.TempDir())
+	out, err := city.compact()
 	if err != nil {
 		t.Fatalf("compact failed: %v\n%s", err, out)
 	}
 	if got := city.query("SELECT COUNT(*) FROM dolt_log"); len(got) != 1 || got[0] != "2" {
 		t.Fatalf("commit count = %v, want the root and the flatten\n%s", got, out)
 	}
-	backups, err := filepath.Glob(filepath.Join(city.cityPath, ".gc", "dolt-compact-backups", "beads", "*"))
-	if err != nil || len(backups) != 1 {
-		t.Fatalf("backups = %v, %v\n%s", backups, err, out)
+	if got := city.query("SELECT GROUP_CONCAT(id ORDER BY id SEPARATOR ' ') FROM a"); got[0] != "1 2 3" {
+		t.Fatalf("rows = %v\n%s", got, out)
 	}
-	scratch := t.TempDir()
-	identity := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(identity, ".dolt"), 0o755); err != nil {
-		t.Fatal(err)
+	if got := city.query("SELECT COUNT(*) FROM dolt_branches"); got[0] != "1" {
+		t.Fatalf("scratch branch was not dropped: %v branches\n%s", got, out)
 	}
-	if err := os.WriteFile(filepath.Join(identity, ".dolt", "config_global.json"), []byte(`{"user.name":"t","user.email":"t@example.invalid"}`), 0o644); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(city.cityPath, ".gc", "dolt-compact-backups")); !os.IsNotExist(err) {
+		t.Fatalf("compact left a backup directory: %v", err)
 	}
-	t.Setenv("DOLT_ROOT_PATH", identity)
-	runDoltForCompactTest(t, city.doltPath, scratch, "backup", "restore", "file://"+backups[0], "restored")
-	restored := runDoltForCompactTest(t, city.doltPath, filepath.Join(scratch, "restored"), "sql", "-r", "csv", "-q", "SELECT HASHOF('main')")
-	if !strings.Contains(restored, before) {
-		t.Fatalf("backup head = %q, want the pre-flatten head %s", restored, before)
+}
+
+// The server runs the flatten's reset, then the commit fails.
+func TestCompactRealDoltFailureHalfWayLeavesTheDatabaseAsItWas(t *testing.T) {
+	city := startSafetyCity(t)
+	city.query("INSERT INTO a VALUES (99)") // uncommitted, must survive
+	state := func() string {
+		return strings.Join([]string{
+			doltServerHeadForCompactTest(t, city.doltPath, city.port),
+			city.query("SELECT DOLT_HASHOF_DB('WORKING')")[0],
+			city.query("SELECT COUNT(*) FROM dolt_log")[0],
+		}, " ")
+	}
+	before := state()
+
+	shim := filepath.Join(t.TempDir(), "dolt")
+	writeExecutable(t, shim, `#!/bin/sh
+case "$*" in
+  *DOLT_RESET*"compaction: flatten history"*) ;;
+  *) exec "`+city.doltPath+`" "$@" ;;
+esac
+n=$#
+while [ "$n" -gt 0 ]; do
+  arg=$1
+  shift
+  set -- "$@" "${arg%%CALL DOLT_COMMIT*}"
+  n=$((n - 1))
+done
+"`+city.doltPath+`" "$@"
+echo "commit failed" >&2
+exit 1
+`)
+	broken := city
+	broken.doltPath = shim
+	out, err := broken.compact()
+	if err == nil || !strings.Contains(out, "restored pre-flatten HEAD") {
+		t.Fatalf("want a failed flatten that is undone, err=%v\n%s", err, out)
+	}
+	if after := state(); after != before {
+		t.Fatalf("database changed: %s, want %s\n%s", after, before, out)
 	}
 }
 

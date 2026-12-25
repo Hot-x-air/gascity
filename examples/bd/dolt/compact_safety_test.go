@@ -93,53 +93,15 @@ func TestCompactScriptEmptyRemoteNeverReplaysDeferredPush(t *testing.T) {
 	}
 }
 
-func TestCompactScriptBacksUpAndVerifiesBeforeTheFirstFlatten(t *testing.T) {
+func TestCompactScriptFlattensWithoutABackup(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	out, err := fixture.run(t, "success", overThreshold)
 	if err != nil {
 		t.Fatalf("run failed: %v\n%s", err, out)
 	}
 	log := readCompactDoltLog(t, fixture)
-	sync := strings.Index(log, "DOLT_BACKUP('sync-url'")
-	restore := strings.Index(log, "query=backup restore file:")
-	reset := strings.Index(log, "DOLT_RESET")
-	if sync < 0 || restore < sync || reset < restore {
-		t.Fatalf("want backup, restore check, then flatten (at %d, %d, %d):\n%s", sync, restore, reset, log)
-	}
-	if _, err := os.Stat(compactStateMarkerPath(fixture, "compact-verified-backup")); err != nil {
-		t.Fatalf("verified backup not recorded: %v\n%s", err, out)
-	}
-
-	// The record stands while the backup is there: no second sync.
-	if err := os.WriteFile(fixture.stateFile, []byte("headcommit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := fixture.run(t, "success", overThreshold); err != nil {
-		t.Fatalf("second run failed: %v\n%s", err, out)
-	}
-	if n := strings.Count(readCompactDoltLog(t, fixture), "DOLT_BACKUP("); n != 1 {
-		t.Fatalf("backup synced %d times, want 1", n)
-	}
-}
-
-func TestCompactScriptRefusesToFlattenWithoutVerifiedBackup(t *testing.T) {
-	for name, env := range map[string]string{
-		"sync fails":            "GC_FAKE_DOLT_BACKUP_MODE=sync_failure",
-		"restore fails":         "GC_FAKE_DOLT_BACKUP_MODE=restore_failure",
-		"restored head unknown": "GC_FAKE_DOLT_BACKUP_HEAD_IN_LOG=0",
-		"relative directory":    "GC_DOLT_COMPACT_BACKUP_DIR=backups",
-	} {
-		t.Run(name, func(t *testing.T) {
-			fixture := newCompactScriptFixture(t)
-			out, err := fixture.run(t, "success", overThreshold, env)
-			if err == nil || !strings.Contains(out, "refusing flatten") {
-				t.Fatalf("want a refusal, err=%v:\n%s", err, out)
-			}
-			assertNeverRewrittenOrPushed(t, out, readCompactDoltLog(t, fixture))
-			if _, err := os.Stat(compactStateMarkerPath(fixture, "compact-verified-backup")); !os.IsNotExist(err) {
-				t.Fatalf("unverified backup was recorded: %v", err)
-			}
-		})
+	if !strings.Contains(log, "DOLT_RESET") || strings.Contains(strings.ToLower(log), "backup") {
+		t.Fatalf("want a flatten that takes no backup:\n%s\n%s", out, log)
 	}
 }
 

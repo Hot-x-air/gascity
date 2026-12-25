@@ -595,12 +595,6 @@ if [ "$mode" = "writer_race_with_mixed_same_count_hash_drift_diff_fails" ]; then
   mode="writer_race_with_mixed_same_count_hash_drift"
   mixed_notes_diff_nonadditive=1
 fi
-if [ "${1:-}" = backup ]; then
-  printf 'db= query=%%s\n' "$*" >> "$log"
-  [ "${GC_FAKE_DOLT_BACKUP_MODE:-}" != restore_failure ] || exit 1
-  mkdir -p "$4"
-  exit 0
-fi
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
 state_file="${GC_FAKE_DOLT_STATE_FILE:-}"
 hash_state_file="${GC_FAKE_DOLT_HASH_STATE_FILE:-}"
@@ -624,28 +618,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf 'db=%%s query=%%s\n' "$db" "$query" >> "$log"
-# The verified backup: sync, the offline restore check, and the guard's
-# custom data ref probe.
+# The interrupted-flatten probe and the guard's custom data ref probe.
 case "$query" in
-  *"DOLT_BACKUP('sync-url', 'file://"*)
-    if [ "${GC_FAKE_DOLT_BACKUP_MODE:-}" = sync_failure ]; then
-      printf 'backup unavailable\n' >&2
-      exit 1
-    fi
-    backup_dir=${query#*file://}
-    printf 'manifest\n' > "${backup_dir%%%%\'*}/manifest"
-    exit 0
-    ;;
-  "SELECT HASHOF("*)
-    if [ -z "$db" ] && [ "${PWD##*/}" = restored ]; then
-      printf 'HASHOF\nbackupcommit\n'
-      exit 0
-    fi
-    ;;
-  *"commit_hash = 'backupcommit'"*)
-    printf '+---+\n| c |\n+---+\n| %%s |\n+---+\n' "${GC_FAKE_DOLT_BACKUP_HEAD_IN_LOG:-1}"
-    exit 0
-    ;;
   *"SELECT hash FROM dolt_branches WHERE name = '__gc_compact_preflight_"*)
     exit 0
     ;;
