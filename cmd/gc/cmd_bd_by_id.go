@@ -1899,7 +1899,7 @@ func doBdByIDClaim(graph storebinding.GraphStore, id, assignee string, jsonOut b
 		return 1
 	}
 	if err == nil {
-		if msg, refused := bdClaimExcludedRefusal(bead, assignee); refused {
+		if msg, refused := bdClaimExcludedRefusal(bead, assignee, nil, true); refused {
 			fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
 			return 1
 		}
