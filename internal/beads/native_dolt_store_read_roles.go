@@ -810,11 +810,15 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 		req.IssueType = query.Type
 	}
 	req.NoType = query.Untyped && query.Type == ""
+	if nativeListExcludesClosed(query) {
+		req.ExcludeStatus = []string{"closed"}
+	}
 	return req
 }
 
 // nativeListLimitPushdown reports the row limit to send, or 0 for the whole
 // candidate set. It is ALWAYS sent, and that is the point of returning a value
+// rather than a maybe: a nil ListRequest.Limit is not "unlimited", it is
 // workapi.DefaultListLimit — fifty rows — so an unstated limit turns every
 // unbounded gc listing into a silent 50-row page.
 //

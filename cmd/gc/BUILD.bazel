@@ -1875,6 +1875,7 @@ go_test(
         "endpoint_capacity_test.go",
         "event_authorship_test.go",
         "event_export_test.go",
+        "exclude_claimants_pour_test.go",
         "exec_carrier_ops_test.go",
         "exec_process_sweep_test.go",
         "exec_runtime_readiness_test.go",

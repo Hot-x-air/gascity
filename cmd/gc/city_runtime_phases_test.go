@@ -464,6 +464,8 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
+				"List status=open type= label=gc:session metadata= include_closed=false live=false",
+				"List status=open type=session label= metadata= include_closed=false live=false",
 				"List status= type=spec label= metadata= include_closed=true live=true",
 				"List status= type= label= metadata=gc.kind include_closed=true live=true",
 				"List status=closed type=molecule label= metadata= include_closed=false live=false",
@@ -557,6 +559,8 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
+				"List status=open type= label=gc:session metadata= include_closed=false live=false",
+				"List status=open type=session label= metadata= include_closed=false live=false",
 			},
 		},
 	} {

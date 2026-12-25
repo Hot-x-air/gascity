@@ -21,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/orders"
+	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
@@ -945,11 +946,17 @@ city's work store, copy them into the binding with
 						if err != nil {
 							return fmt.Errorf("attach bead %s: %w", attach, err)
 						}
+						excluded, memberExcluded, err := sling.BeadExcludedClaimants(storeWork, storeWork, inv.InputConvoy)
+						if err != nil {
+							return err
+						}
 						result, err = molecule.Instantiate(cmd.Context(), beads.GraphMolecule(beads.GraphStore{Store: placement}), recipe, molecule.Options{
-							Title:            title,
-							Vars:             cookVars,
-							IdempotencyKey:   graphRootKey,
-							PriorityOverride: cloneFormulaCookPriority(source.Priority),
+							Title:                  title,
+							Vars:                   cookVars,
+							IdempotencyKey:         graphRootKey,
+							PriorityOverride:       cloneFormulaCookPriority(source.Priority),
+							ExcludeClaimants:       excluded,
+							MemberExcludeClaimants: memberExcluded,
 						})
 						if err != nil {
 							if cleanupErr := closeFormulaCookFailedGraphV2Roots(store, recipe); cleanupErr != nil {
@@ -1029,10 +1036,17 @@ city's work store, copy them into the binding with
 				// its own graph leg through resolveGraphStore, which already
 				// names the binding, and its work leg is only read for an input
 				// convoy this arm never mints.
+				// Attach copies the attach bead's own exclusions; a convoy's members
+				// name more.
+				_, memberExcluded, err := sling.BeadExcludedClaimants(attachStore, storeWork, attach)
+				if err != nil {
+					return formulaCommandError(stderr, "gc formula cook: attach", jsonOutput, err)
+				}
 				result, err := molecule.Attach(cmd.Context(), moleculeClassTarget(recipe, attachStore, attachStore), recipe, attach, molecule.AttachOptions{
-					Title:          title,
-					Vars:           cookVars,
-					IdempotencyKey: graphRootKey,
+					Title:            title,
+					Vars:             cookVars,
+					IdempotencyKey:   graphRootKey,
+					ExcludeClaimants: memberExcluded,
 				})
 				if err != nil {
 					return formulaCommandError(stderr, "gc formula cook: attach", jsonOutput, err)
