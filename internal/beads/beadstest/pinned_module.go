@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // PinnedBeadsModulePath is the module gc links its native store against.
@@ -44,7 +46,8 @@ func PinnedBeadsModuleDir(t *testing.T) string {
 	if dir := bazelRunfilesBeadsModule(); dir != "" {
 		return dir
 	}
-	return pinnedBeadsModuleDirOrFatal(t, goModuleCache(t), PinnedBeadsVersion(t))
+	modulePath, version := linkedBeadsModule(t)
+	return pinnedBeadsModuleDirOrFatal(t, goModuleCache(t), modulePath, version)
 }
 
 // bazelRunfilesBeadsModule locates the pinned beads module inside the bazel
@@ -90,9 +93,9 @@ type moduleDirReporter interface {
 
 // pinnedBeadsModuleDirOrFatal reports an unresolved module cache as a test
 // failure. See PinnedBeadsModuleDir for why it cannot be a skip.
-func pinnedBeadsModuleDirOrFatal(t moduleDirReporter, cache, version string) string {
+func pinnedBeadsModuleDirOrFatal(t moduleDirReporter, cache, modulePath, version string) string {
 	t.Helper()
-	dir, err := pinnedBeadsModuleDir(cache, version)
+	dir, err := pinnedBeadsModuleDir(cache, modulePath, version)
 	if err != nil {
 		t.Fatalf("%v\n"+
 			"The test binary links %s, so the go command resolved it; this resolution did not. "+
@@ -106,8 +109,8 @@ func pinnedBeadsModuleDirOrFatal(t moduleDirReporter, cache, version string) str
 
 // pinnedBeadsModuleDir is the resolution itself, separated from the test so that
 // the failure path has a test of its own.
-func pinnedBeadsModuleDir(cache, version string) (string, error) {
-	dir := filepath.Join(cache, filepath.FromSlash(PinnedBeadsModulePath)+"@"+version)
+func pinnedBeadsModuleDir(cache, modulePath, version string) (string, error) {
+	dir := filepath.Join(cache, filepath.FromSlash(escapeModulePath(modulePath))+"@"+version)
 	info, err := os.Stat(dir)
 	switch {
 	case err != nil:
@@ -119,24 +122,65 @@ func pinnedBeadsModuleDir(cache, version string) (string, error) {
 	}
 }
 
-// PinnedBeadsVersion reads the beads version this module requires from go.mod.
+// PinnedBeadsVersion reads the version of the beads gc links from go.mod: the
+// replacement's version when go.mod replaces the module.
 func PinnedBeadsVersion(t *testing.T) string {
+	t.Helper()
+	_, version := linkedBeadsModule(t)
+	return version
+}
+
+func linkedBeadsModule(t *testing.T) (modulePath, version string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(RepositoryRoot(t), "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) >= 2 && fields[0] == PinnedBeadsModulePath {
-			return fields[1]
+	modulePath, version = parseLinkedBeadsModule(string(data))
+	if version == "" {
+		t.Fatalf("go.mod does not require %s", PinnedBeadsModulePath)
+	}
+	return modulePath, version
+}
+
+// parseLinkedBeadsModule returns the module path and version a go.mod links
+// beads from. A replace line wins over the require line. version is empty when
+// go.mod does not require beads.
+func parseLinkedBeadsModule(goMod string) (modulePath, version string) {
+	var replacement []string
+	for _, line := range strings.Split(goMod, "\n") {
+		line, _, _ = strings.Cut(line, "//")
+		fields := strings.Fields(line)
+		if len(fields) > 0 && (fields[0] == "require" || fields[0] == "replace") {
+			fields = fields[1:]
 		}
-		if len(fields) >= 3 && fields[0] == "require" && fields[1] == PinnedBeadsModulePath {
-			return fields[2]
+		if len(fields) < 2 || fields[0] != PinnedBeadsModulePath {
+			continue
+		}
+		if arrow := slices.Index(fields, "=>"); arrow < 0 {
+			version = fields[1]
+		} else if len(fields) == arrow+3 {
+			replacement = fields[arrow+1:]
 		}
 	}
-	t.Fatalf("go.mod does not require %s", PinnedBeadsModulePath)
-	return ""
+	if replacement != nil && version != "" {
+		return replacement[0], replacement[1]
+	}
+	return PinnedBeadsModulePath, version
+}
+
+// escapeModulePath spells a module path as the module cache does: each capital
+// letter becomes "!" and the small letter.
+func escapeModulePath(modulePath string) string {
+	var out strings.Builder
+	for _, r := range modulePath {
+		if unicode.IsUpper(r) {
+			out.WriteByte('!')
+			r = unicode.ToLower(r)
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
 }
 
 // RepositoryRoot walks up from the working directory to the module root.

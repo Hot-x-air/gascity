@@ -58,6 +58,14 @@
 #     evidence-only, until G3 (bazel-nightly.yml; off every push since
 #     rbe-ci-cost-latency-study.md recommendation 5: evidence-only, so its
 #     wall time on every push bought nothing);
+#   - acceptance-realtime and integration-packages-realtime run the
+#     timer-bound tests at their real timers (test/acceptance/BUILD.bazel
+#     REALTIME_TESTS, test/conversationlane/BUILD.bazel REALTIME_TWINS): on
+#     the nightly schedule, on every dispatch (RC Gate included, which asks
+#     for no fresh results) and on fresh runs, in every mode, and gate;
+#     never on a pull request, merge group or push, and never path-gated.
+#     A red one on the nightly opens (or comments on) the realtime-nightly
+#     issue (the realtime-alert job);
 #   - fork and Dependabot PRs ask rbe-west's mint (mode fork-ro/fork-rw);
 #     closed, refused or unreachable, the run takes mode cache: lanes execute
 #     on the runner with lookups in the anonymous read-only cache. A lane
@@ -81,7 +89,10 @@
 #     since recommendation 5, same reasoning as integration above;
 #   - bep-summary reports cached vs executed test targets per lane from the
 #     lanes' BEP files and gates nothing; it also runs the shard-balance
-#     budget (recommendation 4) over the same BEP files, warning-only.
+#     budget (recommendation 4) over the same BEP files, warning-only;
+#   - a fork repository's own CI splits the unit lane into unit-* shards, one
+#     runner each (the Lanes step), and unit-result ("bazel / unit") is their
+#     one result.
 name: bazel
 
 on:
@@ -321,6 +332,7 @@ jobs:
           MODE: ${{ steps.decide.outputs.mode }}
           FRESH: ${{ inputs.fresh-test-results }}
           SPLIT_STRICT_PATHS: ${{ steps.splitpaths.outputs.touched }}
+          FORK_REPO: ${{ github.repository_owner_id != '255961667' }}
         run: |
           set -euo pipefail
           case "$MODE" in remote|fork-ro|fork-rw|cache|local) ;; *) echo "::error::mode '$MODE'"; exit 1 ;; esac
@@ -337,16 +349,11 @@ jobs:
           # runs this step with) keeps the backslash of an escaped brace in a
           # ${var/pat/rep} replacement.
           fresh=""
-          realtime=""
           if [ "$FRESH" = "true" ]; then
             fresh=" --config=fresh"
-            # Plus the timer-bound acceptance tests at their real timers
-            # (test/acceptance/BUILD.bazel REALTIME_TESTS): PR and push runs
-            # shorten their quiescence window and idle timeout.
-            realtime=" //test/acceptance:acceptance_realtime_tests"
           fi
           unit='{"lane":"unit","cmd":"test --config=ci --keep_going //...'"$fresh"'"}'
-          acceptance='{"lane":"acceptance","cmd":"test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests'"$realtime$fresh"'"}'
+          acceptance='{"lane":"acceptance","cmd":"test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests'"$fresh"'"}'
           # Evidence-only until G3: agent-flow tests depend on ambient
           # agent-template resolution (product-side fix, D13).
           integration='{"lane":"integration","cmd":"test --config=ci --config=integration --keep_going //test/integration:integration_test'"$fresh"'","evidence-only":true}'
@@ -368,12 +375,43 @@ jobs:
           # testdata/split_strict_baseline.tsv does not list, and its TESTS
           # check a test failing that split_strict_known_failures.list does not.
           splitstrict='{"lane":"split-strict","cmd":"test --config=ci --keep_going //cmd/gc:gc_split_strict_test //internal/api:api_split_strict_test'"$fresh"'"}'
+          # Gating. The timer-bound tests at their real timers: the acceptance
+          # rows PR and push runs shorten (test/acceptance/BUILD.bazel
+          # REALTIME_TESTS), and the twins of the conversation-lane targets
+          # that wait out the controller's lane lease
+          # (test/conversationlane/BUILD.bazel REALTIME_TWINS).
+          acceptancert='{"lane":"acceptance-realtime","cmd":"test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_realtime_tests'"$fresh"'"}'
+          packagesrt='{"lane":"integration-packages-realtime","cmd":"test --config=ci --config=integration-packages --keep_going //test/conversationlane:conversationlane_realtime_tests'"$fresh"'"}'
           # Every mode tests: the gate (the required check) fails a run that
           # started no lane. Acceptance and integration-packages run on the
           # fork pool too (mode fork-ro, instance oss-fork, loopback only):
           # `gc init` no longer clones gascity-packs (#7005), and no
           # integration_packages target needs the network.
           lanes="$unit,$acceptance,$packages,$smoke"
+          # A fork repository's own CI has only standard hosted runners (4
+          # vCPU, 16 GB), and one of them does not get through //...: the unit
+          # lane is shards there, a runner each. cmd/gc (gc_test, the heaviest
+          # compile) has two. Its compile (11.5 GB) and its nogo (12 GB, the
+          # darwin build's figure) do not fit side by side, so nogo alone runs
+          # on one runner (only the validation outputs, at one Bazel job) and
+          # the tests, without nogo, on another. scripts, and test with tools,
+          # stand apart from the other packages, so that a lost runner can be
+          # placed. "rest" and "internal" are complements, so a new target
+          # lands in a shard unlisted; the lane job's "Unit shards cover //..."
+          # step fails closed if one does not. test with tools holds
+          # //tools/darwincheck, whose darwin nogo of cmd/gc takes that 12 GB
+          # too, so that shard runs one Bazel job.
+          if [ "${FORK_REPO:-false}" = true ]; then
+            shard() { printf '{"lane":"unit-%s","suite":"unit","cmd":"test --config=ci --keep_going%s -- %s"%s}' "$1" "$fresh${4:-}" "$2" "${3:-}"; }
+            unit=$(shard cmd-gc '//cmd/gc/...' ',"measure":"//cmd/gc:gc_test //cmd/gc:gc_productmetrics_testhook_test","jobs":1' ' --norun_validations')
+            unit+=',{"lane":"unit-cmd-gc-nogo","suite":"unit","cmd":"build --keep_going --output_groups=_validation --show_result=20 -- //cmd/gc/...","jobs":1}'
+            unit+=",$(shard internal-core '//internal/api/... //internal/beads/... //internal/runtime/...')"
+            unit+=",$(shard internal '//internal/... -//internal/api/... -//internal/beads/... -//internal/runtime/...')"
+            unit+=",$(shard scripts '//scripts/...')"
+            unit+=",$(shard test-tools '//test/... //tools/...' ',"jobs":1')"
+            unit+=",$(shard rest '//... -//cmd/gc/... -//internal/... -//scripts/... -//test/... -//tools/...')"
+            lanes="$unit,$acceptance,$packages,$smoke"
+          fi
           # Dispatches and the nightly schedule only (rbe-ci-cost-latency-
           # study.md recommendation 5): evidence-only until G3, so paying its
           # wall time on every push to main bought nothing; bazel-nightly.yml
@@ -383,6 +421,23 @@ jobs:
           # gate it in a merge queue instead of moving it back onto push
           # (follow-up, not built here).
           case "$EVENT" in workflow_dispatch|schedule) lanes+=",$integration" ;; esac
+          # The real-timer lanes: the nightly schedule, every dispatch (RC
+          # Gate's included: it asks for no fresh results, and a release
+          # candidate must still run the real timers) and every fresh run, in
+          # every mode. Never fresh alone: fresh-on-drift (bazel-nightly.yml)
+          # would make that weekly. Never a pull request, merge group or push
+          # (those never ask for fresh results; a pull request or merge group
+          # is refused it here regardless, so a fork run still mints at most 4
+          # rbe-fork certificates), and no path-gating
+          # (scripts/bazel_multilane_test.go
+          # TestBazelRealtimeLanesStartOnScheduleDispatchOrFresh).
+          realtime=false
+          case "$EVENT" in
+            workflow_dispatch|schedule) realtime=true ;;
+            pull_request|merge_group) ;;
+            *) if [ "$FRESH" = "true" ]; then realtime=true; fi ;;
+          esac
+          if [ "$realtime" = true ]; then lanes+=",$acceptancert,$packagesrt"; fi
           # Nightly (schedule), dispatches, pull requests that touch the
           # storage paths, and merge groups whose entry does (the Split-strict
           # paths step judges both the same way: ga-splitstrict-mergegroup-
@@ -473,7 +528,10 @@ jobs:
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
     # has no Blacksmith: ubuntu-latest.
     runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    # A fork repository's own unit shards build and test cold, two actions at
+    # a time (the test step), each on one ubuntu-latest: 300 minutes there
+    # (GitHub-hosted jobs stop at 360), 90 everywhere else.
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && (matrix.lane == 'unit' || matrix.suite == 'unit') && 300 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -535,6 +593,12 @@ jobs:
             git diff --name-only FETCH_HEAD HEAD >"$RUNNER_TEMP/worker-env-changed"
           fi
           tools/rbe/worker-env-drift preflight "$RUNNER_TEMP/worker-env-base.bazel" "$RUNNER_TEMP/worker-env-changed" "$RUNNER_TEMP/worker-env-onto.bazel"
+
+      # A unit shard runs no Bazel on a moved pin. unit-result reads this
+      # step's conclusion, by its name, to say why there is no verdict.
+      - name: Unit shard skipped, worker-env pin moved
+        if: matrix.suite == 'unit' && steps.worker-env.outputs.pin-moved == 'true'
+        run: echo "::error title=worker-env pin moved::this change moves the worker-env pin, so this unit shard runs no Bazel; a re-run cannot clear it"
 
       # Modes fork-ro/fork-rw: the mint said open when the rbe job asked, but
       # it may still refuse this lane's certificate (closed since, a quota, a
@@ -598,7 +662,7 @@ jobs:
       # Where this lane executes here instead, install them, or those tests
       # would skip ("tmux not installed") rather than run.
       - name: Host tools for locally run integration tests
-        if: (matrix.lane == 'integration-packages' || matrix.lane == 'integration-smoke') && (needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success')
+        if: (matrix.lane == 'integration-packages' || matrix.lane == 'integration-packages-realtime' || matrix.lane == 'integration-smoke') && (needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success')
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq tmux lsof openssh-client
@@ -680,7 +744,7 @@ jobs:
       # other action key changes. Other events have no base; the spec
       # compares with itself.
       - name: OpenAPI breaking-change base spec
-        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.lane == 'unit'
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (matrix.lane == 'unit' || matrix.suite == 'unit')
         env:
           BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || needs.rbe.outputs.base-sha }}
         run: |
@@ -690,6 +754,111 @@ jobs:
           git show "$BASE_SHA:internal/api/openapi.json" > "$spec"
           echo "GC_OPENAPI_BREAKING_BASE_SPEC=$spec" >> "$GITHUB_ENV"
           echo "OpenAPI breaking-change base: \`$BASE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # A unit shard (the Lanes step): together the shards must hold every
+      # target of //..., so one that no shard names fails them all, and with
+      # them the gate. The query is built from the shards' own commands.
+      - name: Unit shards cover //...
+        if: matrix.suite == 'unit' && steps.worker-env.outputs.pin-moved != 'true'
+        env:
+          LANE_LIST: ${{ needs.rbe.outputs.lanes }}
+        run: |
+          set -euo pipefail
+          union=$(jq -r '[.[] | select(.suite == "unit") | .cmd | select(startswith("test ")) | split(" -- ")[1] | split(" ")
+            | "(set(" + (map(select(startswith("-") | not)) | join(" ")) + ") - set(" + (map(select(startswith("-")) | ltrimstr("-")) | join(" ")) + "))"]
+            | join(" + ")' <<<"$LANE_LIST")
+          [ -n "$union" ] || { echo "::error::no unit shard in the lane list"; exit 1; }
+          # A shard that tests without nogo (--norun_validations) needs one
+          # that runs nogo alone on the same patterns.
+          unlinted=$(jq -r '[.[] | select(.suite == "unit") | .cmd | split(" -- ") | {flags: .[0], targets: (.[1] // "" | split(" "))}]
+            | [.[] | select(.flags | startswith("build ") and contains("--output_groups=_validation")) | .targets[]] as $linted
+            | [.[] | select(.flags | contains("--norun_validations")) | .targets[] | select(startswith("-") | not)] - $linted
+            | join(" ")' <<<"$LANE_LIST")
+          [ -z "$unlinted" ] || { echo "::error title=unit shards miss nogo::no unit shard runs nogo on $unlinted"; exit 1; }
+          missing=$(bazel query "//... - ($union)")
+          if [ -n "$missing" ]; then
+            echo "::error title=unit shards miss targets::$(wc -l <<<"$missing") target(s) of //... are in no unit shard"
+            echo "$missing"
+            exit 1
+          fi
+          echo "unit shards cover //..."
+
+      # A hosted runner leaves no journal, and one that is lost uploads
+      # nothing. So every memory sample goes to the job log as well as to a
+      # file, with the compiles, nogo runs and tests running at that moment.
+      # Extra swap on the throwaway runner gives a peak somewhere to go.
+      - name: Unit memory sampler and swap
+        if: matrix.suite == 'unit'
+        run: |
+          mkdir -p "$RUNNER_TEMP/unit-memory"
+          cat > "$RUNNER_TEMP/unit-memory/sample.sh" <<'SAMPLE'
+          date -u +%T
+          free -m | awk '/Mem:/{m=$3"M used, "$7"M available"} /Swap:/{s=$3"M"} END{print "runner memory: " m ", swap used " s}'
+          ps -eo rss=,comm= --sort=-rss | awk 'NR<=3{printf "  %dM %s\n", $1/1024, $2}'
+          # Processes come and go while this reads them.
+          exec 2>/dev/null
+          for d in /proc/[0-9]*; do
+            a=()
+            mapfile -d '' -t a < "$d/cmdline"
+            [ "${#a[@]}" -gt 0 ] || continue
+            tool=${a[0]##*/}
+            for ((i = 1; i < ${#a[@]}; i++)); do
+              case "$tool ${a[i]}" in
+                "compile -p" | "link -o") echo "  running: $tool ${a[i+1]}" ;;
+                *" -param="*nogo.param)
+                  echo "  running: nogo $(cd "$d/cwd" && sed -n '/^-p$/{n;p;q}' "${a[i]#-param=}")" ;;
+              esac
+            done
+            tr '\0' '\n' < "$d/environ" | sed -n 's/^TEST_TARGET=/  running: test /p'
+          done | sort -u
+          SAMPLE
+          # The disk with the most room, and only if 12 GB stay free on it.
+          dir=$(df --output=avail,target / /mnt | awk 'NR>1' | sort -rn | awk 'NR==1{print $2}')
+          swap="${dir%/}/unit.swap"
+          if [ "$(df --output=avail "$dir" | tail -n 1)" -ge $((20 * 1024 * 1024)) ] &&
+            sudo fallocate -l 8G "$swap" && sudo chmod 600 "$swap" &&
+            sudo mkswap "$swap" && sudo swapon "$swap"; then
+            echo "8 GB of swap added at $swap"
+          else
+            echo "::warning title=no extra swap::this unit shard runs with the runner's own swap"
+          fi
+          free -m
+          df -h / /mnt
+
+      # The shard with the heaviest compiles (gc_test, and its testhook-tagged
+      # build) builds them first, by themselves and without nogo, and uploads
+      # the samples before any test runs. A failure here is the test step's to
+      # report.
+      - name: Measure the heaviest compile alone
+        if: matrix.measure != '' && steps.worker-env.outputs.pin-moved != 'true'
+        continue-on-error: true
+        env:
+          TARGET: ${{ matrix.measure }}
+          SHARD_JOBS: ${{ matrix.jobs }}
+        run: |
+          log="$RUNNER_TEMP/unit-memory/compile.log"
+          ( while sleep 10; do
+              bash "$RUNNER_TEMP/unit-memory/sample.sh" | tee -a "$log"
+            done ) &
+          mon=$!
+          rc=0
+          start=$(date +%s)
+          read -r -a targets <<<"$TARGET"
+          bazel build --jobs="${SHARD_JOBS:-2}" --norun_validations "${targets[@]}" || rc=$?
+          kill "$mon" 2>/dev/null || true
+          lowest=$(sed -n 's/.* \([0-9]*\)M available.*/\1/p' "$log" 2>/dev/null | sort -n | sed -n 1p)
+          echo "compile $TARGET: exit $rc, $(( $(date +%s) - start ))s, lowest available memory ${lowest:-unsampled}M" |
+            tee -a "$log" "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Upload compile memory
+        if: always() && matrix.measure != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unit-memory-compile-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unit-memory/compile.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # --profile, --build_event_json_file, --execution_log_compact_file and
       # --experimental_build_event_upload_strategy are command options, so
@@ -704,23 +873,57 @@ jobs:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
           LANE: ${{ matrix.lane }}
+          SUITE: ${{ matrix.suite }}
+          SHARD_JOBS: ${{ matrix.jobs }}
           EVIDENCE_ONLY: ${{ matrix.evidence-only == true }}
         run: |
           set -o pipefail
           read -r -a args <<<"$CMD"
+          # A unit shard's targets follow "--" (an exclusion, -//pkg/..., would
+          # parse as a flag before it), so the flags below go ahead of them.
+          targets=()
+          for i in "${!args[@]}"; do
+            if [ "${args[i]}" = -- ]; then targets=("${args[@]:i}"); args=("${args[@]:0:i}"); break; fi
+          done
           rc=0
           start=$(date +%s)
-          bazel "${args[@]}" \
+          # A unit shard (mode local, a fork repository's own CI) runs every
+          # action on a 4 vCPU, 16 GB ubuntu-latest runner. At four at a
+          # time, compiling and linting cmd/gc's tests beside three other
+          # actions starved one until GitHub lost it, so run two, and one
+          # where the shard says so. Memory is sampled all along (the sampler
+          # step), and the file kept as an artifact (uploaded below, if the
+          # runner lasts that long).
+          jobs=()
+          mon=
+          if [ "$SUITE" = unit ]; then
+            jobs=(--jobs="${SHARD_JOBS:-2}")
+            ( while sleep 30; do
+                bash "$RUNNER_TEMP/unit-memory/sample.sh" | tee -a "$RUNNER_TEMP/unit-memory/test.log"
+              done ) &
+            mon=$!
+          fi
+          bazel "${args[@]}" "${jobs[@]}" \
             --profile="$RUNNER_TEMP/bazel-profile.json" \
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
-            --experimental_build_event_upload_strategy=local || rc=$?
+            --experimental_build_event_upload_strategy=local "${targets[@]}" || rc=$?
+          [ -z "$mon" ] || kill "$mon" 2>/dev/null || true
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
             echo "::warning title=$LANE is evidence-only::bazel exited $rc; not gating (integration until G3)"
             exit 0
           fi
           exit "$rc"
+      - name: Upload test memory
+        if: always() && matrix.suite == 'unit'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unit-memory-test-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unit-memory/test.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # The split-strict lane's own verdicts, kept apart from its test
       # failures: every shard's test.log ends with a RATCHET and a TESTS line
@@ -951,12 +1154,12 @@ jobs:
       # patch in its test.outputs when the reference docs are stale; the Docs
       # Autofix workflow (docs-autofix.yml) applies this artifact to the PR.
       - name: Collect generated-docs freshness patch
-        if: failure() && steps.test.outcome == 'failure' && matrix.lane == 'unit'
+        if: failure() && steps.test.outcome == 'failure' && (matrix.lane == 'unit' || matrix.suite == 'unit')
         run: |
           patch=bazel-testlogs/cmd/genschema/genschema_in_sync_test/test.outputs/generated-docs-freshness.patch
           if [ -s "$patch" ]; then cp -f "$patch" generated-docs-freshness.patch; fi
       - name: Upload generated-docs freshness patch
-        if: failure() && steps.test.outcome == 'failure' && matrix.lane == 'unit' && hashFiles('generated-docs-freshness.patch') != ''
+        if: failure() && steps.test.outcome == 'failure' && (matrix.lane == 'unit' || matrix.suite == 'unit') && hashFiles('generated-docs-freshness.patch') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: generated-docs-freshness-patch
@@ -978,7 +1181,7 @@ jobs:
           [ -f "$LLVM_ARCHIVE_DIR/file" ] && fetched=true
           echo "fetched=$fetched" >> "$GITHUB_OUTPUT"
       - name: Save LLVM archive cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
+        if: always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.llvm.outputs.path }}
@@ -992,7 +1195,7 @@ jobs:
       # Only a push to main that missed the exact key writes the runner cache
       # (--repository_cache only, never the rc or credentials), from one lane.
       - name: Save Bazel runner cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
+        if: always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-ci-cache
@@ -1002,11 +1205,57 @@ jobs:
       # Bazelisk and Bazel"), from the same lane on the same pushes, so the
       # other lanes download neither.
       - name: Save Bazelisk and Bazel
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
+        if: always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-bin
           key: ${{ steps.bazel.outputs.bin-cache-key }}
+
+  # The one result of a fork repository's own unit shards (the Lanes step):
+  # red if any shard is red, lost, cancelled or skipped. It says
+  # "bazel / unit: exit N" only when every shard's bazel step ended.
+  # Upstream never runs it: its unit lane is one leg of the lane job.
+  unit-result:
+    # Upstream skips this job, and a skipped job is still a check: it must not
+    # carry the unit leg's name there.
+    name: ${{ github.repository_owner_id == '255961667' && 'bazel / unit-result (fork only)' || 'bazel / unit' }}
+    needs: [rbe, lane]
+    if: ${{ always() && github.repository_owner_id != '255961667' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read # this run's jobs, for each shard's conclusion
+    steps:
+      - name: Unit verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RBE: ${{ needs.rbe.result }}
+          LANE_LIST: ${{ needs.rbe.outputs.lanes }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          verdict() { echo "bazel / unit: $*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          [ "$RBE" = success ] || { verdict "no verdict (execution mode job: $RBE)"; exit 1; }
+          shards=$(jq -r '.[] | select(.suite == "unit") | .lane' <<<"$LANE_LIST")
+          [ -n "$shards" ] || { verdict "no verdict (no unit shard in the lane list)"; exit 1; }
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --jq '.jobs[]' | jq -s .)
+          moved=$(jq '[.[].steps[]? | select(.name == "Unit shard skipped, worker-env pin moved" and .conclusion == "success")] | length' <<<"$jobs")
+          [ "$moved" -eq 0 ] || { verdict "no verdict (this change moves the worker-env pin, so no shard ran Bazel; a re-run cannot clear it)"; exit 1; }
+          red=0 lost=0
+          for shard in $shards; do
+            state=$(jq -r --arg name "bazel / $shard" '[.[] | select(.name | endswith($name))]
+              | if length != 1 then "missing none"
+                else .[0] | (.conclusion // "none") + " " + ([.steps[]? | select(.name | startswith("bazel test ") or startswith("bazel build ")) | .conclusion // "none"] | first // "none")
+                end' <<<"$jobs")
+            read -r conclusion step <<<"$state"
+            echo "$shard: job $conclusion, bazel step $step" | tee -a "$GITHUB_STEP_SUMMARY"
+            case "$step" in success|failure) ;; *) lost=$((lost + 1)); continue ;; esac
+            [ "$conclusion" = success ] || red=$((red + 1))
+          done
+          [ "$lost" -eq 0 ] || { verdict "no verdict ($lost shard(s) lost, cancelled or skipped, $red red)"; exit 1; }
+          [ "$red" -eq 0 ] || { verdict "exit 1 ($red shard(s) red)"; exit 1; }
+          verdict "exit 0 (every shard green)"
 
   # The remote repo contents cache's only writer (ga-vnycm2.25). On a push to
   # main, with the rbe job's rrc not off, run every lane's command with
@@ -1132,6 +1381,80 @@ jobs:
             gh issue create -R "$GITHUB_REPOSITORY" --label split-strict-nightly --title "$title" --body "$body"
           fi
 
+  # A red nightly realtime lane (acceptance-realtime,
+  # integration-packages-realtime: the timer-bound tests at their real
+  # timers, which no pull request, merge group or push runs) opens (or
+  # comments on) the open realtime-nightly issue, with the commits since the
+  # last green nightly, so a bug only a real window shows reaches the issue
+  # list as well as the nightly run's status. Schedule only: a dispatch is
+  # someone already looking (RC Gate fails on the lanes itself), and a merge
+  # group never runs these lanes. It matches the legs by their job names,
+  # which end "bazel / <lane>" bare and under bazel-nightly.yml's call alike
+  # (scripts/ci_merge_queue_test.go TestRealtimeAlertMatchesTheRealtimeLanes);
+  # the Lanes step starts both lanes on every scheduled run, in every mode,
+  # so one missing from the lane list is red too.
+  realtime-alert:
+    name: bazel / realtime alert
+    needs: [rbe, lane]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read # this run's jobs, for the realtime lanes' conclusions; the last green nightly
+      issues: write # the realtime-nightly alert issue
+    steps:
+      - name: Alert (realtime-nightly issue)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          HEAD_SHA: ${{ github.sha }}
+          LANES: ${{ needs.rbe.outputs.lanes }}
+        run: |
+          set -euo pipefail
+          red=""
+          for lane in acceptance-realtime integration-packages-realtime; do
+            if jq -e --arg lane "$lane" 'any(.[]; .lane == $lane)' <<<"$LANES" >/dev/null; then
+              conclusion=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" \
+                --jq ".jobs[] | select(.name | endswith(\"bazel / $lane\")) | .conclusion" | head -n1)
+              [ -n "$conclusion" ] || conclusion="missing (the lane did not report)"
+            else
+              conclusion="not started (the Lanes step left it out of a scheduled run)"
+            fi
+            echo "$lane lane: $conclusion" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$conclusion" != success ]; then
+              red+="- $lane: $conclusion"$'\n'
+            fi
+          done
+          [ -n "$red" ] || exit 0
+          # The commits since the last green nightly (best effort).
+          since="no earlier green nightly found"
+          prev=$(gh run list -R "$GITHUB_REPOSITORY" --workflow bazel-nightly.yml --branch main --event schedule \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // empty' 2>/dev/null || true)
+          if [[ "$prev" =~ ^[0-9a-f]{40}$ ]]; then
+            since="$SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$HEAD_SHA"
+          fi
+          title="realtime: a nightly real-timer lane is red on main"
+          body="The nightly real-timer lanes run the timer-bound tests at their real timers: //test/acceptance:acceptance_realtime_tests (acceptance-realtime) and //test/conversationlane:conversationlane_realtime_tests (integration-packages-realtime). No pull request, merge group or push runs them, so a pull request's green checks say nothing about them. Red on $RUN_URL:
+
+          $red
+          Changes since the last green nightly: $since
+
+          Open the run's red lane and its test logs (artifact bazel-<lane>-testlogs). Reproduce with bazel test --config=ci --config=acceptance //test/acceptance:acceptance_realtime_tests or bazel test --config=ci --config=integration-packages //test/conversationlane:conversationlane_realtime_tests, or on a branch with gh workflow run bazel.yml --ref <branch> (a dispatch runs both lanes). A failure here and not in the same test's pull-request target is a bug only the real timers show (TESTING.md, Real-timer lanes). While it stays red, every dispatch of bazel.yml, RC Gate's included, fails on it."
+          gh label create realtime-nightly -R "$GITHUB_REPOSITORY" --color B60205 \
+            --description "A nightly real-timer lane is red on main" 2>/dev/null || true
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --label realtime-nightly --state open --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "Again on $RUN_URL:
+
+          $red
+          Changes since the last green nightly: $since"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --label realtime-nightly --title "$title" --body "$body"
+          fi
+
   # Nightly check of the remote repo contents cache (ga-vnycm2.26, design
   # R1/R2). A cached repository tree is trusted by every reader, and nothing
   # on the reader checks it against what its rule produces. So, from
@@ -1230,8 +1553,9 @@ jobs:
   # (scripts/bazel-bep-summary.go, internal/testpolicy/bepsummary), one phase
   # per lane: cached (local / remote / disk) vs executed (remote / local)
   # test targets, failures, flakes and action-level runner counts. A lane
-  # this run did not start, or one that wrote no BEP file, shows as "no BEP
-  # file". Reporting only: not in the gate's needs, and a parse failure marks
+  # this run did not start (on a pull request: integration, the realtime
+  # lanes, and split-strict unless the change touches its paths), or one that
+  # wrote no BEP file, shows as "no BEP file". Reporting only: not in the gate's needs, and a parse failure marks
   # the report step, never the job.
   bep-summary:
     name: bazel / test cache report
@@ -1270,14 +1594,23 @@ jobs:
           esac
           dir="$RUNNER_TEMP/bazel-bep"
           mkdir -p "$dir"
+          # A fork repository's own unit shards, a phase each.
+          shards=()
+          for f in "$dir"/bazel-bep-unit-*-"$ATTEMPT"/bazel-bep.json; do
+            [ -f "$f" ] || continue
+            n=${f%-"$ATTEMPT"/bazel-bep.json}
+            shards+=("${n##*/bazel-bep-}=$f")
+          done
           go run ./scripts/bazel-bep-summary.go --context "$context/$MODE" --allow-missing \
             --json-out "$dir/summary.json" \
-            unit="$dir/bazel-bep-unit-$ATTEMPT/bazel-bep.json" \
+            unit="$dir/bazel-bep-unit-$ATTEMPT/bazel-bep.json" "${shards[@]}" \
             acceptance="$dir/bazel-bep-acceptance-$ATTEMPT/bazel-bep.json" \
             integration-packages="$dir/bazel-bep-integration-packages-$ATTEMPT/bazel-bep.json" \
             integration-smoke="$dir/bazel-bep-integration-smoke-$ATTEMPT/bazel-bep.json" \
             integration="$dir/bazel-bep-integration-$ATTEMPT/bazel-bep.json" \
-            split-strict="$dir/bazel-bep-split-strict-$ATTEMPT/bazel-bep.json" >> "$GITHUB_STEP_SUMMARY"
+            split-strict="$dir/bazel-bep-split-strict-$ATTEMPT/bazel-bep.json" \
+            acceptance-realtime="$dir/bazel-bep-acceptance-realtime-$ATTEMPT/bazel-bep.json" \
+            integration-packages-realtime="$dir/bazel-bep-integration-packages-realtime-$ATTEMPT/bazel-bep.json" >> "$GITHUB_STEP_SUMMARY"
       # rbe-ci-cost-latency-study.md recommendation 4: keeps #7241's
       # acceptance re-shard gain and would have caught a slowest-shard
       # straggler like beads' server-Dolt storage tier (4.3-4.5 min behind
@@ -1288,14 +1621,20 @@ jobs:
         continue-on-error: true
         run: |
           dir="$RUNNER_TEMP/bazel-bep"
-          go run ./scripts/shard-budget.go \
-            "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" \
+          # A fork repository's own unit shards.
+          shards=()
+          for f in "$dir"/bazel-bep-unit-*-"${{ github.run_attempt }}"/bazel-bep.json; do
+            [ -f "$f" ] && shards+=("$f")
+          done
+          go run ./scripts/shard-budget.go --allow-missing \
+            "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" ${shards[@]+"${shards[@]}"} \
             "$dir/bazel-bep-acceptance-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-packages-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-smoke-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-split-strict-${{ github.run_attempt }}/bazel-bep.json" \
-            --allow-missing >> "$GITHUB_STEP_SUMMARY"
+            "$dir/bazel-bep-acceptance-realtime-${{ github.run_attempt }}/bazel-bep.json" \
+            "$dir/bazel-bep-integration-packages-realtime-${{ github.run_attempt }}/bazel-bep.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload bazel test cache report
         if: always()
         continue-on-error: true
@@ -1313,11 +1652,19 @@ jobs:
   # above. As the go-test arm's coverage (preflight-unit-cover-*):
   # instrumented builds are their own configuration, so this is a separate
   # job, and its first run on a cold cache compiles the world under coverage.
+  # That cold run follows every Go SDK or worker-env bump (each re-keys every
+  # action, and no other job builds this configuration), so the client gets
+  # 8 vCPU, as the unit lane that runs the same //... graph does: Bazel admits
+  # one remote action build or input upload per client processor at a time
+  # (--experimental_throttle_remote_action_building). On 2 vCPU the cold run
+  # needed about 100 minutes and was canceled at the 90-minute budget after
+  # every such bump, 2026-10-09 to 2026-12-15, while the farm's workers sat
+  # idle (ga-8pswprou; TestBazelMultiLaneCoverageRunsOnEightVCPU).
   coverage:
     name: bazel / coverage
     needs: rbe
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.rbe.outputs.mode == 'remote'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 90
     permissions:
       contents: read

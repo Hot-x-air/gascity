@@ -3,11 +3,17 @@ package contract
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/gastownhall/gascity/internal/bazeltest"
 )
+
+// migrateDoltModeSrcEnv names the environment variable through which the
+// go_test target hands this test the pinned beads cmd/bd/migrate_dolt_mode.go.
+const migrateDoltModeSrcEnv = "GC_TEST_BEADS_MIGRATE_DOLT_MODE_SRC"
 
 // TestMigrateJournalFileMatchesPinnedBeads reads the name out of the pinned
 // beads module rather than restating it.
@@ -30,10 +36,18 @@ import (
 // resource census (verified — the untagged subprocess baseline rejects it) and
 // that ratchet is shrink-only, so the resolution is inlined instead.
 func TestMigrateJournalFileMatchesPinnedBeads(t *testing.T) {
-	modCache := goModuleCache(t)
-	version := pinnedBeadsVersion(t)
-	source, err := os.ReadFile(filepath.Join(modCache, "github.com/steveyegge/beads@"+version, "cmd", "bd", "migrate_dolt_mode.go"))
+	moduleDir, version := pinnedBeadsModule(t)
+	// Under bazel the pinned source arrives as declared data, named by the
+	// target's env: a pure-Bazel machine has no module cache to read it from.
+	path := bazeltest.DataPath(t, migrateDoltModeSrcEnv)
+	if path == "" {
+		path = filepath.Join(goModuleCache(t), filepath.FromSlash(moduleDir), "cmd", "bd", "migrate_dolt_mode.go")
+	}
+	source, err := os.ReadFile(path)
 	if err != nil {
+		if bazeltest.IsBazel() {
+			t.Fatalf("pinned beads %s migrate_dolt_mode.go is not available under bazel test: declare it as data of the test target and name it in %s: %v", version, migrateDoltModeSrcEnv, err)
+		}
 		t.Skipf("pinned beads %s is not unpacked in the local module cache: %v", version, err)
 	}
 
@@ -115,24 +129,48 @@ func goEnvFileValue(name string) string {
 	return ""
 }
 
-// pinnedBeadsVersion reads the beads version this module requires.
-func pinnedBeadsVersion(t *testing.T) string {
+// pinnedBeadsModule reads the beads gc links from go.mod: its directory name in
+// the module cache and its version. A replace line wins over the require line.
+func pinnedBeadsModule(t *testing.T) (dir, version string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(repositoryRoot(t), "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
+	const beads = "github.com/steveyegge/beads"
+	modulePath := beads
+	var replacement []string
 	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) >= 2 && fields[0] == "github.com/steveyegge/beads" {
-			return fields[1]
+		line, _, _ = strings.Cut(line, "//")
+		fields := strings.Fields(line)
+		if len(fields) > 0 && (fields[0] == "require" || fields[0] == "replace") {
+			fields = fields[1:]
 		}
-		if len(fields) >= 3 && fields[0] == "require" && fields[1] == "github.com/steveyegge/beads" {
-			return fields[2]
+		if len(fields) < 2 || fields[0] != beads {
+			continue
+		}
+		if fields[1] == "=>" && len(fields) == 4 {
+			replacement = fields[2:]
+		} else if fields[1] != "=>" && !slices.Contains(fields, "=>") {
+			version = fields[1]
 		}
 	}
-	t.Fatal("go.mod does not require github.com/steveyegge/beads")
-	return ""
+	if version == "" {
+		t.Fatalf("go.mod does not require %s", beads)
+	}
+	if replacement != nil {
+		modulePath, version = replacement[0], replacement[1]
+	}
+	// The module cache spells a capital letter as "!" and the small letter.
+	var escaped strings.Builder
+	for _, r := range modulePath {
+		if unicode.IsUpper(r) {
+			escaped.WriteByte('!')
+			r = unicode.ToLower(r)
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.String() + "@" + version, version
 }
 
 // TestGoModuleCacheResolutionOrder pins the precedence the skip regression turned

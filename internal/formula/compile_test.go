@@ -88,6 +88,49 @@ needs = ["dry", "wet"]
 	}
 }
 
+func TestCompileCopiesOnlyDeclaredSettlementMetadataToRoot(t *testing.T) {
+	dir := t.TempDir()
+	formulaContent := `
+formula = "settle"
+description = "Declares an input settlement rule"
+version = 1
+
+[metadata]
+"gc.input_settle_key" = "stage"
+"gc.input_settle_value" = "built"
+"gc.routed_to" = "should-not-copy"
+"gc.outcome" = "should-not-copy"
+"gc.drain_control_id" = "should-not-copy"
+
+[[steps]]
+id = "work"
+title = "Work"
+type = "task"
+`
+	if err := os.WriteFile(filepath.Join(dir, "settle.toml"), []byte(formulaContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recipe, err := Compile(context.Background(), "settle", []string{dir}, nil)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	root := recipe.RootStep()
+	if root == nil {
+		t.Fatal("missing root step")
+	}
+	if got := root.Metadata[beadmeta.InputSettleKeyMetadataKey]; got != "stage" {
+		t.Errorf("root gc.input_settle_key = %q, want stage", got)
+	}
+	if got := root.Metadata[beadmeta.InputSettleValueMetadataKey]; got != "built" {
+		t.Errorf("root gc.input_settle_value = %q, want built", got)
+	}
+	for _, key := range []string{"gc.routed_to", "gc.outcome", "gc.drain_control_id"} {
+		if _, exists := root.Metadata[key]; exists {
+			t.Errorf("root inherited undeclared formula metadata %q", key)
+		}
+	}
+}
+
 func TestCompileWithVarsAndConditions(t *testing.T) {
 	dir := t.TempDir()
 	formulaContent := `

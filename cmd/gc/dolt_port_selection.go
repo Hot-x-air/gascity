@@ -157,13 +157,19 @@ func repairedManagedDoltRuntimeState(_ string, layout managedDoltRuntimeLayout, 
 	repaired := state
 	repaired.Running = true
 	if holderPID != state.PID {
-		// The recorded infra scope is the old PID's, not the holder's.
+		// The recorded infra scope and start time are the old PID's, not the
+		// holder's.
 		repaired.InfraScope = ""
+		repaired.StartedAt = ""
 	}
 	repaired.PID = holderPID
 	repaired.DataDir = layout.DataDir
 	if strings.TrimSpace(repaired.StartedAt) == "" {
-		repaired.StartedAt = time.Now().UTC().Format(time.RFC3339)
+		started, ok := doltProcessStartedAtFn(holderPID)
+		if !ok {
+			started = time.Now()
+		}
+		repaired.StartedAt = started.UTC().Format(time.RFC3339)
 	}
 	return repaired, true
 }
