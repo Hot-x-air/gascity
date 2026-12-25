@@ -130,6 +130,8 @@ func TestRetryAttemptsCarryExcludedClaimants(t *testing.T) {
 // attempt.
 func TestRalphIterationsCarryExcludedClaimants(t *testing.T) {
 	store, rootID := pourExcluded(t)
+	opts := testProcessOptionsWithControlDispatcher("") // the nested retry control is routed to it
+	opts.Work = beadstest.Work(store)
 	steps := requireMembersExclude(t, store, rootID, "author")
 	mustRef(t, steps, "loop.iteration.1")
 	mustRef(t, steps, "loop.iteration.1.write")
@@ -139,7 +141,7 @@ func TestRalphIterationsCarryExcludedClaimants(t *testing.T) {
 		}
 	}
 	control := mustGet(t, store, mustRef(t, steps, "loop").ID)
-	if _, err := ProcessControl(beadstest.Graph(store), control, ProcessOptions{Work: beadstest.Work(store)}); err != nil {
+	if _, err := ProcessControl(beadstest.Graph(store), control, opts); err != nil {
 		t.Fatalf("ProcessControl(ralph): %v", err)
 	}
 
@@ -149,7 +151,7 @@ func TestRalphIterationsCarryExcludedClaimants(t *testing.T) {
 	closeWith(t, store, mustRef(t, steps, "loop.iteration.2.proof.attempt.1").ID,
 		map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
 	nested := mustGet(t, store, mustRef(t, steps, "loop.iteration.2.proof").ID)
-	if _, err := ProcessControl(beadstest.Graph(store), nested, ProcessOptions{Work: beadstest.Work(store)}); err != nil {
+	if _, err := ProcessControl(beadstest.Graph(store), nested, opts); err != nil {
 		t.Fatalf("ProcessControl(nested retry): %v", err)
 	}
 	mustRef(t, requireMembersExclude(t, store, rootID, "author"), "loop.iteration.2.proof.attempt.2")
