@@ -184,18 +184,12 @@ func managedDoltReadOnlyState(host, port, user string) (string, error) {
 	return state, err
 }
 
-// managedDoltReadOnlyStateFor runs the read-only write probe against database,
-// or against the first user database on the server when database is empty.
-func managedDoltReadOnlyStateFor(host, port, user, database string) (string, error) {
-	state, _, err := managedDoltReadOnlyStateForWithProbe(host, port, user, database, false)
-	return state, err
-}
-
 // managedDoltReadOnlyStateForWithProbe reports the read-only state and whether
-// it ran the write probe. A server that says it is read-only is believed. One
-// that says it is writable is believed only while a recent write probe stands
-// behind it; forceWrite ignores that record. Older servers without the
-// variable and the password/direct-helper path always write.
+// it ran the write probe, which goes to database, or to the first user database
+// on the server when database is empty. A server that says it is read-only is
+// believed. One that says it is writable is believed only while a recent write
+// probe stands behind it; forceWrite ignores that record. Older servers without
+// the variable and the password/direct-helper path always write.
 func managedDoltReadOnlyStateForWithProbe(host, port, user, database string, forceWrite bool) (string, bool, error) {
 	database = strings.TrimSpace(database)
 	if managedDoltPassword() != "" {
