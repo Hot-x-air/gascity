@@ -940,6 +940,9 @@ func (cr *CityRuntime) run(ctx context.Context) {
 		stopWorkGCLane()
 		<-workGCLaneDone
 	}()
+	// The completions delta pass reads the graph store and writes the journal;
+	// shutdown closes both, so run() waits for a pass in flight.
+	defer cr.runCompletionsDeltaLane(ctx)()
 
 	// Recover ready work whose canonical pool route was lost or never written
 	// (gc.run_target set, gc.routed_to empty) before session reconciliation, so a
@@ -1936,12 +1939,13 @@ func (cr *CityRuntime) tickBeadReconcile(p *tickPass) bool {
 	return false
 }
 
-// tickReconcileExecutionCompletions repairs step-close lifecycle gaps. A step
+// tickReconcileExecutionCompletions wakes the lane that repairs step-close
+// lifecycle gaps, and records what that lane last did. It reads no store. A step
 // close and its journal row are two writes, and the row is best-effort: a
 // crash between them, or a close that emitted nothing (a Tx-shaped write),
-// leaves a lifecycle gap no event names. The tick repairs only the roots the
-// journal named since the last pass; the whole-corpus convergence sweep runs
-// off-tick in the background lane.
+// leaves a lifecycle gap no event names. The delta lane repairs the roots the
+// journal named since its last pass (runCompletionsDeltaPass); the whole-corpus
+// convergence sweep runs on a goroutine of its own (runCompletionsSweepLoop).
 //
 // The old gate here was `trigger == "patrol"`, which is not a cadence: under
 // overload every surviving ticker fire IS a patrol trigger, so the full pass
@@ -1950,13 +1954,8 @@ func (cr *CityRuntime) tickReconcileExecutionCompletions(p *tickPass) bool {
 	if cr.cs != nil {
 		phaseStart := time.Now()
 		completionsLane := cr.completionsLaneOf()
-		namedRoots := completionsLane.takePending()
-		emitted := cr.cs.reconcileExecutionCompletionsDelta(namedRoots)
-		completionFields := map[string]any{
-			"lane":        "delta",
-			"named_roots": len(namedRoots),
-			"emitted":     emitted,
-		}
+		completionFields := completionsLane.deltaFields(phaseStart)
+		completionsLane.wakeDelta()
 		sweptAt, sweptReason, swept := completionsLane.lastSweep()
 		addBackstopAgeFields(completionFields, sweptAt, sweptReason, swept)
 		p.recordPhase(TraceSiteControllerTickPhase, "reconcile_execution_completions", phaseStart, completionFields)
