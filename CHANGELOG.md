@@ -1511,6 +1511,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Slow orders passes no longer make a short-interval order wait a whole
+  rotation.** The dispatch budget (`orders.max_dispatches_per_tick`) handed out
+  its places in turns that ignored how late each order was. Cooldown, cron and
+  event orders now get them longest past due first: the time since the order
+  last ran, less its interval (an event order is ranked as if it had a
+  five-minute one).
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an
