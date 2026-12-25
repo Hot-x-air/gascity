@@ -799,7 +799,7 @@ func hookSeatWorkflowRoot(opts hookClaimOptions, ops hookClaimOps, dir string) (
 	if last == "" {
 		return "", nil
 	}
-	ctx, cancel := ops.claimMutationContext()
+	ctx, cancel := ops.claimReadContext(hookClaimWriteCap)
 	defer cancel()
 	// Memoizes a relocated graph step, which WorkflowStore then routes.
 	if _, err := ops.ClassRoute.holds(last); err != nil {
