@@ -302,6 +302,112 @@ func TestBridgeInputReportsProgramGone(t *testing.T) {
 	}
 }
 
+func TestBridgeForwardMarksInvalidThreadClockUnavailable(t *testing.T) {
+	oldRead := readThreadCPUTime
+	t.Cleanup(func() { readThreadCPUTime = oldRead })
+	errClock := errors.New("clock failed")
+	for _, tc := range []struct {
+		name             string
+		start, end       time.Duration
+		startErr, endErr error
+		wantCPU          time.Duration
+		wantValid        bool
+	}{
+		{"both valid", 5 * time.Millisecond, 7 * time.Millisecond, nil, nil, 2 * time.Millisecond, true},
+		{"start read fails", 0, 7 * time.Millisecond, errClock, nil, 0, false},
+		{"end read fails", 5 * time.Millisecond, 0, nil, errClock, 0, false},
+		{"both reads fail", 0, 0, errClock, errClock, 0, false},
+		{"end before start", 7 * time.Millisecond, 5 * time.Millisecond, nil, nil, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			samples := []struct {
+				d   time.Duration
+				err error
+			}{{tc.start, tc.startErr}, {tc.end, tc.endErr}}
+			calls := 0
+			readThreadCPUTime = func() (time.Duration, error) {
+				if calls >= len(samples) {
+					t.Fatalf("thread CPU clock read %d times, want 2", calls+1)
+				}
+				s := samples[calls]
+				calls++
+				return s.d, s.err
+			}
+			in := newRecorder()
+			b := NewBridge(in)
+			defer b.Close()
+			var forwarded int
+			var gotWall, gotCPU time.Duration
+			var gotValid bool
+			b.forwarded = func(wall, cpu time.Duration, cpuValid bool) {
+				forwarded++
+				gotWall, gotCPU, gotValid = wall, cpu, cpuValid
+			}
+			var pane bytes.Buffer
+			output := reads{"hello"}
+			if err := b.Output(&output, &pane); err != nil {
+				t.Fatalf("Output: %v", err)
+			}
+			if forwarded != 1 {
+				t.Fatalf("forwarded called %d times, want 1", forwarded)
+			}
+			if calls != 2 {
+				t.Fatalf("thread CPU clock read %d times, want 2", calls)
+			}
+			if gotWall < 0 {
+				t.Fatalf("forwarded wall %v is negative", gotWall)
+			}
+			if gotCPU != tc.wantCPU || gotValid != tc.wantValid {
+				t.Fatalf("forwarded CPU = %v (valid %t), want %v (valid %t)", gotCPU, gotValid, tc.wantCPU, tc.wantValid)
+			}
+			if pane.String() != "hello" {
+				t.Fatalf("pane got %q, want hello", pane.String())
+			}
+		})
+	}
+}
+
+func TestBridgeHookPreservesForwardingSemantics(t *testing.T) {
+	oldRead := readThreadCPUTime
+	t.Cleanup(func() { readThreadCPUTime = oldRead })
+	readThreadCPUTime = func() (time.Duration, error) { return time.Millisecond, nil }
+	for _, hooked := range []bool{false, true} {
+		name := "no hook"
+		if hooked {
+			name = "hook"
+		}
+		t.Run(name, func(t *testing.T) {
+			in := newRecorder()
+			b := NewBridge(in)
+			defer b.Close()
+			calls := 0
+			if hooked {
+				b.forwarded = func(wall, cpu time.Duration, cpuValid bool) {
+					calls++
+					if !cpuValid || cpu != 0 {
+						t.Errorf("forwarded(%v, %v, %v), want a valid zero-CPU sample", wall, cpu, cpuValid)
+					}
+				}
+			}
+			var pane bytes.Buffer
+			output := reads{"\x1b]7501;?\x07" + da1Request}
+			if err := b.Output(&output, &pane); err != nil {
+				t.Fatalf("Output: %v", err)
+			}
+			if err := b.Input(strings.NewReader("typed")); err != nil {
+				t.Fatalf("Input: %v", err)
+			}
+			in.await(t, ProbeReply+"typed")
+			if pane.String() != "\x1b]7501;?\x07"+da1Request {
+				t.Fatalf("pane got %q, want the probe and DA1 request verbatim", pane.String())
+			}
+			if calls != map[bool]int{false: 0, true: 1}[hooked] {
+				t.Fatalf("forwarded called %d times with hooked=%t", calls, hooked)
+			}
+		})
+	}
+}
+
 var errBroken = errors.New("broken")
 
 type failingWriter struct{}

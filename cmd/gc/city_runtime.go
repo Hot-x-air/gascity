@@ -173,6 +173,14 @@ type CityRuntime struct {
 	orderRescanLast         time.Time
 	trace                   *sessionReconcilerTraceManager
 
+	// workflowInputSweepPos resumes the workflow input sweep after the last
+	// root checked when a pass hits its budget; only the sweep goroutine reads
+	// or writes it (workflow_input_sweep.go).
+	workflowInputSweepPos workflowInputSweepPos
+	// workflowInputSweepNoticed records oversized roots already reported once,
+	// mapped to the scope name that reported them.
+	workflowInputSweepNoticed map[string]string
+
 	// routeRecovery is the route-repair lane: an event-fed delta pass in the
 	// tick and a cadenced authoritative scan behind it. Created on first use so
 	// a directly-constructed runtime needs no wiring.
@@ -237,7 +245,11 @@ type CityRuntime struct {
 	orderSweepWatchdogNotClosedBackoff time.Duration
 	orderTrackingRetentionWatchdogLast time.Time
 	nudgeMailSweepWatchdogLast         time.Time
-	wispIndexMigrationApplied          bool
+	// nudgeClosedTargetChecks is this city's closed-target expiry state
+	// (gc-snsf.247), kept per runtime so cities sharing a supervisor process
+	// never see each other's session ids.
+	nudgeClosedTargetChecks   closedTargetNudgeChecks
+	wispIndexMigrationApplied bool
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
@@ -2474,9 +2486,14 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(cfg *config.City, now time.Time
 	// payers left (a crash, a failing store), so a legacy-dispatcher city
 	// converges with only the controller running. The supervisor dispatcher
 	// runs the same maintenance every pass.
-	if _, err := openNudgeQueue(cr.cityPath, nudgeStore).Queue.Maintain(context.Background(), now); err != nil && cr.stderr != nil {
+	nudgeQueue := openNudgeQueue(cr.cityPath, nudgeStore)
+	if _, err := nudgeQueue.Queue.Maintain(context.Background(), now); err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: nudge queue maintenance: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
+	// Then expire the nudges fenced to a closed session that no live successor
+	// may adopt (gc-snsf.247). It runs here, not in the supervisor dispatcher,
+	// so a legacy-dispatcher city with gc nudge poll sidecars runs it too.
+	cr.expireClosedTargetNudges(cfg, nudgeQueue.Queue, now)
 	// Load nudge state to protect live nudge IDs. A missing state file is not an
 	// error (LoadState returns empty state), so any error here is a real
 	// read/parse failure: fail closed and skip this sweep rather than sweeping
@@ -5518,7 +5535,7 @@ func (cr *CityRuntime) shutdown() {
 // bounded parallel) decides, and a probe that fails keeps the name (unknown
 // is not absent; the stop reports it as unknown). That holds only where the
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
-// one that does not (ssh, herdr), or an exec pack that is not v2-ready
+// one that does not, or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
 // probe reads as not running, and the row is passed over like a stopped
 // one. A session recorded creating is skipped: it is its start's to finish

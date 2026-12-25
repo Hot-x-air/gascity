@@ -84,7 +84,10 @@ type Formula struct {
 
 	// Metadata holds formula-level metadata for inspection APIs.
 	// Unlike step metadata, these values are not copied into bead metadata and
-	// may contain nested TOML/JSON structures.
+	// may contain nested TOML/JSON structures. The one exception is the
+	// declared input-settlement pair gc.input_settle_key and
+	// gc.input_settle_value: when present as strings, compile copies those two
+	// keys onto the workflow root.
 	Metadata map[string]any `json:"metadata,omitempty" toml:"metadata,omitempty"`
 
 	// Contract opts the formula into a specific runtime contract.

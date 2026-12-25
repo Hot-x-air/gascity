@@ -1215,6 +1215,14 @@ func TestEveryControllerSubtreeCloseReadsAsAControllerClose(t *testing.T) {
 			beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
 			"close_reason":              sourceworkflow.HookSkipDoneWorkflowCloseReason,
 		})},
+		{"legacy gc hook --claim skip reason still reads as a controller close", closeByRootWith(map[string]string{
+			beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
+			"close_reason":              sourceworkflow.LegacyHookSkipDoneWorkflowCloseReason,
+		})},
+		{"workflow input sweep retirement (closes by gc.root_bead_id)", closeByRootWith(map[string]string{
+			beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
+			"close_reason":              sourceworkflow.WorkflowInputSweepCloseReason,
+		})},
 		{"gc hook --claim retirement of a workflow whose input was purged (closes by gc.root_bead_id)", closeByRootWith(map[string]string{
 			// cmd/gc's failPurgedWorkflow stamps this exact set (its
 			// failure_reason constant is unexported there); the close_reason

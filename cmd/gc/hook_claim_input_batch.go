@@ -78,7 +78,7 @@ func workflowInputVerdictsBatch(ctx context.Context, reads workflowInputBatchRea
 		if ctx.Err() != nil {
 			break
 		}
-		verdict, err := workflowInputDoneOver(ctx, cache, cache, nil, members, candidate, identityCandidates, prove)
+		verdict, err := workflowInputDoneOver(ctx, cache, cache, nil, members, candidate, identityCandidates, prove, true)
 		checks[i] = hookInputCheck{Verdict: verdict, Err: err, Checked: true}
 		if settle != nil {
 			settle(i, checks[i])
@@ -195,9 +195,12 @@ func prefetchWorkflowInputs(ctx context.Context, reads workflowInputBatchReads, 
 	}
 	getExact("workflow roots", rootIDs)
 
-	// rootOf maps each input convoy to the workflow roots that name it.
+	// rootOf maps each input convoy to the workflow roots that name it, and
+	// rootByID keeps each root so the handed-off predicate matches the check's
+	// own formula scoping.
 	var convoyIDs []string
 	rootOf := map[string][]string{}
+	rootByID := map[string]beads.Bead{}
 	for _, candidate := range candidates {
 		rootID := workflowRootIDForInputCheck(candidate)
 		root, ok := candidate, rootID != "" && rootID == candidate.ID
@@ -216,6 +219,7 @@ func prefetchWorkflowInputs(ctx context.Context, reads workflowInputBatchReads, 
 		}
 		if !containsString(rootOf[convoyID], rootID) {
 			rootOf[convoyID] = append(rootOf[convoyID], rootID)
+			rootByID[rootID] = root
 		}
 	}
 	if len(convoyIDs) == 0 {
@@ -298,14 +302,19 @@ func prefetchWorkflowInputs(ctx context.Context, reads workflowInputBatchReads, 
 	var seatRoots []string
 	seenSeatRoot := map[string]bool{}
 	for _, convoyID := range held {
-		if !p.membersCached(convoyID) || !workflowInputHandedOff(p, convoyID, identityCandidates) {
+		if !p.membersCached(convoyID) {
 			continue
 		}
 		for _, rootID := range rootOf[convoyID] {
-			if !seenSeatRoot[rootID] {
-				seenSeatRoot[rootID] = true
-				seatRoots = append(seatRoots, rootID)
+			if seenSeatRoot[rootID] {
+				continue
 			}
+			settleKey, settleValue := workflowInputSettleRule(rootByID[rootID])
+			if !workflowInputHandedOff(p, convoyID, identityCandidates, settleKey, settleValue) {
+				continue
+			}
+			seenSeatRoot[rootID] = true
+			seatRoots = append(seatRoots, rootID)
 		}
 	}
 	p.readStepSeats(ctx, reads, seatRoots, stageFailed)
@@ -323,9 +332,11 @@ func (p *workflowInputPrefetch) membersCached(convoyID string) bool {
 }
 
 // workflowInputHandedOff reports whether the check of a workflow whose input is
-// convoyID reads the workflow's step seats: its first non-terminal member is
-// assigned outside identityCandidates (workflowInputMembersSettled).
-func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityCandidates []string) bool {
+// convoyID can read the workflow's step seats: some non-terminal,
+// non-settled member is assigned outside identityCandidates
+// (workflowInputMembersSettled). A member matching the workflow's declared
+// settlement rule is skipped just as the check does.
+func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityCandidates []string, settleKey, settleValue string) bool {
 	members, err := convoy.MembersVia(p, convoyID, true)
 	if err != nil {
 		return false
@@ -334,8 +345,14 @@ func workflowInputHandedOff(p *workflowInputPrefetch, convoyID string, identityC
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
-		// The check stops at the first member still unassigned or still
-		// ours, before it would read the seats.
+		if workflowInputMemberHeld(m) {
+			return false
+		}
+		if workflowInputMemberLeftLane(m, settleKey, settleValue) {
+			continue
+		}
+		// The check stops at the first member still unassigned or still ours,
+		// before it would read the seats.
 		return strings.TrimSpace(m.Assignee) != "" && !hookClaimHasIdentity(m.Assignee, identityCandidates)
 	}
 	return false
