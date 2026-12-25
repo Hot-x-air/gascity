@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -478,4 +479,88 @@ func TestClassRoutedHookReclaimStaleFollowsTheBinding(t *testing.T) {
 			t.Fatalf("routed ReclaimStale of work-resident %s: %v", f.source.ID, err)
 		}
 	})
+}
+
+// Scratch test for gc-q58qgh: a seat slung with seat_tickets 2 closes the step
+// of its first ticket, whose work bead it left at stage built, and claims again
+// in the same session. The first ticket's workflow is still open, and the claim
+// must serve the second ticket's step and leave both workflows alone.
+func TestDoHookClaimServesASecondTicketAfterABuiltHandoff(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, false)
+	for key, value := range map[string]string{
+		beadmeta.StageMetadataKey:    beadmeta.StageBuilt,
+		beadmeta.RoutedToMetadataKey: "",
+	} {
+		if err := f.work.SetMetadata(f.source.ID, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.binding.Close(f.step.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	source, err := f.work.Create(beads.Bead{Title: "second ticket", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := f.work.Create(beads.Bead{Title: "second input convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(f.work)}, conv.ID, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	root, err := f.binding.Create(beads.Bead{Title: "second workflow root", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+		beadmeta.InputConvoyIDMetadataKey:   conv.ID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err := f.binding.Create(beads.Bead{Title: "second step", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: root.ID,
+		beadmeta.RoutedToMetadataKey:   "worker",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step.Status == "" {
+		step.Status = "open"
+	}
+	output, err := json.Marshal([]beads.Bead{step})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	routed := classRoutedHookClaimOps(f.baseOps(t), f.route)
+	claimedID := ""
+	ops := hookClaimOps{
+		Runner: func(string, string) (string, error) { return string(output), nil },
+		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+			claimedID = beadID
+			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil
+		},
+		InputVerdict:   routed.InputVerdict,
+		RetireWorkflow: routed.RetireWorkflow,
+		ListContinuation: func(_ context.Context, _ string, _ []string, _, _ string) ([]beads.Bead, error) {
+			return nil, nil
+		},
+		AssignContinuation: func(_ context.Context, _ string, _ []string, _, _ string) error { return nil },
+		ResolveWorkBranch:  func(hookClaimWorkTree) string { return "" },
+		StampWorkMeta: func(_ context.Context, _ string, _ []string, _, _ string, _ map[string]string) error {
+			return nil
+		},
+		PublishRunMap: func(_, _ string, _ ...string) error { return nil },
+	}
+	var stdout, stderr bytes.Buffer
+	code := doHookClaim("query", "/rig", hookClaimOptions{
+		Assignee:     "worker-1",
+		RouteTargets: []string{"worker"},
+		JSON:         true,
+	}, ops, &stdout, &stderr)
+	if code != 0 || claimedID != step.ID || !strings.Contains(stdout.String(), `"action":"work"`) {
+		t.Fatalf("second claim: code=%d claimed=%q, want %q (stdout=%q stderr=%q)", code, claimedID, step.ID, stdout.String(), stderr.String())
+	}
+	f.assertOpen(t, f.root.ID, root.ID, step.ID)
 }
