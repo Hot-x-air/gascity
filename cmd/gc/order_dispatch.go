@@ -983,7 +983,12 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		// it exists to leave alone (#3688), and NoWorkGate orders never read
 		// the gate at all.
 		if !a.NoWorkGate && !m.gateBackoffActive(scoped, now) {
-			trackingIndex.prefetchGateReads(storesForGate, storeKeysForGate)
+			for i, gateStore := range storesForGate {
+				if gateStore != nil {
+					// prefetch answers nothing; a failed read is the gate's to report.
+					_, _ = trackingIndex.entriesForStore(gateStore, indexStoreKey(storeKeysForGate, i), trackingIndex.prefetch)
+				}
+			}
 		}
 		// NoWorkGate orders (pure probes/sweeps that track no beads) opt out of
 		// BOTH open-work gates entirely. The gates exist to suppress re-dispatch
@@ -1529,7 +1534,7 @@ func (idx *orderDispatchTrackingIndex) hasOpenTracking(
 		if store == nil {
 			continue
 		}
-		entries, err := idx.entriesForStore(store, indexStoreKey(storeKeys, i))
+		entries, err := idx.entriesForStore(store, indexStoreKey(storeKeys, i), idx.readOnce)
 		if err != nil {
 			return false, err
 		}
@@ -1581,7 +1586,7 @@ func (idx *orderDispatchTrackingIndex) hasOpenWork(
 			}
 			continue
 		}
-		entries, err := idx.entriesForStore(store, indexStoreKey(storeKeys, i))
+		entries, err := idx.entriesForStore(store, indexStoreKey(storeKeys, i), idx.readOnce)
 		if err != nil {
 			// This store's index is a hole. Ask it directly rather than reading
 			// the hole as an absence of work.
@@ -1797,44 +1802,42 @@ func (idx *orderDispatchTrackingIndex) finishRead(
 	return entries, nil
 }
 
-// prefetchGateReads starts the open-work fold for the given gate stores in
-// the background, before the first gate asks for it (gc-aq66vb). A store whose
-// finished answer is still fresh is refreshed for the next tick without
-// blocking this tick's gate; a store with no fresh answer starts the read that
-// the first gate then joins. Each started read is counted in readsWG (when set)
-// so the tick's store-close barrier waits for it.
-func (idx *orderDispatchTrackingIndex) prefetchGateReads(stores []beads.Store, storeKeys []string) {
-	for i, store := range stores {
-		if store == nil {
-			continue
-		}
-		key := indexStoreKey(storeKeys, i)
-		idx.mu.Lock()
-		if idx.prefetched == nil {
-			idx.prefetched = make(map[string]struct{})
-		}
-		_, started := idx.prefetched[key]
-		idx.prefetched[key] = struct{}{}
-		idx.mu.Unlock()
-		if started {
-			continue
-		}
-		read := idx.entriesRead(store, key)
-		if idx.readsWG != nil {
-			idx.readsWG.Add(1)
-		}
-		go func() {
-			if idx.readsWG != nil {
-				defer idx.readsWG.Done()
-			}
-			_, _, _ = idx.reads.Do(key, func() (any, error) {
-				if entries, ok, err := idx.cached(key); ok {
-					return entries, err
-				}
-				return idx.finishRead(key, read)
-			})
-		}()
+// prefetch starts the shared read for key in the background, once a tick,
+// before the first gate asks for it (gc-aq66vb). A store whose finished answer
+// is still fresh is refreshed for the next tick without blocking this tick's
+// gate; a store with no fresh answer starts the read that the first gate then
+// joins. Each started read is counted in readsWG (when set) so the tick's
+// store-close barrier waits for it. It has readOnce's shape so that
+// entriesForStore can hand it a store's read, and it answers nothing.
+func (idx *orderDispatchTrackingIndex) prefetch(
+	key string,
+	read func() (map[string]orderTrackingSummary, error),
+) (map[string]orderTrackingSummary, error) {
+	idx.mu.Lock()
+	if idx.prefetched == nil {
+		idx.prefetched = make(map[string]struct{})
 	}
+	_, started := idx.prefetched[key]
+	idx.prefetched[key] = struct{}{}
+	idx.mu.Unlock()
+	if started {
+		return nil, nil
+	}
+	if idx.readsWG != nil {
+		idx.readsWG.Add(1)
+	}
+	go func() {
+		if idx.readsWG != nil {
+			defer idx.readsWG.Done()
+		}
+		_, _, _ = idx.reads.Do(key, func() (any, error) {
+			if entries, ok, err := idx.cached(key); ok {
+				return entries, err
+			}
+			return idx.finishRead(key, read)
+		})
+	}()
+	return nil, nil
 }
 
 func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
@@ -1872,12 +1875,14 @@ func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store,
 	return v.(map[string]orderTrackingSummary), nil
 }
 
-func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
-	return idx.readOnce(storeKey, idx.entriesRead(store, storeKey))
-}
-
-func (idx *orderDispatchTrackingIndex) entriesRead(store beads.Store, storeKey string) func() (map[string]orderTrackingSummary, error) {
-	return func() (map[string]orderTrackingSummary, error) {
+// entriesForStore hands store's open-work fold to serve: idx.readOnce answers a
+// gate with it, idx.prefetch only starts it (gc-aq66vb).
+func (idx *orderDispatchTrackingIndex) entriesForStore(
+	store beads.Store,
+	storeKey string,
+	serve func(string, func() (map[string]orderTrackingSummary, error)) (map[string]orderTrackingSummary, error),
+) (map[string]orderTrackingSummary, error) {
+	return serve(storeKey, func() (map[string]orderTrackingSummary, error) {
 		// ONE read per store per tick, for every order at once.
 		//
 		// The label-per-order queries this replaces could not be batched — a
@@ -1941,7 +1946,7 @@ func (idx *orderDispatchTrackingIndex) entriesRead(store beads.Store, storeKey s
 		idx.entries[storeKey] = entries
 		idx.mu.Unlock()
 		return entries, nil
-	}
+	})
 }
 
 func indexStoreKey(storeKeys []string, index int) string {
