@@ -615,7 +615,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// rather than skipping the check.
 	if _, claim, _ := bdPassthroughClaim(bdArgs); claim {
 		store := bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
-		if msg, refused := bdPassthroughClaimRefusal(store.Get, bdArgs); refused {
+		if msg, refused := bdPassthroughClaimRefusal(store.Get, cityPath, cfg, bdArgs); refused {
 			fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
 			return 1
 		}

@@ -2,16 +2,30 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
+
+// stubHookCitySessionStoreAbsent gives the session-identity read a store that
+// opens but holds no sessions, so the session is confirmed absent and the
+// claim's env identities are the ones checked. The claim-exclusion read reaches
+// the session store through hookCityStoreOpener, so that is the seam to stub.
+func stubHookCitySessionStoreAbsent(t *testing.T) {
+	t.Helper()
+	prev := hookCityStoreOpener
+	hookCityStoreOpener = func(string, *config.City) (beads.Store, error) {
+		return beads.NewMemStore(), nil
+	}
+	t.Cleanup(func() { hookCityStoreOpener = prev })
+}
 
 // TestBdByIDClaimRefusesAnExcludedClaimant: `gc bd update <id> --claim` of a
 // class-store bead (a workflow step) whose gc.exclude_claimants names this
@@ -80,6 +94,8 @@ func TestBdPassthroughClaimRefusesAnExcludedClaimant(t *testing.T) {
 	clearGCEnv(t)
 	t.Setenv("BEADS_ACTOR", "gc-wisp-author")
 	t.Setenv("GC_SESSION_ID", "gc-wisp-author")
+	stubHookCitySessionStoreAbsent(t)
+	cityPath, cfg := t.TempDir(), &config.City{}
 	store := beads.NewMemStore()
 	work, err := store.Create(beads.Bead{Title: "closer", Type: "task", Status: "open",
 		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "gc-wisp-author"}})
@@ -99,7 +115,7 @@ func TestBdPassthroughClaimRefusesAnExcludedClaimant(t *testing.T) {
 		{"--json", "update", work.ID, "--claim"},
 		{"--actor", "someone", "update", work.ID, "--claim"},
 	} {
-		msg, refused := bdPassthroughClaimRefusal(store.Get, args)
+		msg, refused := bdPassthroughClaimRefusal(store.Get, cityPath, cfg, args)
 		if !refused {
 			t.Errorf("%q was not refused", args)
 			continue
@@ -114,21 +130,21 @@ func TestBdPassthroughClaimRefusesAnExcludedClaimant(t *testing.T) {
 		{"update", "missing-1", "--claim"},
 		{"show", work.ID},
 	} {
-		if msg, refused := bdPassthroughClaimRefusal(store.Get, args); refused {
+		if msg, refused := bdPassthroughClaimRefusal(store.Get, cityPath, cfg, args); refused {
 			t.Errorf("%q was refused: %s", args, msg)
 		}
 	}
 
 	t.Setenv("BEADS_ACTOR", "gc-wisp-reviewer")
 	t.Setenv("GC_SESSION_ID", "gc-wisp-reviewer")
-	if msg, refused := bdPassthroughClaimRefusal(store.Get, []string{"update", work.ID, "--claim"}); refused {
+	if msg, refused := bdPassthroughClaimRefusal(store.Get, cityPath, cfg, []string{"update", work.ID, "--claim"}); refused {
 		t.Errorf("a session the bead does not exclude was refused: %s", msg)
 	}
 	for _, args := range [][]string{
 		{"update", work.ID, "--claim", "--actor", "gc-wisp-author"},
 		{"--actor=gc-wisp-author", "update", work.ID, "--claim"},
 	} {
-		if _, refused := bdPassthroughClaimRefusal(store.Get, args); !refused {
+		if _, refused := bdPassthroughClaimRefusal(store.Get, cityPath, cfg, args); !refused {
 			t.Errorf("%q claims as the excluded actor and was not refused", args)
 		}
 	}
@@ -198,7 +214,7 @@ func TestBdPassthroughClaimFailsClosed(t *testing.T) {
 		"unparseable --claim": {failing(beads.ErrNotFound), []string{"update", "demo-1", "--claim=maybe"}},
 		"ambiguous argv":      {failing(beads.ErrNotFound), []string{"update", "--no-such-flag", "demo-1", "--claim"}},
 	} {
-		msg, refused := bdPassthroughClaimRefusal(tc.get, tc.args)
+		msg, refused := bdPassthroughClaimRefusal(tc.get, "", nil, tc.args)
 		if !refused {
 			t.Errorf("%s: %q was not refused", name, tc.args)
 			continue
@@ -207,23 +223,30 @@ func TestBdPassthroughClaimFailsClosed(t *testing.T) {
 			t.Errorf("%s: refusal does not name %s: %s", name, beadmeta.ExcludeClaimantsMetadataKey, msg)
 		}
 	}
-	if msg, refused := bdPassthroughClaimRefusal(failing(fmt.Errorf("demo-1: %w", beads.ErrNotFound)), claim); refused {
+	if msg, refused := bdPassthroughClaimRefusal(failing(fmt.Errorf("demo-1: %w", beads.ErrNotFound)), "", nil, claim); refused {
 		t.Errorf("a claim of an absent bead was refused instead of left to bd: %s", msg)
 	}
-	if msg, refused := bdPassthroughClaimRefusal(failing(errors.New("dolt: connection refused")), []string{"update", "demo-1", "--claim=false"}); refused {
+	if msg, refused := bdPassthroughClaimRefusal(failing(errors.New("dolt: connection refused")), "", nil, []string{"update", "demo-1", "--claim=false"}); refused {
 		t.Errorf("an update that does not claim was refused: %s", msg)
 	}
 }
 
 // TestDoBdClaimChecksExclusionsBeforeBd drives the passthrough through doBd
-// and a stub bd: an excluded claim in any bool spelling, a claim whose store
-// does not open and a claim whose bead does not read are refused and bd never
-// sees the update; an allowed claim and an update with --claim=false reach bd.
+// and a stub bd: an excluded claim in any bool spelling is refused and bd never
+// sees the update; a bead whose exclusion cannot be read is refused rather than
+// let through; an allowed claim and an update with --claim=false reach bd. The
+// exclusion is read from the store the claim runs against, the bd front door, so
+// the fake `show` carries the metadata. The session store is stubbed absent so
+// a readable exclusion is checked against the env identities, as a live claim
+// with no matching session bead is.
 func TestDoBdClaimChecksExclusionsBeforeBd(t *testing.T) {
-	excluded := beads.Bead{ID: "demo-abc", Title: "closer", Status: "open", Type: "task",
-		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "gc-wisp-author"}}
-	showArm := `    "show --json demo-abc")
-      printf '[{"id":"demo-abc","status":"open"}]\n' ;;`
+	stubHookCitySessionStoreAbsent(t)
+	excludedArm := `    "show --json demo-abc")
+      printf '[{"id":"demo-abc","status":"open","metadata":{"gc.exclude_claimants":"gc-wisp-author"}}]\n' ;;`
+	// A bd show that cannot answer is a read this check cannot vouch for: the
+	// claim is refused rather than let through unread.
+	unreadableArm := `    "show --json demo-abc")
+      printf 'error: cannot read the ledger\n' >&2; exit 3 ;;`
 
 	run := func(t *testing.T, actor string, args ...string) (int, string) {
 		t.Helper()
@@ -238,8 +261,7 @@ func TestDoBdClaimChecksExclusionsBeforeBd(t *testing.T) {
 		t.Run("excluded "+spelling, func(t *testing.T) {
 			_, cityDir := bdSQLRefusalCityDir(t, "")
 			setCwd(t, cityDir)
-			calls := writeBatchGuardBdStub(t, showArm)
-			stubExactStoreFactory(t, excluded)
+			calls := writeBatchGuardBdStub(t, excludedArm)
 			code, stderr := run(t, "gc-wisp-author", "update", "demo-abc", spelling)
 			if code != 1 || !strings.Contains(stderr, "refusing to claim demo-abc") {
 				t.Fatalf("doBd update %s = %d, stderr %q; want the exclusion refusal", spelling, code, stderr)
@@ -250,33 +272,39 @@ func TestDoBdClaimChecksExclusionsBeforeBd(t *testing.T) {
 		})
 	}
 
-	for name, open := range map[string]func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error){
-		"store does not open": func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
-			return beads.StoreOpenResult{}, errors.New("dolt server unreachable")
-		},
-		"bead does not read": func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
-			return beads.StoreOpenResult{Store: &getErrStore{Store: beads.NewMemStore(), err: errors.New("read timed out")}}, nil
-		},
-		"metadata does not parse": func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
-			return beads.StoreOpenResult{Store: &getErrStore{Store: beads.NewMemStore(), err: fmt.Errorf("demo-abc: %w", beads.ErrMetadataParse)}}, nil
-		},
+	// bd answers a short id with the bead it resolved it to.
+	collisionArm := `    "show --json demo-ab")
+      printf '[{"id":"demo-abc","status":"open"}]\n' ;;`
+	for name, args := range map[string][]string{
+		"short id":                   {"update", "demo-ab", "--claim"},
+		"short id after global flag": {"--json", "update", "demo-ab", "--claim"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, cityDir := bdSQLRefusalCityDir(t, "")
 			setCwd(t, cityDir)
-			calls := writeBatchGuardBdStub(t, showArm)
-			restore := openStoreFactoryForCity
-			openStoreFactoryForCity = open
-			t.Cleanup(func() { openStoreFactoryForCity = restore })
-			code, stderr := run(t, "gc-wisp-reviewer", "update", "demo-abc", "--claim")
+			calls := writeBatchGuardBdStub(t, collisionArm)
+			code, stderr := run(t, "gc-wisp-reviewer", args...)
 			if code != 1 || !strings.Contains(stderr, "cannot be checked") {
-				t.Fatalf("doBd update --claim = %d, stderr %q; want a fail-closed refusal", code, stderr)
+				t.Fatalf("doBd %q = %d, stderr %q; want a fail-closed refusal", args, code, stderr)
 			}
 			if log := readBdCallLog(t, calls); strings.Contains(log, "update ") {
-				t.Fatalf("bd ran a claim whose exclusion could not be read:\n%s", log)
+				t.Fatalf("bd ran a claim of a short id:\n%s", log)
 			}
 		})
 	}
+
+	t.Run("bead cannot be read", func(t *testing.T) {
+		_, cityDir := bdSQLRefusalCityDir(t, "")
+		setCwd(t, cityDir)
+		calls := writeBatchGuardBdStub(t, unreadableArm)
+		code, stderr := run(t, "gc-wisp-reviewer", "update", "demo-abc", "--claim")
+		if code != 1 || !strings.Contains(stderr, "cannot be checked") {
+			t.Fatalf("doBd update --claim = %d, stderr %q; want a fail-closed refusal", code, stderr)
+		}
+		if log := readBdCallLog(t, calls); strings.Contains(log, "update ") {
+			t.Fatalf("bd ran a claim whose exclusion could not be read:\n%s", log)
+		}
+	})
 
 	for name, args := range map[string][]string{
 		"allowed claimant":   {"update", "demo-abc", "--claim"},
@@ -285,8 +313,7 @@ func TestDoBdClaimChecksExclusionsBeforeBd(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, cityDir := bdSQLRefusalCityDir(t, "")
 			setCwd(t, cityDir)
-			calls := writeBatchGuardBdStub(t, showArm)
-			stubExactStoreFactory(t, excluded)
+			calls := writeBatchGuardBdStub(t, excludedArm)
 			actor := "gc-wisp-reviewer"
 			if name == "claim set to false" {
 				actor = "gc-wisp-author"
@@ -329,7 +356,7 @@ func TestBdByIDClaimFailsClosedOnUnreadableBead(t *testing.T) {
 	} {
 		graph := &claimGraphStub{err: err}
 		var stdout, stderr bytes.Buffer
-		if code := doBdByIDClaim(graph, "gc-1", "by-id-tester", false, "graph", &stdout, &stderr); code != 1 {
+		if code := doBdByIDClaim(graph, "", "gc-1", "by-id-tester", false, "graph", &stdout, &stderr); code != 1 {
 			t.Errorf("%s: claim = %d, want 1; stderr %q", name, code, stderr.String())
 		}
 		if graph.claimed {
@@ -341,7 +368,7 @@ func TestBdByIDClaimFailsClosedOnUnreadableBead(t *testing.T) {
 	}
 	graph := &claimGraphStub{err: fmt.Errorf("gc-1: %w", beads.ErrNotFound)}
 	var stdout, stderr bytes.Buffer
-	doBdByIDClaim(graph, "gc-1", "by-id-tester", false, "graph", &stdout, &stderr)
+	doBdByIDClaim(graph, "", "gc-1", "by-id-tester", false, "graph", &stdout, &stderr)
 	if !graph.claimed {
 		t.Errorf("an absent bead was refused instead of left to the claim: %q", stderr.String())
 	}
@@ -350,9 +377,7 @@ func TestBdByIDClaimFailsClosedOnUnreadableBead(t *testing.T) {
 // TestBdPassthroughClaimRefusesAShortID: a short id bd resolves to a different
 // bead is refused, with or without a flag before the verb. bd would expand the
 // short id and claim the bead it resolved, so a read that reports the
-// collision must not let the claim through. A native store reports a short id
-// as plain ErrNotFound, which is refused the same way: the claim cannot tell
-// which bead bd would claim.
+// collision must not let the claim through. A plain miss is left to bd.
 func TestBdPassthroughClaimRefusesAShortID(t *testing.T) {
 	clearGCEnv(t)
 	t.Setenv("BEADS_ACTOR", "gc-wisp-reviewer")
@@ -366,11 +391,16 @@ func TestBdPassthroughClaimRefusesAShortID(t *testing.T) {
 		{"update", "gc-1", "--claim"},
 		{"--json", "update", "gc-1", "--claim"},
 	} {
-		for name, get := range map[string]func(string) (beads.Bead, error){"bd collision": collision, "native miss": absent} {
-			msg, refused := bdPassthroughClaimRefusal(get, args)
-			if !refused || !strings.Contains(msg, "cannot be checked") {
-				t.Errorf("%s %q was not refused as uncheckable: %q", name, args, msg)
-			}
+		// A short id bd would resolve to a different bead is a collision and is
+		// refused: bd would expand it and claim the bead it resolved. Refused with
+		// or without a flag before the verb.
+		msg, refused := bdPassthroughClaimRefusal(collision, "", nil, args)
+		if !refused || !strings.Contains(msg, "cannot be checked") {
+			t.Errorf("%q was not refused as uncheckable: %q", args, msg)
+		}
+		// A plain miss is left to bd, which reports it.
+		if msg, refused := bdPassthroughClaimRefusal(absent, "", nil, args); refused {
+			t.Errorf("%q left a native miss to bd, but it was refused: %q", args, msg)
 		}
 	}
 }
@@ -391,16 +421,16 @@ func TestBdPassthroughClaimSkipsFlagValues(t *testing.T) {
 	}
 	// The note's value looks like a claim set to false. It is a claim, and the
 	// excluded actor must still be refused.
-	if _, refused := bdPassthroughClaimRefusal(get, []string{"update", "demo-1", "--claim", "--notes", "--claim=false", "--actor", "gc-wisp-author"}); !refused {
+	if _, refused := bdPassthroughClaimRefusal(get, "", nil, []string{"update", "demo-1", "--claim", "--notes", "--claim=false", "--actor", "gc-wisp-author"}); !refused {
 		t.Error("a claim whose note is --claim=false was read as not a claim, or its actor was lost")
 	}
 	// A value of "--" does not end the scan: the claim after it still counts.
-	if _, refused := bdPassthroughClaimRefusal(get, []string{"update", "demo-1", "--notes", "--", "--claim", "--actor", "gc-wisp-author"}); !refused {
+	if _, refused := bdPassthroughClaimRefusal(get, "", nil, []string{"update", "demo-1", "--notes", "--", "--claim", "--actor", "gc-wisp-author"}); !refused {
 		t.Error("a --claim after a flag value of -- was not seen")
 	}
 	// A flag value shaped like --actor=x does not replace the claimant, so a
 	// session the bead does not exclude is not refused.
-	if msg, refused := bdPassthroughClaimRefusal(get, []string{"update", "demo-1", "--claim", "--notes", "--actor=gc-wisp-author"}); refused {
+	if msg, refused := bdPassthroughClaimRefusal(get, "", nil, []string{"update", "demo-1", "--claim", "--notes", "--actor=gc-wisp-author"}); refused {
 		t.Errorf("a flag value shaped like --actor replaced the claimant: %s", msg)
 	}
 }
@@ -419,8 +449,9 @@ func TestBdPassthroughClaimRefusesAStoreFlag(t *testing.T) {
 		{"--database=/some/db", "update", "demo-1", "--claim"},
 		{"--global", "update", "demo-1", "--claim"},
 		{"--rig", "packs", "update", "demo-1", "--claim"},
+		{"update", "demo-1", "--claim", "--notes", "--", "-C", "/some/rig"},
 	} {
-		msg, refused := bdPassthroughClaimRefusal(get, args)
+		msg, refused := bdPassthroughClaimRefusal(get, "", nil, args)
 		if !refused || !strings.Contains(msg, beadmeta.ExcludeClaimantsMetadataKey) {
 			t.Errorf("%q was not refused: %q", args, msg)
 		}
@@ -429,23 +460,75 @@ func TestBdPassthroughClaimRefusesAStoreFlag(t *testing.T) {
 
 // TestBdClaimExclusionChecksTheCollapsedIdentity: a single-slot pool session
 // whose session bead carries the canonical identity is excluded by that
-// identity, as the hook excludes it. A session bead that cannot be read
-// refuses the claim rather than skipping the identity.
+// identity on both claim arms, as the hook excludes it.
 func TestBdClaimExclusionChecksTheCollapsedIdentity(t *testing.T) {
 	clearGCEnv(t)
-	t.Setenv("BEADS_ACTOR", "pool-runtime")
-	t.Setenv("GC_ALIAS", "")
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+	cityDir := writeCollapsedIdentityCity(t)
+	sessionID := newCollapsedPoolSessionBead(t, cityDir, "olivia", "olivia", "live-token")
+	setCollapsedPoolClaimEnv(t, cityDir, sessionID, "live-token")
+	t.Setenv("BEADS_ACTOR", "olivia-pool")
+	cfg, err := loadCityConfig(cityDir, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bead := beads.Bead{ID: "demo-1", Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "olivia"}}
-	info := &session.Info{Template: "olivia", Alias: "olivia"}
-	if msg, refused := bdClaimExcludedRefusal(bead, "pool-runtime", info, true); !refused || !strings.Contains(msg, "demo-1") {
-		t.Fatalf("a collapsed pool session was not refused: %q", msg)
+	get := func(string) (beads.Bead, error) { return bead, nil }
+
+	msg, refused := bdPassthroughClaimRefusal(get, cityDir, cfg, []string{"update", "demo-1", "--claim"})
+	if !refused || !strings.Contains(msg, "names this session") {
+		t.Errorf("passthrough claim by a collapsed pool session = (%q, %t), want the exclusion refusal", msg, refused)
 	}
-	if msg, refused := bdClaimExcludedRefusal(bead, "pool-runtime", nil, false); !refused || !strings.Contains(msg, "cannot be checked") {
-		t.Fatalf("an unreadable session bead was not refused: %q", msg)
+
+	graph := &claimGraphStub{bead: bead}
+	var stdout, stderr bytes.Buffer
+	if code := doBdByIDClaim(graph, cityDir, "demo-1", "olivia-pool", false, "graph", &stdout, &stderr); code != 1 || graph.claimed {
+		t.Errorf("by-id claim by a collapsed pool session = %d, claimed %t, want a refusal: %s", code, graph.claimed, stderr.String())
 	}
-	// A session that serves no collapsed identity, and that the exclusion does
-	// not name, is not refused.
-	if msg, refused := bdClaimExcludedRefusal(bead, "pool-runtime", &session.Info{Alias: "pool-runtime"}, true); refused {
-		t.Fatalf("a session the exclusion does not name was refused: %s", msg)
+	if !strings.Contains(stderr.String(), "names this session") {
+		t.Errorf("by-id refusal = %q, want the exclusion refusal", stderr.String())
+	}
+}
+
+// TestBdClaimExclusionReadsTheSessionOnlyWhenNeeded: a bead that excludes
+// nobody is claimed without opening the session store, so a down store does not
+// block it. A bead with an exclusion reads the session from the caller's city,
+// and is refused when that read fails.
+func TestBdClaimExclusionReadsTheSessionOnlyWhenNeeded(t *testing.T) {
+	clearGCEnv(t)
+	t.Setenv("BEADS_ACTOR", "gc-wisp-reviewer")
+	t.Setenv("GC_SESSION_ID", "gc-wisp-reviewer")
+	var opened []string
+	prev := hookCityStoreOpener
+	hookCityStoreOpener = func(cityPath string, _ *config.City) (beads.Store, error) {
+		opened = append(opened, cityPath)
+		return nil, errors.New("session store down")
+	}
+	t.Cleanup(func() { hookCityStoreOpener = prev })
+	cityPath, cfg := t.TempDir(), &config.City{}
+	claim := []string{"update", "demo-1", "--claim"}
+
+	free := beads.Bead{ID: "demo-1"}
+	if msg, refused := bdPassthroughClaimRefusal(func(string) (beads.Bead, error) { return free, nil }, cityPath, cfg, claim); refused {
+		t.Errorf("a claim of a bead with no exclusion was refused: %s", msg)
+	}
+	graph := &claimGraphStub{bead: free}
+	var stdout, stderr bytes.Buffer
+	doBdByIDClaim(graph, cityPath, "demo-1", "gc-wisp-reviewer", false, "graph", &stdout, &stderr)
+	if !graph.claimed {
+		t.Errorf("a by-id claim of a bead with no exclusion was refused: %s", stderr.String())
+	}
+	if len(opened) != 0 {
+		t.Fatalf("the session store was opened for a bead with no exclusion: %q", opened)
+	}
+
+	excluding := beads.Bead{ID: "demo-1", Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "someone-else"}}
+	msg, refused := bdPassthroughClaimRefusal(func(string) (beads.Bead, error) { return excluding, nil }, cityPath, cfg, claim)
+	if !refused || !strings.Contains(msg, "cannot be checked") {
+		t.Errorf("an unreadable session bead was not refused: %q", msg)
+	}
+	if len(opened) != 1 || opened[0] != cityPath {
+		t.Errorf("session store opened for %q, want the caller's city %q", opened, cityPath)
 	}
 }

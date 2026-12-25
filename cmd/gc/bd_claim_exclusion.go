@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"slices"
@@ -41,7 +40,7 @@ import (
 // false: the caller then refuses the claim, because an exclusion naming the
 // identity the session may serve cannot be checked. A confirmed-absent session
 // reports collapsed true with no extra identity, as the hook's fence does.
-func bdClaimExclusionIdentities(actor string, session *session.Info, collapsed bool) ([]string, bool) {
+func bdClaimExclusionIdentities(cfg *config.City, actor string, session *session.Info, collapsed bool) ([]string, bool) {
 	if !collapsed {
 		return nil, false
 	}
@@ -51,25 +50,25 @@ func bdClaimExclusionIdentities(actor string, session *session.Info, collapsed b
 		os.Getenv("GC_SESSION_NAME"),
 		os.Getenv("GC_ALIAS"),
 		os.Getenv("GC_AGENT"),
-		hookClaimCollapsedIdentity(bdClaimExclusionAgent(session), session, os.Getenv("GC_ALIAS")),
+		hookClaimCollapsedIdentity(bdClaimExclusionAgent(cfg, session), session, os.Getenv("GC_ALIAS")),
 	}, true
 }
 
-// bdClaimExclusionAgent is the template agent a collapsed pool session serves,
-// read from its session bead the same way the hook reads it (GC_TEMPLATE).
-// nil when the session carries no template, in which case
+// bdClaimExclusionAgent is the configured agent of the session bead's template,
+// whose pool shape decides whether the session can have collapsed. nil when the
+// session carries no template or the agent is not configured, in which case
 // hookClaimCollapsedIdentity reports no collapsed identity.
-func bdClaimExclusionAgent(info *session.Info) *config.Agent {
+func bdClaimExclusionAgent(cfg *config.City, info *session.Info) *config.Agent {
 	if info == nil || strings.TrimSpace(info.Template) == "" {
 		return nil
 	}
-	return &config.Agent{Name: info.Template, MinActiveSessions: 1, MaxActiveSessions: 1}
+	return config.FindAgent(cfg, info.Template)
 }
 
 // bdClaimExcludedRefusal returns the refusal for claiming bead as actor when
 // its gc.exclude_claimants names any of this session's identities.
-func bdClaimExcludedRefusal(bead beads.Bead, actor string, session *session.Info, collapsed bool) (string, bool) {
-	identities, ok := bdClaimExclusionIdentities(actor, session, collapsed)
+func bdClaimExcludedRefusal(cfg *config.City, bead beads.Bead, actor string, session *session.Info, collapsed bool) (string, bool) {
+	identities, ok := bdClaimExclusionIdentities(cfg, actor, session, collapsed)
 	if !ok {
 		return fmt.Sprintf("gc bd: refusing to claim %s: its %s cannot be checked: the session bead could not be read, so the identity this session serves is unknown\n",
 			bead.ID, beadmeta.ExcludeClaimantsMetadataKey), true
@@ -79,6 +78,17 @@ func bdClaimExcludedRefusal(bead beads.Bead, actor string, session *session.Info
 	}
 	return fmt.Sprintf("gc bd: refusing to claim %s: its %s (%s) names this session; an excluded claimant cannot take it\n",
 		bead.ID, beadmeta.ExcludeClaimantsMetadataKey, bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey]), true
+}
+
+// bdClaimExclusionRefusal is the check both claim arms make on a bead they
+// read. A bead that excludes nobody is allowed without reading the session, so
+// a slow or down session store blocks only the claims that need it.
+func bdClaimExclusionRefusal(cityPath string, cfg *config.City, bead beads.Bead, actor string) (string, bool) {
+	if len(beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])) == 0 {
+		return "", false
+	}
+	info, readable := bdClaimExclusionSession(cityPath, cfg)
+	return bdClaimExcludedRefusal(cfg, bead, actor, info, readable)
 }
 
 // bdClaimUnreadableRefusal returns the refusal for claiming id when reading
@@ -188,7 +198,7 @@ func bdPassthroughClaimActor(args []string) string {
 // when any excludes this session, when any cannot be read, or when the claim
 // itself cannot be checked (bdPassthroughClaim). A bead get reports absent is
 // left to bd, which reports it.
-func bdPassthroughClaimRefusal(get func(id string) (beads.Bead, error), args []string) (string, bool) {
+func bdPassthroughClaimRefusal(get func(id string) (beads.Bead, error), cityPath string, cfg *config.City, args []string) (string, bool) {
 	if flag, selects := bdPassthroughClaimStoreFlag(args); selects {
 		return fmt.Sprintf("gc bd: refusing to claim: %s selects the store the claim runs against, so %s cannot be checked from the store gc resolved; drop the flag or claim from that store's directory\n",
 			flag, beadmeta.ExcludeClaimantsMetadataKey), true
@@ -206,7 +216,6 @@ func bdPassthroughClaimRefusal(get func(id string) (beads.Bead, error), args []s
 			strings.Join(ids, ", "), beadmeta.ExcludeClaimantsMetadataKey), true
 	}
 	actor := bdPassthroughClaimActor(args)
-	session, collapsed := bdClaimExclusionSession()
 	for _, id := range ids {
 		bead, err := get(id)
 		if msg, refused := bdClaimUnreadableRefusal(id, err); refused {
@@ -215,7 +224,7 @@ func bdPassthroughClaimRefusal(get func(id string) (beads.Bead, error), args []s
 		if err != nil {
 			continue
 		}
-		if msg, refused := bdClaimExcludedRefusal(bead, actor, session, collapsed); refused {
+		if msg, refused := bdClaimExclusionRefusal(cityPath, cfg, bead, actor); refused {
 			return msg, true
 		}
 	}
@@ -230,8 +239,13 @@ var bdClaimStoreFlags = []string{"--city", "--rig", "-C", "--directory", "--db",
 
 // bdPassthroughClaimStoreFlag reports whether args carries a flag that selects
 // the store the claim runs against. A flag before the verb counts: bd sees it.
+// The values of other flags are skipped, so a note of "--" does not end the
+// scan before a later store flag.
 func bdPassthroughClaimStoreFlag(args []string) (string, bool) {
-	for _, arg := range args {
+	values := bdflags.GlobalValueFlags()
+	maps.Copy(values, bdflags.ValueFlags("update"))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			break
 		}
@@ -240,6 +254,9 @@ func bdPassthroughClaimStoreFlag(args []string) (string, bool) {
 			if name == flag {
 				return flag, true
 			}
+		}
+		if !strings.Contains(arg, "=") && values[arg] {
+			i++
 		}
 	}
 	return "", false
@@ -250,18 +267,12 @@ func bdPassthroughClaimStoreFlag(args []string) (string, bool) {
 // the session bead cannot be read, which refuses the claim. A runtime with no
 // session id, or whose session bead is confirmed absent, reports ok with a nil
 // session: it serves no collapsed identity.
-func bdClaimExclusionSession() (*session.Info, bool) {
+// cityPath and cfg are the caller's, so the read follows `gc bd --city` rather
+// than finding the city again from the environment.
+func bdClaimExclusionSession(cityPath string, cfg *config.City) (*session.Info, bool) {
 	id := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
 	if id == "" {
 		return nil, true
-	}
-	cityPath, err := resolveCityPathOnly()
-	if err != nil {
-		return nil, false
-	}
-	cfg, err := loadCityConfig(cityPath, io.Discard)
-	if err != nil {
-		return nil, false
 	}
 	front, err := newHookCity(cityPath, cfg).sessionFront()
 	if err != nil {
