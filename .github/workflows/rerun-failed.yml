@@ -1,0 +1,101 @@
+name: rerun-failed
+
+# A PR comment of exactly /rerun-failed reruns the failed jobs of the PR's present head, once for each run
+# (gc-snsf.481). It is for a lost or stopped runner: the seat App has no Actions write, so this uses the
+# workflow's own token instead of widening the App. issue_comment runs this file from the default branch,
+# so a PR cannot change it. It checks out nothing.
+on:
+  issue_comment: # zizmor: ignore[dangerous-triggers] no checkout, and the script checks who asks
+    types: [created]
+
+# actions: rerun failed jobs. pull-requests: read the PR head and answer on the PR. Nothing else.
+permissions:
+  actions: write
+  pull-requests: write
+
+jobs:
+  rerun:
+    name: rerun failed jobs
+    if: github.event.issue.pull_request && github.event.comment.body == '/rerun-failed'
+    # One at a time for each PR, so two comments cannot both rerun the same run.
+    concurrency:
+      group: rerun-failed-${{ github.event.issue.number || github.run_id }}
+      cancel-in-progress: false
+    # A public repository: standard runners are free, and our own pool is not for it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const APPS = ['hotxair-gascity[bot]', 'hotxair-pi[bot]'];
+            const FAILED = ['failure', 'timed_out', 'cancelled'];
+            const { issue, comment } = context.payload;
+            const { owner, repo } = context.repo;
+            const full = `${owner}/${repo}`;
+            // The job's `if` ignores case; this does not.
+            if (!issue.pull_request || comment.body !== '/rerun-failed') return;
+
+            const { login, type } = comment.user;
+            let allowed = type === 'Bot' && APPS.includes(login);
+            if (type === 'User') {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: login });
+                allowed = ['admin', 'write'].includes(data.permission);
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            // No answer to a stranger.
+            if (!allowed) return core.info(`${login} may not ask for a rerun.`);
+
+            const say = (body) => github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body });
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: issue.number });
+            if (pr.state !== 'open') return say('Not rerun: the PR is not open.');
+            if (pr.head.repo?.full_name !== full) return say('Not rerun: the head of this PR is in a fork.');
+            const sha = pr.head.sha;
+
+            const all = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: sha, per_page: 100 });
+            const runs = all.filter((run) => ['pull_request', 'push'].includes(run.event) && run.head_sha === sha
+              && run.head_branch === pr.head.ref && run.head_repository?.full_name === full);
+            // Only the newest run of a workflow and event: rerunning a replaced one could cancel its successor.
+            const newest = new Map();
+            for (const run of runs.sort((a, b) => a.id - b.id)) newest.set(`${run.workflow_id} ${run.event}`, run);
+
+            const code = (text) => '`' + String(text).replaceAll('`', "'") + '`';
+            const started = [];
+            const skipped = [];
+            for (const run of newest.values()) {
+              if (run.status === 'completed' && !FAILED.includes(run.conclusion)) continue;
+              const name = `[${code(run.name)}](${run.html_url}) (${run.event})`;
+              if (runs.some((other) => other.workflow_id === run.workflow_id && other.status !== 'completed')) {
+                skipped.push(`- ${name}: still running. Ask again when it has ended.`);
+                continue;
+              }
+              // Attempt 1 holds the first failure, whatever came after it.
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt,
+                { owner, repo, run_id: run.id, attempt_number: 1, per_page: 100 });
+              const first = jobs.filter((job) => FAILED.includes(job.conclusion)).map((job) => {
+                const step = job.steps?.find((s) => FAILED.includes(s.conclusion));
+                return `  - first failure: [${code(job.name)}](${job.html_url}) ${job.conclusion}`
+                  + (step ? ` at step ${code(step.name)}` : ', no failed step');
+              });
+              if (run.run_attempt > 1) {
+                skipped.push([`- ${name}: this is attempt ${run.run_attempt}, and a run is rerun once. A second failure is a real one, or a flake that needs its own ticket.`, ...first].join('\n'));
+                continue;
+              }
+              try {
+                await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
+                started.push([`- ${name}`, ...first].join('\n'));
+              } catch (error) {
+                skipped.push([`- ${name}: GitHub refused the rerun: ${code(error.message)}`, ...first].join('\n'));
+                core.setFailed(`rerun of run ${run.id} failed: ${error.message}`);
+              }
+            }
+
+            const out = [`Answer to \`/rerun-failed\` for head ${sha.slice(0, 9)}.`];
+            if (started.length) out.push('', 'Started the failed jobs (and the jobs that need them):', ...started,
+              '', 'The first failure stands: a green rerun does not explain it.');
+            if (skipped.length) out.push('', 'Not rerun:', ...skipped);
+            if (!started.length && !skipped.length) out.push('', 'Nothing to rerun: no newest run of this head has failed.');
+            await say(out.join('\n'));
