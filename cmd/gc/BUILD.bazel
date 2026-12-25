@@ -1036,6 +1036,7 @@ go_library(
         "@com_github_steveyegge_beads//journalops",
         "@in_gopkg_yaml_v3//:yaml_v3",
         "@org_golang_x_mod//semver",
+        "@org_golang_x_sync//singleflight",
         "@org_golang_x_term//:term",
     ] + select({
         "@rules_go//go/platform:aix": [
@@ -3082,6 +3083,7 @@ go_test(
         "@io_opentelemetry_go_otel_sdk_metric//metricdata",
         "@net_pgregory_rapid//:rapid",
         "@org_golang_x_mod//semver",
+        "@org_golang_x_sync//singleflight",
     ] + select({
         "@rules_go//go/platform:aix": [
             "//internal/fsyncprobe",
