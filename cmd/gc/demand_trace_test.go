@@ -210,7 +210,7 @@ func sortedReadKeys[V any](m map[demandReadKey]V) []string {
 // TestDemandReadTrace_RecordsEveryLegOpTierRows is the demand pass's read
 // budget: the EXACT set of store reads one rebuild issues, each with its read
 // point, store label, operation, tier, row count and own duration. An extra
-// read (a second live Ready per store group) or a dropped one fails it.
+// read (a second Ready per store) or a dropped one fails it.
 //
 // The city leg is a plain store. The rig leg is a primed CachingStore over a
 // backing whose reads advance the clock, so its cached reads are in-memory
@@ -271,9 +271,8 @@ func TestDemandReadTrace_RecordsEveryLegOpTierRows(t *testing.T) {
 		{demandReadPointAssigned, rig, "ready", demandReadTierLive}:                 {2, advanceReady},
 		{demandReadPointUnassignedRouted, city, "list_open", demandReadTierLive}:    {0, -1},
 		{demandReadPointUnassignedRouted, rig, "list_open", demandReadTierLive}:     {2, advanceListOpenLive},
-		{demandReadPointDemand, city, "ready", demandReadTierCached}:                {0, -1},
-		{demandReadPointDemand, rig, "ready", demandReadTierCached}:                 {2, -1},
-		{demandReadPointDemand, rig, "ready", demandReadTierLive}:                   {2, advanceReady},
+		// No read at the demand point: no repair wrote, so it counts from the
+		// ready lists the assigned point read.
 	}
 	if got, exp := sortedReadKeys(reads), sortedReadKeys(wants); strings.Join(got, "\n") != strings.Join(exp, "\n") {
 		t.Fatalf("store_read set:\n got %v\nwant %v", got, exp)
@@ -506,7 +505,7 @@ func TestDemandReadTrace_FingerprintLabelsTheLegCanonically(t *testing.T) {
 		routedStepIn(t, binding.Store, "routed graph step")
 		tracer, cycle := demandTraceCycle(t, cr.cityPath, clk)
 
-		cr.readyDemandSnapshotFingerprint(cycle)
+		cr.readyDemandSnapshotFingerprint(cycle, &passReadyReads{})
 
 		records := demandTraceRecords(t, cr.cityPath, tracer, cycle)["demand_snapshot.store_read"]
 		if len(records) != 1 {
@@ -539,9 +538,9 @@ func TestDemandReadTrace_FingerprintLabelsTheLegCanonically(t *testing.T) {
 			},
 			stderr: io.Discard,
 		}
-		before := cr.readyDemandSnapshotFingerprint(nil)
+		before := cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{})
 		tracer, cycle := demandTraceCycle(t, cityPath, nil)
-		if traced := cr.readyDemandSnapshotFingerprint(cycle); traced != before {
+		if traced := cr.readyDemandSnapshotFingerprint(cycle, &passReadyReads{}); traced != before {
 			t.Fatalf("tracing changed the fingerprint: %q -> %q", before, traced)
 		}
 		records := demandTraceRecords(t, cityPath, tracer, cycle)["demand_snapshot.store_read"]
@@ -580,7 +579,7 @@ func TestDemandSubPhaseTrace_SecondPoolComputeExcludesTheBuild(t *testing.T) {
 		},
 		stderr: io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		clk.Advance(advanceCreate)
 		return DesiredStateResult{ScaleCheckCounts: map[string]int{"worker": 2}}
 	}

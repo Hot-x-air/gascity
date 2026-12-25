@@ -278,4 +278,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.3
+replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.4

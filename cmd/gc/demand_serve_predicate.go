@@ -360,9 +360,9 @@ func routeHasSlotSuffixShape(routedTo string) bool {
 // Idempotent by construction: it writes only when the collapse differs from what
 // is persisted, so steady state performs no writes. Same error discipline as its
 // sibling — a write failure is logged and skipped, never blocking reconciliation.
-func collapseSlotSuffixedRoutedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) {
+func collapseSlotSuffixedRoutedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) (wrote bool) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return false
 	}
 	for i, wb := range workBeads {
 		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
@@ -377,8 +377,10 @@ func collapseSlotSuffixedRoutedWork(cfg *config.City, workBeads []beads.Bead, wo
 			continue
 		}
 		opts := beads.UpdateOpts{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: collapsed}}
+		wrote = true
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "collapseSlotSuffixedRoutedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return wrote
 }
