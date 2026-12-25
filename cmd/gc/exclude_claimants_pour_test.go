@@ -12,7 +12,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/dispatch"
-	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sling"
 )
@@ -22,7 +21,7 @@ import (
 // step and on an attempt the retry control pours later, while another seat of
 // the same pool still gets both.
 func TestHookClaimRefusesPouredStepsToAnExcludedSession(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
+	enableFormulaV2ForOneShotTest(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "reviewed.toml"), []byte(`formula = "reviewed"
 version = 2

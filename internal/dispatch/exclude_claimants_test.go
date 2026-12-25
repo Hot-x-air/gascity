@@ -10,7 +10,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
-	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/molecule"
 )
 
@@ -56,7 +55,6 @@ on_exhausted = "hard_fail"
 // pourExcluded pours excludeLoopFormula with author excluded.
 func pourExcluded(t *testing.T) (*beads.MemStore, string) {
 	t.Helper()
-	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "exclude-loop.toml"), []byte(excludeLoopFormula), 0o644); err != nil {
 		t.Fatal(err)
@@ -70,7 +68,7 @@ func pourExcluded(t *testing.T) (*beads.MemStore, string) {
 }
 
 // requireMembersExclude checks every bead of the workflow but its root and
-// returns them by step ref.
+// returns them by step ref, without the formula name some refs start with.
 func requireMembersExclude(t *testing.T, store beads.Store, rootID, want string) map[string]beads.Bead {
 	t.Helper()
 	members, err := store.List(beads.ListQuery{Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID}, IncludeClosed: true})
@@ -82,7 +80,7 @@ func requireMembersExclude(t *testing.T, store beads.Store, rootID, want string)
 		if member.ID == rootID {
 			continue
 		}
-		ref := member.Metadata[beadmeta.StepRefMetadataKey]
+		ref := strings.TrimPrefix(member.Metadata[beadmeta.StepRefMetadataKey], "exclude-loop.")
 		byRef[ref] = member
 		if got := member.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != want {
 			t.Errorf("%s (%s) %s = %q, want %q", ref, member.ID, beadmeta.ExcludeClaimantsMetadataKey, got, want)
@@ -118,13 +116,13 @@ func TestRetryAttemptsCarryExcludedClaimants(t *testing.T) {
 	failed := map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"}
 	for _, attempt := range []string{"1", "2"} {
 		steps := requireMembersExclude(t, store, rootID, "author")
-		closeWith(t, store, mustRef(t, steps, "exclude-loop.review.attempt."+attempt).ID, failed)
-		control := mustGet(t, store, mustRef(t, steps, "exclude-loop.review").ID)
+		closeWith(t, store, mustRef(t, steps, "review.attempt."+attempt).ID, failed)
+		control := mustGet(t, store, mustRef(t, steps, "review").ID)
 		if _, err := ProcessControl(beadstest.Graph(store), control, ProcessOptions{Work: beadstest.Work(store)}); err != nil {
 			t.Fatalf("ProcessControl(retry after attempt %s): %v", attempt, err)
 		}
 	}
-	mustRef(t, requireMembersExclude(t, store, rootID, "author"), "exclude-loop.review.attempt.3")
+	mustRef(t, requireMembersExclude(t, store, rootID, "author"), "review.attempt.3")
 }
 
 // Iteration 2 is attached to the loop control: its scope bead, its children and
@@ -133,32 +131,31 @@ func TestRetryAttemptsCarryExcludedClaimants(t *testing.T) {
 func TestRalphIterationsCarryExcludedClaimants(t *testing.T) {
 	store, rootID := pourExcluded(t)
 	steps := requireMembersExclude(t, store, rootID, "author")
-	mustRef(t, steps, "exclude-loop.loop.iteration.1")
-	mustRef(t, steps, "exclude-loop.loop.iteration.1.write")
+	mustRef(t, steps, "loop.iteration.1")
+	mustRef(t, steps, "loop.iteration.1.write")
 	for ref, bead := range steps {
-		if strings.HasPrefix(ref, "exclude-loop.loop.iteration.1") {
+		if strings.HasPrefix(ref, "loop.iteration.1") {
 			closeWith(t, store, bead.ID, map[string]string{"gc.outcome": "fail"})
 		}
 	}
-	control := mustGet(t, store, mustRef(t, steps, "exclude-loop.loop").ID)
+	control := mustGet(t, store, mustRef(t, steps, "loop").ID)
 	if _, err := ProcessControl(beadstest.Graph(store), control, ProcessOptions{Work: beadstest.Work(store)}); err != nil {
 		t.Fatalf("ProcessControl(ralph): %v", err)
 	}
 
 	steps = requireMembersExclude(t, store, rootID, "author")
-	mustRef(t, steps, "exclude-loop.loop.iteration.2")
-	mustRef(t, steps, "exclude-loop.loop.iteration.2.write")
-	closeWith(t, store, mustRef(t, steps, "exclude-loop.loop.iteration.2.proof.attempt.1").ID,
+	mustRef(t, steps, "loop.iteration.2")
+	mustRef(t, steps, "loop.iteration.2.write")
+	closeWith(t, store, mustRef(t, steps, "loop.iteration.2.proof.attempt.1").ID,
 		map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
-	nested := mustGet(t, store, mustRef(t, steps, "exclude-loop.loop.iteration.2.proof").ID)
+	nested := mustGet(t, store, mustRef(t, steps, "loop.iteration.2.proof").ID)
 	if _, err := ProcessControl(beadstest.Graph(store), nested, ProcessOptions{Work: beadstest.Work(store)}); err != nil {
 		t.Fatalf("ProcessControl(nested retry): %v", err)
 	}
-	mustRef(t, requireMembersExclude(t, store, rootID, "author"), "exclude-loop.loop.iteration.2.proof.attempt.2")
+	mustRef(t, requireMembersExclude(t, store, rootID, "author"), "loop.iteration.2.proof.attempt.2")
 }
 
 func TestFanoutFragmentsCarryTheControlsExcludedClaimants(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "expansion-review.toml"), []byte(`formula = "expansion-review"
 type = "expansion"
@@ -212,7 +209,6 @@ title = "Review {reviewer}"
 // Item 2 of a shared drain is poured only after item 1 closes, long after the
 // control was. Its own member names another identity, which joins the list.
 func TestDrainItemsCarryTheControlsAndTheirMembersExcludedClaimants(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
 	writeDrainItemFormula(t, dir)
 	store, drain := seedDrainWorkflow(t)
