@@ -169,3 +169,39 @@ func TestProviderOwnedLifecycleLeavesASuspendedCityCold(t *testing.T) {
 		t.Fatalf("health visits %v in a suspended city, want nothing", roots)
 	}
 }
+
+// An exec order's script may still hold the rig list from before a suspend. Its
+// late `gc bd` call on a suspended proxied scope is refused; a session's or an
+// operator's is not.
+func TestOrderRunBdRefusalLeavesASuspendedProxiedRigCold(t *testing.T) {
+	city, rig, _ := providerOwnedHealthFixture(t, "suspended_on_start = true\n")
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(city, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxied := true
+	old := suspendedScopePair
+	t.Cleanup(func() { suspendedScopePair = old })
+	suspendedScopePair = func(string) (bool, bool) { return proxied, false }
+
+	for _, tc := range []struct {
+		name     string
+		orderRun string
+		root     string
+		proxied  bool
+		want     bool
+	}{
+		{name: "order run, suspended rig", orderRun: "outcome", root: rig, proxied: true, want: true},
+		{name: "session or operator", root: rig, proxied: true},
+		{name: "order run, running city", orderRun: "outcome", root: city, proxied: true},
+		{name: "order run, store with no proxy", orderRun: "outcome", root: rig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(orders.ExecOutcomeFileEnv, tc.orderRun)
+			proxied = tc.proxied
+			if msg, refused := orderRunBdRefusal(city, cfg, tc.root); refused != tc.want {
+				t.Fatalf("refused = %v (%q), want %v", refused, msg, tc.want)
+			}
+		})
+	}
+}
