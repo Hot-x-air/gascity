@@ -9,6 +9,46 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
+// listPastCache reads a Live leg past the cache so a row the cache holds does
+// not answer with its own stale copy (refreshCachedBeads keeps a
+// recently-written row for a few seconds, hiding another process's repair). A
+// non-Live leg takes the store's normal path and keeps the cached census. A
+// SessionStore embeds Store, so it is passed straight through — no handle
+// unwrap or SessionStore literal is needed here.
+func listPastCache(store beads.SessionStore, query beads.ListQuery) ([]beads.Bead, error) {
+	var (
+		rows []beads.Bead
+		err  error
+	)
+	if query.Live {
+		rows, err = beads.ListPastCache(store, query)
+	} else {
+		rows, err = store.List(query)
+	}
+	// A partial result still carries its surviving rows; keep them beside err.
+	// ListPastCache reads both tiers; keep only this leg's tier.
+	switch query.TierMode {
+	case beads.TierBoth:
+		return rows, err
+	case beads.TierWisps:
+		kept := make([]beads.Bead, 0, len(rows))
+		for _, b := range rows {
+			if b.Ephemeral || b.NoHistory {
+				kept = append(kept, b)
+			}
+		}
+		return kept, err
+	default: // TierIssues
+		kept := make([]beads.Bead, 0, len(rows))
+		for _, b := range rows {
+			if !b.Ephemeral {
+				kept = append(kept, b)
+			}
+		}
+		return kept, err
+	}
+}
+
 // ListAllSessionBeads returns every session bead from the store using a
 // type+label union so canonical session beads that have lost their
 // gc:session label (after a crash, partial write, or schema migration)
@@ -21,9 +61,14 @@ import (
 //     beads without reading every typed session row a second time
 //
 // The label leg runs first, so a bead whose empty type is repaired between the
-// two reads is seen by one of them. When the type leg did not answer in full (a
-// refused type, a partial result), the label leg is read again without Untyped,
-// because only it can then supply the typed rows.
+// two reads is seen by one of them. A Live leg is read past any cache
+// (listPastCache): a cache answers a Live listing of a row it holds with its
+// own copy for a few seconds after a write through it, and that copy can hide
+// the repair. When a leg did not answer in full (a refused type, a partial
+// result, or an untyped label read that failed outright), the label leg is read
+// again without Untyped, because only it can then supply the typed rows. An
+// untyped read that fails with no row left would otherwise be a hard error and
+// discard the type leg's rows, which the wider label read kept.
 //
 // Results are unioned, deduped by bead ID, and filtered through
 // IsSessionBeadOrRepairable so the returned slice is exactly the set of
@@ -53,18 +98,19 @@ func ListAllSessionBeads(store beads.SessionStore, base beads.ListQuery) ([]bead
 	// base.Limit into each leg independently could return up to 2× the
 	// requested rows or drop the correct top-N when the union spans
 	// both legs.
+
 	byLabelQuery := base
 	byLabelQuery.Type = ""
 	byLabelQuery.Label = LabelSession
 	byLabelQuery.Limit = 0
 	byLabelQuery.Untyped = true
-	byLabel, labelErr := store.List(byLabelQuery)
+	byLabel, labelErr := listPastCache(store, byLabelQuery)
 
 	byTypeQuery := base
 	byTypeQuery.Type = BeadType
 	byTypeQuery.Label = ""
 	byTypeQuery.Limit = 0
-	byType, typeErr := store.List(byTypeQuery)
+	byType, typeErr := listPastCache(store, byTypeQuery)
 	typeLegIncomplete := typeErr != nil
 	if beads.IsIssueTypeRefused(typeErr) {
 		// A store whose type registry does not define the session type holds
@@ -77,9 +123,13 @@ func ListAllSessionBeads(store beads.SessionStore, base beads.ListQuery) ([]bead
 		return nil, fmt.Errorf("listing session beads by type: %w", typeErr)
 	}
 
-	if typeLegIncomplete {
+	// The untyped label read keeps nothing on a store with no damaged bead, so
+	// a tier that fails there comes back as a hard error rather than a partial
+	// result. Read the label leg again without the filter, which is how it
+	// answered before and what still leaves rows after the failure.
+	if typeLegIncomplete || labelErr != nil && !beads.IsPartialResult(labelErr) {
 		byLabelQuery.Untyped = false
-		byLabel, labelErr = store.List(byLabelQuery)
+		byLabel, labelErr = listPastCache(store, byLabelQuery)
 	}
 	if labelErr != nil && !beads.IsPartialResult(labelErr) {
 		return nil, fmt.Errorf("listing session beads by label: %w", labelErr)
@@ -217,10 +267,10 @@ func (s *Store) ListAll(opts ListAllOptions) ([]Info, error) {
 // because the breaker cluster (the session_circuit_* keys) is deliberately NOT
 // on Info (a separate concern from lifecycle-decision facts); the reconciler is
 // the one consumer that needs both, read once per tick from the same bead. A
-// per-id Store.CircuitState Get would break the pinned 0-Get tick budget, and a
-// parallel map[id]CircuitState would break the row-lockstep the dedup pass needs
-// (a retired row must carry its circuit with it), so the row carries both. This
-// mirrors the ListedSession{Info, Response} precedent.
+// per-id Store.CircuitState Get would break the pinned 0-Get tick budget, and
+// a parallel map[id]CircuitState would break the row-lockstep the dedup pass
+// needs (a retired row must carry its circuit with it), so the row carries both.
+// This mirrors the ListedSession{Info, Response} precedent.
 type ReconcileSession struct {
 	Info    Info
 	Circuit CircuitState

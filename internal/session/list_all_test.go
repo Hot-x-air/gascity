@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -520,6 +521,26 @@ func (s *repairingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	return rows, err
 }
 
+// tierFailingStore fails one tier of a label read, the way a bd-backed store
+// does when its ephemeral query times out. The untyped label read returns a
+// partial-result error with no surviving rows on a store with no damaged
+// bead; the union keeps the type leg's rows and surfaces it.
+type tierFailingStore struct {
+	beads.Store
+	fail error
+}
+
+func (s *tierFailingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err != nil || !q.Untyped {
+		return rows, err
+	}
+	// A partial-result error with no surviving rows is the untyped label read's
+	// failure mode on a store with no damaged bead; it carries the fail reason
+	// but no rows, so the union keeps the type leg's rows and surfaces it.
+	return rows, &beads.PartialResultError{Op: "bd query", Err: s.fail}
+}
+
 // TestListAllSessionBeads_LabelLegReadsOnlyUntypedRows: the label leg asks for
 // the untyped rows alone, since the type leg supplies the typed ones
 // (gc-snsf.252), and a bead repaired between the two reads is still listed.
@@ -547,5 +568,61 @@ func TestListAllSessionBeads_LabelLegReadsOnlyUntypedRows(t *testing.T) {
 	}
 	if len(store.queries) != 2 || !store.queries[0].Untyped || store.queries[1].Type != BeadType {
 		t.Fatalf("queries = %+v, want an untyped label leg, then the type leg", store.queries)
+	}
+}
+
+// TestListAllSessionBeads_FailedUntypedLabelReadKeepsTheTypeRows: a tier of the
+// untyped label read fails and, with no damaged bead, leaves no row, so the
+// store returns a partial-result error with no rows. The union keeps the type
+// leg's rows and surfaces the partial result, as it did before the label leg
+// asked only for untyped rows.
+func TestListAllSessionBeads_FailedUntypedLabelReadKeepsTheTypeRows(t *testing.T) {
+	inner := beads.NewMemStore()
+	typed, err := inner.Create(beads.Bead{Title: "typed", Type: BeadType, Labels: []string{LabelSession}})
+	if err != nil {
+		t.Fatalf("create typed: %v", err)
+	}
+	store := &tierFailingStore{Store: inner, fail: errors.New("bd query: timed out")}
+
+	got, err := ListAllSessionBeads(beadstest.Sessions(store), beads.ListQuery{})
+	if !beads.IsPartialResult(err) {
+		t.Fatalf("ListAllSessionBeads = %v, want a partial result carrying the type leg's rows", err)
+	}
+	if len(got) != 1 || got[0].ID != typed.ID {
+		t.Fatalf("got %+v, want the typed session bead", got)
+	}
+}
+
+// TestListAllSessionBeads_LiveListingSeesARepairPastTheCache: this process wrote
+// the session through the cache, and another process repaired its empty type.
+// For a few seconds the cache answers a Live listing of that row with its own
+// copy, which the untyped label read no longer returns and the type read drops.
+// The union lists past the cache, so the repaired session is still listed.
+func TestListAllSessionBeads_LiveListingSeesARepairPastTheCache(t *testing.T) {
+	backing := beads.NewMemStore()
+	frozen := time.Now()
+	cache := beads.NewCachingStoreForTest(backing, nil, beads.WithClock(func() time.Time { return frozen }))
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	damaged, err := cache.Create(beads.Bead{Title: "damaged", Type: BeadType, Labels: []string{LabelSession}})
+	if err != nil {
+		t.Fatalf("create through the cache: %v", err)
+	}
+	empty := ""
+	if err := cache.Update(damaged.ID, beads.UpdateOpts{Type: &empty}); err != nil {
+		t.Fatalf("clear type through the cache: %v", err)
+	}
+	repaired := BeadType
+	if err := backing.Update(damaged.ID, beads.UpdateOpts{Type: &repaired}); err != nil {
+		t.Fatalf("repair type around the cache: %v", err)
+	}
+
+	got, err := ListAllSessionBeads(beadstest.Sessions(cache), beads.ListQuery{Live: true})
+	if err != nil {
+		t.Fatalf("ListAllSessionBeads: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != damaged.ID || got[0].Type != BeadType {
+		t.Fatalf("got %+v, want the repaired session bead", got)
 	}
 }
