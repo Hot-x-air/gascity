@@ -68,6 +68,9 @@ if [ "${1:-}" = "--rig" ]; then scope="rig:$2"; shift 2; fi
 case " ${FAKE_NOT_BD_SCOPES:-} " in
   *" $scope "*) printf 'gc bd: only supported for bd-backed beads providers (resolved "file" for %%s)\n' "$scope" >&2; exit 1 ;;
 esac
+case " ${FAKE_SUSPENDED_SCOPES:-} " in
+  *" $scope "*) printf 'gc bd: %%s is suspended; not running bd on it from an order run, which would restart its bd proxy and Dolt\n' "$scope" >&2; exit 1 ;;
+esac
 case " ${FAKE_UNREACHABLE_SCOPES:-} " in
   *" $scope "*) printf 'fake gc: %%s unreachable%%s\n' "$scope" "${FAKE_FAILURE_DETAIL:+ $FAKE_FAILURE_DETAIL}" >&2; exit 1 ;;
 esac
@@ -975,6 +978,35 @@ func TestBackupOrderSkipsNonBdStoresQuietly(t *testing.T) {
 	outcome, ok := readBackupOutcome(t, outcomeFile)
 	if !ok || outcome.Outcome != "skipped" || outcome.Scopes[0].Reason != "not a bd bead store" {
 		t.Fatalf("outcome = %+v (declared %v), want skipped with not a bd bead store", outcome, ok)
+	}
+}
+
+func TestBackupOrderSkipsASuspendedRigRefusalWithoutFailing(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+	outcomeFile := filepath.Join(t.TempDir(), "outcome.json")
+
+	out := mustRunBackupOrder(t, binDir, cityPath,
+		"FAKE_RIG_LIST_JSON={\"rigs\":[{\"name\":\"api\",\"hq\":false}]}",
+		"FAKE_SUSPENDED_SCOPES=rig:api",
+		"FAKE_SCOPE_DBS=city=prod rig:api=apidb",
+		"GC_ORDER_OUTCOME_FILE="+outcomeFile)
+	if strings.Contains(gc.log(t), "mail send") {
+		t.Fatalf("a suspended rig must not escalate:\n%s\n%s", out, gc.log(t))
+	}
+	outcome, ok := readBackupOutcome(t, outcomeFile)
+	if !ok {
+		t.Fatalf("backup did not declare an outcome:\n%s", out)
+	}
+	found := false
+	for _, scope := range outcome.Scopes {
+		if scope.Scope == "rig:api" && scope.Reason == "suspended" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("outcome = %+v, want rig:api skipped as suspended\n%s", outcome, out)
 	}
 }
 
