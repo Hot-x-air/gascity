@@ -4,8 +4,9 @@
 // city, gets no bd call from gc at all — no cache scan, no order sweep, no
 // health ping, no maintenance order — and its bd-owned proxy and Dolt child are
 // stopped on suspend, the same `bd dolt stop` gc stop runs last. Measured
-// through a BD_BIN shim that records every fork with the scope it targeted,
-// over a window long enough for every periodic backstop to come round.
+// through a bd shim, both BD_BIN and first on PATH, that records every fork
+// with the scope it targeted, over a window long enough for every periodic
+// backstop to come round.
 package acceptance_test
 
 import (
@@ -83,7 +84,7 @@ const minLiveCityCalls = 3
 // stops the scope's bd pair.
 const suspendDrainWait = 3 * time.Minute
 
-// scopeRecordingBD is a BD_BIN shim that records, per fork, the scope it
+// scopeRecordingBD is a bd shim that records, per fork, the scope it
 // targets (BEADS_DIR and the working directory), its argv, when it ran and
 // the processes that called it, then execs the real bd.
 type scopeRecordingBD struct {
@@ -210,6 +211,10 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	bdPath, doltPath := requireProxiedTooling(t)
 	env, wrappedBD := proxiedEnvWithBD(t, bdPath, doltPath)
 	shim := newScopeRecordingBD(t, wrappedBD)
+	// On PATH too: `gc bd` on a rig with its own backend runs the bd on PATH,
+	// not BD_BIN, and a shim it bypasses shows only the controller's `dolt
+	// stop` of the pair that call restarted.
+	env = env.With("PATH", filepath.Dir(shim.path)+string(os.PathListSeparator)+env.Get("PATH"))
 	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path))
 	// The orders the rows run, and the controller's, call bare `gc` through
 	// PATH: unless that gc is the binary under test, they never start or run
@@ -255,6 +260,12 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	}
 	shim.reset(t)
 	start := time.Now()
+	// An order run that listed the rigs before the suspend calls the rig's
+	// store late. gc must refuse it: bd would restart the retired pair.
+	lateOrder := city.Env.Clone().With("GC_ORDER_OUTCOME_FILE", filepath.Join(helpers.TempDir(t), "outcome"))
+	if out, err := helpers.RunGC(lateOrder, city.Dir, "bd", "--rig", rigName, "list", "--json"); err == nil || !strings.Contains(out, "is suspended") {
+		t.Fatalf("an order run's late gc bd on the suspended rig: err = %v, want a refusal\n%s", err, out)
+	}
 	// Every city-level order once, so no order's cadence can hide a
 	// visit to the suspended rig behind the window.
 	ran := runEveryCityOrder(t, city)
