@@ -66,6 +66,10 @@
   },
   "redirects": [
     {
+      "source": "/design/gc-snsf-55-close-proof-at-store",
+      "destination": "/reference/internal/index"
+    },
+    {
       "source": "/concepts/primitives",
       "destination": "/getting-started/how-gas-city-works"
     },
@@ -259,8 +263,7 @@
             "group": "Internal",
             "pages": [
               "reference/internal/index",
-              "reference/internal/beads-topology",
-              "design/gc-snsf-55-close-proof-at-store"
+              "reference/internal/beads-topology"
             ]
           }
         ]

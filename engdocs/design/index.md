@@ -35,6 +35,7 @@ lives in the [Architecture](../architecture/index.md) section.
 | `external-messaging-fabric` | Implemented | Provider-neutral external conversation bindings, delivery context, and group sessions |
 | `external-messaging-shared-threads` | Implemented | Transcript-backed shared-thread model with membership replay and speaker-only group routing |
 | `worker-conformance` | Proposed | Canonical WorkerCore/WorkerInference contract, transcript-first conformance, and migration toward `internal/worker` |
+| `gc-snsf-55-close-proof-at-store` | Implemented | Warn-only merged-PR check on shipped closes that already carry a `pr_url` (fork PR #8, on `main`) |
 | `two-minute-ci-blacksmith` | Proposed | Planner-driven Blacksmith CI architecture targeting two-minute required PR feedback |
 | `bazel-remote-repo-contents-cache` | Proposed | Bazel 9 remote repo contents cache on rbe-west through a gated main-push writer (lane analysis about halved); Skycache rejected (no OSS backend, unverifiable entries) |
 | `runtime-provider-packs` | Proposed | Runtime providers as pack-shipped executables speaking a versioned protocol (RPP); agent-provider specs as pack TOML; cloudflare-first PoC |
