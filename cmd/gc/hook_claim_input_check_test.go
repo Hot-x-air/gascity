@@ -10,6 +10,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // retireScanStep is a routed, claimable mol-do-work step under rootID.
@@ -241,5 +242,195 @@ func TestDoHookClaimLostRaceIsNotNoWork(t *testing.T) {
 	result, stderr := runInputCheckClaim(t, ops)
 	if result.Action != "work" || result.BeadID != next.ID {
 		t.Fatalf("result = %+v, want %s claimed (stderr=%q)", result, next.ID, stderr)
+	}
+}
+
+// TestDoHookClaimClaimsWhenItsChecksRunOutOfReadTime is review finding F1 of PR
+// 74: with most of the read budget spent and both checks of the candidate
+// hanging, the checks end early enough for the claim to start. They used to run
+// up to the read deadline, past which the claim they were made for was refused.
+func TestDoHookClaimClaimsWhenItsChecksRunOutOfReadTime(t *testing.T) {
+	for _, tier := range []string{"routed", "assigned"} {
+		t.Run(tier, func(t *testing.T) {
+			scaleHookClaimBudgets(t)
+			store := newInputBatchCountingStore()
+			_, step := seedInputBatchWorkflow(t, store, "self")
+			if tier == "assigned" {
+				step.Assignee = slowStoreClaimOptions.Assignee
+			}
+			var retired []string
+			ops := slowStoreClaimOps(t, store, []beads.Bead{step}, map[string]bool{"*": true}, &retired)
+			ops.WorkflowStore = func(ctx context.Context, _ string, _ []string, _, _ string) beads.Store {
+				return hangingWorkflowStore{Store: store, ctx: ctx}
+			}
+			var budget time.Duration
+			ops.Claim = func(ctx context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+				deadline, _ := ctx.Deadline()
+				budget = time.Until(deadline)
+				return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil
+			}
+			ops.InvokedAt = time.Now().Add(-hookClaimReadBudget * 6 / 10)
+
+			result, stderr := runInputCheckClaim(t, ops)
+			if result.Action != "work" || result.BeadID != step.ID {
+				t.Fatalf("result = %+v, want %s claimed unchecked (stderr=%q)", result, step.ID, stderr)
+			}
+			if !strings.Contains(stderr, "checking input convoy for") || !strings.Contains(stderr, "workflow stop check unavailable") {
+				t.Fatalf("stderr = %q, want both checks reported as cut off", stderr)
+			}
+			if budget < hookClaimWriteCap-100*time.Millisecond {
+				t.Fatalf("claim write budget = %s, want the whole %s cap", budget, hookClaimWriteCap)
+			}
+			if answered := time.Since(ops.InvokedAt); answered >= hookClaimAnswerBudget() {
+				t.Fatalf("answered after %s, want under %s", answered, hookClaimAnswerBudget())
+			}
+		})
+	}
+}
+
+// TestDoHookClaimHeldStepAtTheReadDeadline is review finding F2 of PR 74. A
+// held step whose retirement ends past the read deadline is not served on what
+// little time is left: the answer is deadline. One whose check hangs is served
+// only after an ownership readback that had time to run, so a stale row of a
+// step another seat now owns is refused.
+func TestDoHookClaimHeldStepAtTheReadDeadline(t *testing.T) {
+	setup := func(t *testing.T, shape string, slow map[string]bool) (hookClaimOps, *time.Duration) {
+		scaleHookClaimBudgets(t)
+		store := newInputBatchCountingStore()
+		_, held := seedInputBatchWorkflow(t, store, shape)
+		held.Status, held.Assignee = "in_progress", slowStoreClaimOptions.Assignee
+		var retired []string
+		ops := slowStoreClaimOps(t, store, []beads.Bead{held}, slow, &retired)
+		var readTime time.Duration
+		ops.ReadWorkMeta = func(ctx context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+			deadline, _ := ctx.Deadline()
+			readTime = time.Until(deadline)
+			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "another-seat"}, ctx.Err()
+		}
+		ops.InvokedAt = time.Now().Add(-hookClaimReadBudget * 6 / 10)
+		return ops, &readTime
+	}
+
+	t.Run("retirement crosses it", func(t *testing.T) {
+		ops, readTime := setup(t, "closed", nil)
+		ops.RetireWorkflow = func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		result, stderr := runInputCheckClaim(t, ops)
+		if result.Action != "drain" || result.Reason != hookClaimReasonDeadline || *readTime != 0 {
+			t.Fatalf("result = %+v, readback time %s, want deadline and no readback (stderr=%q)", result, *readTime, stderr)
+		}
+	})
+	t.Run("check hangs", func(t *testing.T) {
+		ops, readTime := setup(t, "self", map[string]bool{"*": true})
+		result, stderr := runInputCheckClaim(t, ops)
+		if result.Action == "work" || !strings.Contains(stderr, "refusing to re-serve") {
+			t.Fatalf("result = %+v, want the step of another seat refused (stderr=%q)", result, stderr)
+		}
+		if *readTime < hookClaimWriteCap-100*time.Millisecond {
+			t.Fatalf("ownership readback time = %s, want the whole %s cap", *readTime, hookClaimWriteCap)
+		}
+	})
+}
+
+// lateWorkflowStore answers its reads only as ctx ends, and closes as bd does:
+// the metadata first, then the status, with ctx able to end between the two.
+type lateWorkflowStore struct {
+	*beads.MemStore
+	ctx context.Context
+}
+
+func (s lateWorkflowStore) Get(id string) (beads.Bead, error) {
+	<-s.ctx.Done()
+	return s.MemStore.Get(id)
+}
+
+func (s lateWorkflowStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	for _, id := range ids {
+		if err := s.Update(id, beads.UpdateOpts{Metadata: metadata}); err != nil {
+			return 0, err
+		}
+	}
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.MemStore.CloseAll(ids, metadata)
+}
+
+// TestDoHookClaimClosesAStoppedStepWhole is review finding F3 of PR 74: the
+// stopped root is read just as the check's read time ends, and the step is
+// still closed whole, not left open with an outcome on it.
+func TestDoHookClaimClosesAStoppedStepWhole(t *testing.T) {
+	scaleHookClaimBudgets(t)
+	store := newInputBatchCountingStore()
+	root, step := seedInputBatchWorkflow(t, store, "self")
+	if err := store.Close(root.ID); err != nil {
+		t.Fatalf("close root: %v", err)
+	}
+	var retired []string
+	ops := slowStoreClaimOps(t, store, []beads.Bead{step}, nil, &retired)
+	ops.InputVerdict = func(context.Context, string, []string, beads.Bead, []string, workflowInputAbsenceProver) (workflowInputVerdict, error) {
+		return workflowInputVerdict{}, nil
+	}
+	ops.WorkflowStore = func(ctx context.Context, _ string, _ []string, _, _ string) beads.Store {
+		return lateWorkflowStore{MemStore: store.MemStore, ctx: ctx}
+	}
+	ops.InvokedAt = time.Now().Add(-hookClaimReadBudget * 6 / 10)
+
+	result, stderr := runInputCheckClaim(t, ops)
+	if result.Action != "drain" || result.Reason != hookClaimReasonNoWork {
+		t.Fatalf("result = %+v, want no work once the step is closed (stderr=%q)", result, stderr)
+	}
+	got, err := store.MemStore.Get(step.ID)
+	if err != nil {
+		t.Fatalf("get step: %v", err)
+	}
+	if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+		t.Fatalf("step = %s with outcome %q, want closed as skipped (stderr=%q)", got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], stderr)
+	}
+}
+
+// TestDoHookClaimTimesEveryAnswerAfterTheDrainProbe is review finding F4 of PR
+// 74: the answers that do not come from a claim or an idle store carry
+// timings_ms too.
+func TestDoHookClaimTimesEveryAnswerAfterTheDrainProbe(t *testing.T) {
+	recordAs := func(res hookStartedResult) hookRecordWorkStartedFunc {
+		return func(string, hookStartedFence, hookStartedKey, string) (hookStartedResult, error) { return res, nil }
+	}
+	pending := func(ops *hookClaimOps) {
+		ops.DrainPending = func(string) (bool, error) { return true, nil }
+	}
+	for _, tc := range []struct {
+		name, output string
+		record       hookStartedResult
+		change       func(*hookClaimOps)
+		reason       string
+	}{
+		{"drain pending", startedRoutedWork, hookStartedRecorded, pending, hookClaimReasonDrainPending},
+		{"closed session", startedRoutedWork, hookStartedClosed, nil, hookClaimReasonStaleSession},
+		{"stale session", startedRoutedWork, hookStartedStale, nil, hookClaimReasonStaleSession},
+		{"claim being released", startedRoutedWork, hookStartedReleasing, nil, hookClaimReasonNoWork},
+		{"ack not provable", "[]", hookStartedRecorded, func(ops *hookClaimOps) {
+			ops.ReadWorkStarted = func(string) (string, error) { return "", errors.New("store busy") }
+		}, hookClaimReasonNoWork},
+		{"started claim held", "[]", hookStartedRecorded, func(ops *hookClaimOps) {
+			ops.ReadWorkStarted = func(string) (string, error) {
+				return session.EncodeWorkStarted(session.WorkStarted{}.With(session.WorkStartedEntry{Bead: "g-1"})), nil
+			}
+		}, hookClaimWorkReasonStartedClaimHeld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := (&startedLog{}).ops(tc.output, nil, recordAs(tc.record))
+			if tc.change != nil {
+				tc.change(&ops)
+			}
+			var stdout, stderr bytes.Buffer
+			doHookClaim("query", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, &stdout, &stderr)
+			result := hookClaimResultOf(t, &stdout, &stderr)
+			if result.Reason != tc.reason || result.TimingsMS == nil {
+				t.Fatalf("result = %+v, want %s with timings_ms (stderr=%q)", result, tc.reason, stderr.String())
+			}
+		})
 	}
 }

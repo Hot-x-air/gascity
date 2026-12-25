@@ -716,9 +716,16 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the claim", *opts, *ops, stdout, stderr)}
 	}
 
-	if result, bead, ok := hookClaimExistingAssignment(candidates, *opts, func(held beads.Bead) bool {
+	result, bead, held := hookClaimExistingAssignment(candidates, *opts, func(held beads.Bead) bool {
 		return hookRetireDoneWorkflow(held, *opts, *ops, dir, stderr)
-	}); ok {
+	})
+	// A retirement there is a write of up to the whole cap and may have crossed
+	// the deadline. A held step served after that has too little time left for
+	// its ownership readback, and a failed readback serves it unverified.
+	if ops.readDeadlinePassed() {
+		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the claim", *opts, *ops, stdout, stderr)}
+	}
+	if held {
 		// Adoption mints no CAS, so until now it minted its receipt on the word
 		// of the work query alone — and a stale caching-store row survives long
 		// enough to re-serve a bead the dispatcher already gave to a fresher
@@ -1137,13 +1144,26 @@ func (ops *hookClaimOps) answerBoundContext(limit time.Duration) (context.Contex
 }
 
 // claimReadContext bounds a read a tier makes about one candidate before it
-// claims it: at most limit, and never past the invocation's read deadline, so
-// the write that follows still has its whole cap.
+// claims it: at most limit, and it ends hookClaimCheckReserve before the
+// invocation's read deadline. A check that is cut off fails open, and the
+// claim it was made for can then still start: past the deadline it would be
+// refused, and the seat would leave the work it found, time after time.
 func (ops *hookClaimOps) claimReadContext(limit time.Duration) (context.Context, context.CancelFunc) {
 	if left, bounded := ops.readTimeLeft(); bounded {
-		limit = max(0, min(limit, left))
+		limit = max(0, min(limit, left-hookClaimCheckReserve()))
 	}
 	return context.WithTimeout(context.Background(), limit)
+}
+
+// hookClaimCheckReserveMax is the most hookClaimCheckReserve keeps. A bd child
+// killed when its context ends returns inside it (hookClaimAbandonGrace).
+const hookClaimCheckReserveMax = 3 * time.Second
+
+// hookClaimCheckReserve is the end of the read budget that the checks of a
+// candidate leave to the start of its claim: 3 s, or three tenths of a read
+// budget under 10 s. A claim that gets to its checks later than that skips them.
+func hookClaimCheckReserve() time.Duration {
+	return min(hookClaimCheckReserveMax, hookClaimReadBudget*3/10)
 }
 
 // readBeforeDeadline runs read and waits for it until the invocation's read
@@ -1596,7 +1616,8 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if hookClaimStoppedBeforeClaim(candidate, opts.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
-		// The two checks above are reads and may have used up the read budget.
+		// The two checks above end before the read deadline, but closing a
+		// settled or stopped workflow is a write and may have crossed it.
 		if refused, ok := refuseHookClaimStart(candidate.ID, opts, ops, stdout, stderr); ok {
 			return refused
 		}
@@ -1792,6 +1813,10 @@ func hookClaimWorkflowLinked(candidate beads.Bead) bool {
 // probe makes: one store hiccup must not idle every seat, and the claim CAS
 // that follows runs against the same store. A failed close still withholds the
 // bead; it stays visible to the next poll, which re-runs this gate.
+//
+// ctx bounds the ancestry read only. The close is two writes (the outcome, then
+// the status), so it runs in a write context of its own: cut off between the
+// two by a read's deadline, the step would stay open with an outcome on it.
 func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
 	if !hookClaimWorkflowLinked(candidate) || ops.WorkflowStore == nil {
 		return false
@@ -1810,7 +1835,9 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 	if stop.Canceled {
 		reason = fmt.Sprintf("workflow root %s was canceled before this step started", stop.RootID)
 	}
-	if _, err := store.CloseAll([]string{candidate.ID}, map[string]string{
+	writeCtx, cancel := ops.claimWriteContext()
+	defer cancel()
+	if _, err := ops.WorkflowStore(writeCtx, dir, opts.Env, candidate.ID, actor).CloseAll([]string{candidate.ID}, map[string]string{
 		beadmeta.OutcomeMetadataKey: stop.Outcome(),
 		"close_reason":              reason,
 	}); err != nil {
@@ -1834,8 +1861,8 @@ func hookClaimStoppedAdoption(bead beads.Bead, canonicalAssignee string, opts ho
 }
 
 // hookClaimStoppedBeforeClaim runs the stop gate over a candidate about to be
-// claimed. It is a read of the workflow's ancestry, so it spends read time and
-// never the claim write's.
+// claimed. It reads the workflow's ancestry on read time, never on the claim
+// write's; closing a stopped candidate is a write of its own.
 func hookClaimStoppedBeforeClaim(candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
 	defer ops.timings.add(hookClaimTimeInputCheck, time.Now())
 	ctx, cancel := ops.claimReadContext(hookClaimWriteCap)
@@ -2114,7 +2141,7 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		if minted {
 			unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, fmt.Sprintf("refusing to hand %s to a closed session; giving it back", bead.ID), bead, opts, ops, dir, started, stderr)
 		}
-		return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
+		return writeHookClaimDrainTimed(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), ops.answerTimings(), stdout, stderr)
 	case hookStartedStale:
 		// As for a closed row: no turn of another incarnation runs the claim.
 		// A generation-only mismatch passes the pre-claim identity fence, so
@@ -2125,7 +2152,7 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		} else {
 			fmt.Fprintf(stderr, "gc hook --claim: %s\n", cause) //nolint:errcheck
 		}
-		return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
+		return writeHookClaimDrainTimed(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), ops.answerTimings(), stdout, stderr)
 	}
 	if stamped && hookClaimLifecycleCandidate(durable, opts) {
 		ops.EmitExecutionStepStarted(durable, dir, opts.Env, opts.Assignee)
@@ -2252,6 +2279,7 @@ func refuseHookClaimBeingReleased(bead beads.Bead, opts hookClaimOptions, ops ho
 			Command:       hookClaimCommandName,
 			Action:        "drain",
 			Reason:        hookClaimReasonNoWork,
+			TimingsMS:     ops.answerTimings(),
 		}); err != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: writing JSON: %v\n", err) //nolint:errcheck
 			return 1
@@ -2482,7 +2510,7 @@ func writeHookClaimDrainPending(label, sessionID string, opts hookClaimOptions, 
 		"%s: drain pending for this session; run: gc runtime drain-ack %s — then exit%s\n",
 		label, sessionID, operatorHint)
 
-	return writeHookClaimDrain(label, hookClaimReasonDrainPending, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
+	return writeHookClaimDrainTimed(label, hookClaimReasonDrainPending, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), ops.answerTimings(), stdout, stderr)
 }
 
 // fenceHookDrainAck is the hook's drain-ack fence (OD9, PHASE1-2 §6.5), run
@@ -2520,6 +2548,7 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 			// continuation-group protocol keys off these two fields.
 			RootBeadID:        strings.TrimSpace(held.Metadata[beadmeta.RootBeadIDMetadataKey]),
 			ContinuationGroup: strings.TrimSpace(held.Metadata[beadmeta.ContinuationGroupMetadataKey]),
+			TimingsMS:         ops.answerTimings(),
 		}
 		if err := writeHookClaimResultLine(result, opts.JSON, stdout); err != nil {
 			fmt.Fprintf(stderr, "%s: writing result for %s: %v\n", label, held.ID, err) //nolint:errcheck
@@ -2528,7 +2557,7 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 		return 0, true
 	case err != nil:
 		fmt.Fprintf(stderr, "%s: drain not acknowledged: cannot prove this session holds no started claim: %v\n", label, err) //nolint:errcheck
-		return writeHookClaimDrain(label, reason, opts.JSON, false, nil, stdout, stderr), true
+		return writeHookClaimDrainTimed(label, reason, opts.JSON, false, nil, ops.answerTimings(), stdout, stderr), true
 	}
 	return 0, false
 }
@@ -2594,7 +2623,7 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 // acknowledges drain and exits cleanly rather than seeing a bare exit 1 and
 // retrying the refusal forever.
 func writeHookClaimStaleSessionDrain(opts hookCommandOptions, stdout, stderr io.Writer) int {
-	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
+	return writeHookClaimDrain(hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
 }
 
 // drainAckFn returns the injected drain-ack, or the runtime one.
@@ -2606,7 +2635,7 @@ func (opts hookCommandOptions) drainAckFn() hookDrainAckFunc {
 }
 
 func writeHookClaimSuspensionDrain(reason string, opts hookCommandOptions, stdout, stderr io.Writer) int {
-	return writeHookClaimDrain(hookClaimLabel, reason, opts.JSON, opts.DrainAck, opts.drainAckFn(), stdout, stderr)
+	return writeHookClaimDrain(reason, opts.JSON, opts.DrainAck, opts.drainAckFn(), stdout, stderr)
 }
 
 // writeHookClaimMissingSessionRegistrationDrain emits the terminal result for a
@@ -2617,7 +2646,7 @@ func writeHookClaimSuspensionDrain(reason string, opts hookCommandOptions, stdou
 // distinct reason so a wrapper or dashboard can tell "never registered" apart
 // from "registered, then went stale."
 func writeHookClaimMissingSessionRegistrationDrain(opts hookCommandOptions, stdout, stderr io.Writer) int {
-	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonMissingSessionRegistration, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
+	return writeHookClaimDrain(hookClaimReasonMissingSessionRegistration, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
 }
 
 // writeHookClaimDrain writes the single structured drain result shared by every
@@ -2628,16 +2657,18 @@ func writeHookClaimMissingSessionRegistrationDrain(opts hookCommandOptions, stdo
 // acknowledged, else 1 — so a non-drain-ack caller still reports action=drain
 // (a completed drain) rather than a bare failure.
 //
+// It is for the refusals before the claim's first read. Every later answer
+// says where its time went (writeHookClaimDrainTimed).
+func writeHookClaimDrain(reason string, jsonOut, drainAck bool, drainAckFn hookDrainAckFunc, stdout, stderr io.Writer) int {
+	return writeHookClaimDrainTimed(hookClaimLabel, reason, jsonOut, drainAck, drainAckFn, nil, stdout, stderr)
+}
+
+// writeHookClaimDrainTimed is writeHookClaimDrain with timings_ms.
+//
 // label names the door that answered ("gc hook --claim" or "gc hook"). Every
 // caller but the drain-pending fence is claim-only, but that fence is reachable
 // through the DISCOVERY door too, and a hardcoded prefix would report the wrong
 // command to the operator reading the pane.
-func writeHookClaimDrain(label, reason string, jsonOut, drainAck bool, drainAckFn hookDrainAckFunc, stdout, stderr io.Writer) int {
-	return writeHookClaimDrainTimed(label, reason, jsonOut, drainAck, drainAckFn, nil, stdout, stderr)
-}
-
-// writeHookClaimDrainTimed is writeHookClaimDrain for a claim that got as far
-// as its reads, with where the time went.
 func writeHookClaimDrainTimed(label, reason string, jsonOut, drainAck bool, drainAckFn hookDrainAckFunc, timings *hookClaimTimings, stdout, stderr io.Writer) int {
 	result := hookClaimJSONResult{
 		SchemaVersion: "1",
