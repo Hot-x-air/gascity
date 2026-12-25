@@ -1,0 +1,15 @@
+[pack]
+name = "timing-gate"
+schema = 2
+
+[imports]
+[imports.bd]
+source = "https://github.com/gastownhall/gascity/tree/main/examples/bd"
+version = "sha:e38ce9cc55d15fa351199c042f0d07aba1a347af"
+[imports.core]
+source = "https://github.com/gastownhall/gascity/tree/main/internal/bootstrap/packs/core"
+version = "sha:e38ce9cc55d15fa351199c042f0d07aba1a347af"
+[imports.gc]
+source = "https://github.com/gastownhall/gascity-packs/tree/main/gascity"
+version = "sha:5bf643ca55bd20f080994cc31414ee4596015a0c"
+

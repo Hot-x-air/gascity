@@ -146,6 +146,7 @@ func (h *metadataIndexHarness) run(script string, fault *metadataIndexFault) (st
 		fmt.Sprintf("GC_DOLT_PORT=%d", h.port),
 		"GC_DOLT_USER=root",
 		"GC_DOLT_PASSWORD=",
+		"GC_TIMING_GATE_PASSED=1", // a scratch server, never a live store
 		"REAL_DOLT="+h.dolt,
 		"DOLT_BIN="+h.double,
 	)
@@ -227,6 +228,16 @@ var (
 
 func TestMetadataLookupIndexMigrationOnScratchDolt(t *testing.T) {
 	newDB := newMetadataIndexHarness(t)
+
+	// The indexes failed the timing gate: without its pass nothing runs.
+	t.Run("refuses without a passed timing gate", func(t *testing.T) {
+		cmd := exec.Command("bash", filepath.Join(repoRootForLint(t), "schemas", "metadata-lookup-index", "migrate.sh"))
+		cmd.Env = append(os.Environ(), "GC_TIMING_GATE_PASSED=", "GC_DOLT_PORT=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "failed the timing gate") {
+			t.Fatalf("migrate without the gate: err=%v, want the refusal\n%s", err, out)
+		}
+	})
 
 	// P20-1: a commit refused because another writer's issues row landed
 	// after the indexes were created, then the advised rerun once that row

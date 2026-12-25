@@ -6,6 +6,12 @@
 # JSON-parses every row of both tables (about 2 s each on a 33,000-row wisps
 # table); with them the planner seeks the index.
 #
+# WARNING: these four indexes FAILED the timing gate (../timing-gate) and were
+# taken out of the live store on 25 Dec 2026: the lookup got faster and every
+# claim got slower. Do not add them again on hq or cty unless the gate passes.
+# This script refuses to run unless GC_TIMING_GATE_PASSED=1 says that it did
+# (README.md in this folder).
+#
 # Runs online against the live sql-server: CREATE INDEX is ordinary DDL, so no
 # Dolt restart or config change is needed. Idempotent: an index already in
 # place is checked, not recreated, and every index is checked against the
@@ -28,6 +34,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/common.sh"
+
+if [ "${GC_TIMING_GATE_PASSED:-}" != 1 ]; then
+    die "these indexes failed the timing gate on 25 Dec 2026 (ready check 454 ms without, 5954 ms with them); nothing changed. Run ../timing-gate/gate.sh for this version, then set GC_TIMING_GATE_PASSED=1"
+fi
 
 resolve_connection
 ensure_connection
