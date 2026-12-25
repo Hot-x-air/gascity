@@ -16,10 +16,17 @@ on:
   # needs no new commit: close and reopen it.
   pull_request:
   # A feat/ or fix/ branch that has no PR yet, or whose PR has a conflict
-  # (GitHub starts no pull_request run then).
+  # (GitHub starts no pull_request run then). Such a branch with an open PR
+  # and no conflict gets both runs.
   push:
     branches: ["feat/**", "fix/**"]
   workflow_dispatch:
+
+# A newer PR run cancels that PR's older one, so outdated heads do not hold
+# runners. Push and hand-started runs each get their own group (the run id).
+concurrency:
+  group: fork-verify-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
