@@ -125,7 +125,7 @@ func TestCompletionReconcileInputsNarrowToTheInfraStoreOnTheRuntimePlane(t *test
 		eventProv:     events.NewFake(),
 	}
 
-	ep, runtimeFan := cs.completionReconcileInputs(runtimePlane)
+	ep, runtimeFan, _ := cs.completionReconcileInputs(runtimePlane)
 	if ep == nil {
 		t.Fatal("no event provider; the fixture cannot express the invariant")
 	}
@@ -134,7 +134,7 @@ func TestCompletionReconcileInputsNarrowToTheInfraStoreOnTheRuntimePlane(t *test
 	}
 	// Control: the convergence lane keeps every store, so "one leg" above is a
 	// narrowing and not a fan that collapsed for some other reason.
-	_, reconcileFan := cs.completionReconcileInputs(reconcilePlane)
+	_, reconcileFan, _ := cs.completionReconcileInputs(reconcilePlane)
 	if len(reconcileFan) <= len(runtimeFan) {
 		t.Fatalf("the convergence lane fans out to %d store(s) and the runtime plane to %d; the planes are not distinguishable",
 			len(reconcileFan), len(runtimeFan))

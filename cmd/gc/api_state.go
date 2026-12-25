@@ -926,7 +926,7 @@ func (cs *controllerState) startBeadEventWatcher(ctx context.Context) {
 // and is retained for tests and for a future diagnostic path that wants the
 // whole corpus converged now rather than in chunks.
 func (cs *controllerState) reconcileExecutionCompletions() {
-	ep, graphStores := cs.completionReconcileInputs(reconcilePlane)
+	ep, graphStores, _ := cs.completionReconcileInputs(reconcilePlane)
 	if ep == nil {
 		return
 	}
@@ -946,7 +946,7 @@ func (cs *controllerState) reconcileExecutionCompletionsDelta(ctx context.Contex
 	if len(rootIDs) == 0 {
 		return executionevent.NamedRootsResult{}
 	}
-	ep, graphStores := cs.completionReconcileInputs(runtimePlane)
+	ep, graphStores, _ := cs.completionReconcileInputs(runtimePlane)
 	if ep == nil {
 		return executionevent.NamedRootsResult{}
 	}
@@ -981,15 +981,10 @@ func (cs *controllerState) reconcileExecutionCompletionsDelta(ctx context.Contex
 // runtime-plane intent that cannot HAND a caller a ledger leg. It is expressed
 // here rather than in Plan() because that is the S4 relevance-descriptor surface
 // this slice was told not to grow.
-func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.Provider, []beads.GraphStore) {
-	ep, graphStores, _ := cs.namedCompletionReconcileInputs(plane)
-	return ep, graphStores
-}
-
-// namedCompletionReconcileInputs is completionReconcileInputs with the name of
-// each store, position by position: the completions sweep keeps its window of
-// changed steps under that name across restarts.
-func (cs *controllerState) namedCompletionReconcileInputs(plane storePlane) (events.Provider, []beads.GraphStore, []string) {
+//
+// The third result names each store, position by position: the completions
+// sweep keeps its window of changed steps under that name across restarts.
+func (cs *controllerState) completionReconcileInputs(plane storePlane) (events.Provider, []beads.GraphStore, []string) {
 	ep := cs.EventProvider()
 	if ep == nil {
 		return nil, nil, nil

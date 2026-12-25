@@ -438,6 +438,16 @@ func TestCompletionBackstopClearsStampWhenStampedRootReopens(t *testing.T) {
 		}
 		assertNotStamped(t, backing, rootID, "the startup sweep left a STALE stamp on a reopened root")
 	})
+
+	t.Run("a reopened stamped root with unreadable steps is unstamped", func(t *testing.T) {
+		backing, journal, rootID := seedReopenedStampedRoot(t)
+		store := &sweepCountingGraphStore{Store: backing, stepErr: errors.New("store busy")}
+		r := (&CompletionBackstop{}).Pass(journal, []beads.GraphStore{{Store: store}}, "execution-reconcile")
+		if r.RootsVisited != 1 || !r.WindowsMoved {
+			t.Fatalf("sweep = %+v, want the reopened root visited and the window moved", r)
+		}
+		assertNotStamped(t, backing, rootID, "the window moved past a reopened root that kept its stamp")
+	})
 }
 
 // TestCompletionBackstopDoesNotStampLiveRoots: an open root can still grow and

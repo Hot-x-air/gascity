@@ -1298,7 +1298,9 @@ func reconcileRoots(ctx context.Context, recorder events.Recorder, graphStore be
 func clearUnreadStamps(graphStore beads.GraphStore, chunk []beads.Bead, unread []string) bool {
 	cleared := true
 	for _, root := range chunk {
-		if _, found := slices.BinarySearch(unread, root.ID); !found || !stampedConverged(root) {
+		// Any stamp, not only a closed root's: a reopened root that keeps its
+		// stamp is skipped once it closes again with no further step change.
+		if _, found := slices.BinarySearch(unread, root.ID); !found || strings.TrimSpace(root.Metadata[beadmeta.CompletionFactsConvergedMetadataKey]) == "" {
 			continue
 		}
 		if err := graphStore.SetMetadata(root.ID, beadmeta.CompletionFactsConvergedMetadataKey, ""); err != nil {

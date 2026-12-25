@@ -493,7 +493,7 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 		// touched until it resumes.
 		return executionevent.CompletionBackstopResult{}
 	}
-	ep, graphStores, storeNames := cr.cs.namedCompletionReconcileInputs(reconcilePlane)
+	ep, graphStores, storeNames := cr.cs.completionReconcileInputs(reconcilePlane)
 	if ep == nil {
 		return executionevent.CompletionBackstopResult{}
 	}
