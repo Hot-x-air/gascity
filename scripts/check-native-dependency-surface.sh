@@ -78,17 +78,22 @@ counts="$(printf '%s\n' "$modules" | awk '
 	/^github.com\/aws\/aws-sdk-go-v2( |\/)/ {aws++}
 	/^github.com\/Azure\/azure-sdk-for-go( |\/)/ {azure++}
 	/^github.com\/dolthub\// {dolthub++}
-	/^github.com\/steveyegge\/beads / {beads++}
 	/^google\.golang\.org\/api / {googleapi++}
 	END {
-		printf "aws=%d azure=%d dolthub=%d beads=%d googleapi=%d\n",
-			aws, azure, dolthub, beads, googleapi
+		printf "aws=%d azure=%d dolthub=%d googleapi=%d\n",
+			aws, azure, dolthub, googleapi
 	}
 ')"
 eval "$counts"
 
-if [ "${beads:-0}" -ne 1 ]; then
-	echo "native dependency guard: expected exactly one github.com/steveyegge/beads module, got ${beads:-0}" >&2
+# Every beads module go.sum names, whoever publishes it. Exactly one is allowed:
+# upstream steveyegge/beads, or its go.mod replacement at the pinned version.
+beads_fork="github.com/Hot-x-air/beads v1.4.3"
+beads_modules="$(awk 'NF >= 3 && $1 ~ /^github\.com\/[^\/]+\/beads(\/v[0-9]+)?$/ {
+	if ($1 == "github.com/steveyegge/beads") { print $1 } else { sub(/\/go\.mod$/, "", $2); print $1 " " $2 }
+}' go.sum | sort -u | paste -sd, -)"
+if [ "$beads_modules" != "github.com/steveyegge/beads" ] && [ "$beads_modules" != "$beads_fork" ]; then
+	echo "native dependency guard: expected exactly one beads module (github.com/steveyegge/beads, or its replacement $beads_fork), got: ${beads_modules:-none}" >&2
 	exit 1
 fi
 if [ "${aws:-0}" -gt "$max_aws_modules" ]; then
