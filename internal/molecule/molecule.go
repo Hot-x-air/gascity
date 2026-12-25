@@ -67,6 +67,12 @@ type Options struct {
 	// the work.
 	RootMetadata map[string]string
 
+	// ExcludeClaimants is merged into gc.exclude_claimants on every created
+	// bead except a graph workflow root, atomically with its creation. The
+	// claim check reads the bead it claims, so a step poured without its work
+	// bead's list could go to the very session that list names.
+	ExcludeClaimants []string
+
 	nativeStepTopologyPrepared bool
 	stampAttachRootID          bool
 }
@@ -114,6 +120,10 @@ type FragmentOptions struct {
 	// PriorityOverride forces every created bead to use the given priority.
 	// When nil, the existing workflow root's priority is inherited.
 	PriorityOverride *int
+
+	// ExcludeClaimants is merged into gc.exclude_claimants on every created
+	// bead, as Options.ExcludeClaimants is.
+	ExcludeClaimants []string
 
 	nativeStepTopologyPrepared bool
 }
@@ -244,6 +254,11 @@ type AttachOptions struct {
 	// Callers should always use IdempotencyKey together with ExpectedEpoch
 	// to ensure crash-recovery correctness.
 	ExpectedEpoch int
+
+	// ExcludeClaimants is merged into gc.exclude_claimants on every sub-DAG
+	// bead, next to the attach bead's own list, which Attach always carries
+	// over.
+	ExcludeClaimants []string
 }
 
 // ErrEpochConflict is returned when AttachOptions.ExpectedEpoch does not match
@@ -279,7 +294,8 @@ type AttachResult struct {
 // or workflow step can call it to expand a bead into a sub-workflow at runtime.
 //
 // NOTE: Attach mutates the input recipe's Steps metadata in-place, stamping
-// gc.root_bead_id, gc.root_store_ref, and gc.idempotency_key onto steps.
+// gc.root_bead_id, gc.root_store_ref, gc.idempotency_key and
+// gc.exclude_claimants onto steps.
 // Callers must not reuse the recipe after calling Attach.
 //
 // Idempotency: if IdempotencyKey is set and a sub-DAG root with that key
@@ -372,8 +388,12 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 		return nil, fmt.Errorf("validate runtime vars: %w", err)
 	}
 
-	// Stamp every step with the parent workflow's graph metadata.
+	// Stamp every step with the parent workflow's graph metadata and the attach
+	// bead's claim exclusions. The root is included: for a simple retry it is
+	// the claimable work bead.
+	excluded := append(beadmeta.ExcludedClaimants(parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey]), opts.ExcludeClaimants...)
 	for i := range recipe.Steps {
+		mergeExcludedClaimants(&recipe.Steps[i], excluded)
 		if recipe.Steps[i].Metadata == nil {
 			recipe.Steps[i].Metadata = make(map[string]string)
 		}
@@ -876,6 +896,11 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		recipe = recipeWithNativeStepDependencies(recipe)
 		opts.nativeStepTopologyPrepared = true
 	}
+	if len(opts.ExcludeClaimants) > 0 {
+		stamped := *recipe
+		stamped.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants)
+		recipe = &stamped
+	}
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
@@ -1183,7 +1208,8 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 	if err := refuseSessionSteps(recipe.Steps, applyVarDefaults(opts.Vars, recipe.Vars)); err != nil {
 		return nil, err // before any write
 	}
-	recipe = fragmentRecipeWithNativeStepDependencies(recipe)
+	recipe = fragmentRecipeWithNativeStepDependencies(recipe) // a copy
+	recipe.Steps = stepsWithExcludedClaimants(recipe.Steps, opts.ExcludeClaimants)
 	if err := applyExternalNativeStepDependencies(store, opts.RootID, recipe.Steps, opts.ExternalDeps); err != nil {
 		return nil, err
 	}

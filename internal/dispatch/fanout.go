@@ -145,6 +145,8 @@ func processFanout(store beads.GraphStore, bead beads.Bead, opts ProcessOptions)
 				RootID:       rootID,
 				Vars:         itemVars,
 				ExternalDeps: externalDeps,
+				// The fan-out control carries the list it was poured with.
+				ExcludeClaimants: beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey]),
 			})
 			if err != nil {
 				if controllerSpawnBoundaryPending(store, bead.ID, err, opts) {

@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
@@ -1034,6 +1035,42 @@ func BeadPriorityOverride(store BeadQuerier, beadID string) *int {
 		return nil
 	}
 	return ClonePriorityPtr(bead.Priority)
+}
+
+// BeadExcludedClaimants returns the identities a pour for beadID copies onto its
+// steps (molecule.Options.ExcludeClaimants): the bead's own
+// gc.exclude_claimants and, for a convoy, those of its open members, read from
+// store. A read failure is an error, never an empty list: the caller refuses the
+// pour rather than hand a step to a session the work bead excludes. A tracked
+// member no bead answers for has no list to read and adds nothing.
+func BeadExcludedClaimants(querier BeadQuerier, store beads.WorkStore, beadID string) ([]string, error) {
+	if absentQuerier(querier) || beadID == "" {
+		return nil, nil
+	}
+	bead, err := querier.Get(beadID)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s of %s: %w", beadmeta.ExcludeClaimantsMetadataKey, beadID, err)
+	}
+	excluded := beadmeta.ExcludedClaimants(bead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	if bead.Type != "convoy" {
+		return excluded, nil
+	}
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, beadID, false)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s of the members of convoy %s: %w", beadmeta.ExcludeClaimantsMetadataKey, beadID, err)
+	}
+	for _, member := range members {
+		if convoycore.IsUnresolvedTrackedItem(member) {
+			// The membership walk reports a deleted bead and one whose metadata
+			// does not parse alike. The second may hold the list.
+			if _, err := store.Get(member.ID); err != nil && !errors.Is(err, beads.ErrNotFound) {
+				return nil, fmt.Errorf("reading %s of convoy member %s: %w", beadmeta.ExcludeClaimantsMetadataKey, member.ID, err)
+			}
+			continue
+		}
+		excluded = append(excluded, beadmeta.ExcludedClaimants(member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])...)
+	}
+	return excluded, nil
 }
 
 // ClonePriorityPtr returns a copy of an *int, or nil if nil.

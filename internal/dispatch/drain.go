@@ -1759,6 +1759,7 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 		ExternalDeps:     drainWorkflowExternalDeps(recipe, blockerIDs),
 		PriorityOverride: member.Priority,
 		RootMetadata:     drainItemRootMetadata(runRoot),
+		ExcludeClaimants: drainItemExcludedClaimants(control, member),
 	})
 	if err != nil {
 		if cleanupErr := closeFailedDrainItemRoots(store, control.ID, row.ItemRootKey); cleanupErr != nil {
@@ -1770,6 +1771,17 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 		return "", false, fmt.Errorf("%s: instantiating drain item formula %q: %w", control.ID, itemFormula, err)
 	}
 	return result.RootID, true, nil
+}
+
+// drainItemExcludedClaimants returns the identities that must not claim an item
+// workflow's steps: those the drain control was poured with, and those the
+// item's own member names. A drain's members are not known when the drain is
+// poured, so the control cannot carry the member's list.
+func drainItemExcludedClaimants(control, member beads.Bead) []string {
+	return append(
+		beadmeta.ExcludedClaimants(control.Metadata[beadmeta.ExcludeClaimantsMetadataKey]),
+		beadmeta.ExcludedClaimants(member.Metadata[beadmeta.ExcludeClaimantsMetadataKey])...,
+	)
 }
 
 // drainItemRootMetadata returns the launch facts an item workflow inherits

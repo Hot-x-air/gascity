@@ -1,11 +1,33 @@
 package beadmeta
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // ExcludeClaimantsMetadataKey (gc.exclude_claimants, declared in keys.go)
 // names, comma-separated, the fully qualified identities that must not claim,
 // adopt or be continuation-pinned to a bead even when it is routed to their
-// pool. A pack writes it; `gc hook --claim` enforces it.
+// pool. A pack writes it; `gc hook --claim` enforces it on the bead it claims.
+//
+// A pool claims the poured step, not the work bead, so a pour copies the list
+// onto the beads it creates. These paths do, and no other:
+//
+//   - gc sling with a formula (single, batch and convoy targets) and
+//     gc formula cook --attach: from the target bead, and from the open members
+//     when the target is a convoy.
+//   - A retry or Ralph attempt, and any other molecule.Attach: from the bead
+//     the attempt is attached to.
+//   - A fan-out fragment: from the fan-out control bead.
+//   - A drain item: from the drain control bead and from the item's own member.
+//
+// Control beads are stamped like any other step, so a later pour takes the list
+// from the bead it expands and never re-reads the work bead. An exclusion added
+// to the work bead after its formula was poured therefore reaches only pours
+// made from beads stamped after that. A graph workflow root is not claimable
+// and is left alone, except by molecule.Attach, whose sub-DAG root can be the
+// claimable attempt itself. Order and convergence pours have no work bead and
+// copy nothing.
 
 // ExcludedClaimants parses a gc.exclude_claimants value into its member
 // identities: comma-separated, each trimmed, empty members dropped. A nil
@@ -18,6 +40,19 @@ func ExcludedClaimants(value string) []string {
 		}
 	}
 	return out
+}
+
+// MergeExcludedClaimants adds identities to a gc.exclude_claimants value: each
+// trimmed, duplicates and empty members dropped, the existing order kept. The
+// result is empty when neither side names anyone.
+func MergeExcludedClaimants(existing string, add ...string) string {
+	var members []string
+	for _, member := range append(ExcludedClaimants(existing), add...) {
+		if member = strings.TrimSpace(member); member != "" && !slices.Contains(members, member) {
+			members = append(members, member)
+		}
+	}
+	return strings.Join(members, ",")
 }
 
 // ExcludesClaimant reports whether metadata's gc.exclude_claimants names any
