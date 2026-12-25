@@ -191,7 +191,7 @@ func TestDispatchLogsNothingUnreachedWhenEveryDueOrderFires(t *testing.T) {
 	m.dispatch(context.Background(), t.TempDir(), time.Now())
 	drainOrderDispatch(t, m)
 
-	if logged := stderr.String(); strings.Contains(logged, "the rotation did not reach") {
+	if logged := stderr.String(); strings.Contains(logged, "did not reach") {
 		t.Fatalf("dispatch stderr = %q, want no unreached-orders line when the budget covered every due order", logged)
 	}
 }
