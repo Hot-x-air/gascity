@@ -12005,7 +12005,7 @@ func TestHasOpenWorkStrictIgnoresAForgedOrderRunLabel(t *testing.T) {
 		t.Fatalf("hasOpenWorkStrict = %t (%v), want no open work from a plain task", has, err)
 	}
 	idx := newOrderDispatchTrackingIndex(io.Discard)
-	entries, err := idx.entriesForStore(store, "s")
+	entries, err := idx.entriesForStore(store, "s", idx.readOnce)
 	if err != nil {
 		t.Fatal(err)
 	}
