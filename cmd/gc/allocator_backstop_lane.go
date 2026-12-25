@@ -892,5 +892,6 @@ func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, stderr 
 	repairPoolSlotWorkDirClobber(cfg, routed, routedStores, stderr)
 	canonicalizeLegacyBoundUnassignedRoutedWork(cfg, routed, routedStores, stderr)
 	collapseSlotSuffixedRoutedWork(cfg, routed, routedStores, stderr)
-	return repairControlDispatcherRoutesForStoreScope(env.CityPath, cfg, routed, routedStores, routedRefs, stderr)
+	gaps, _ := repairControlDispatcherRoutesForStoreScope(env.CityPath, cfg, routed, routedStores, routedRefs, stderr)
+	return gaps
 }

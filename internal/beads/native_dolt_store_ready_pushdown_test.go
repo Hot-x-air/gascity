@@ -22,7 +22,9 @@ func TestNativeDoltStoreReadyPushesTheAdvisoryPredicatesDown(t *testing.T) {
 		query        ReadyQuery
 		wantUnassign bool
 		wantMetadata map[string]string
+		wantExclude  []string
 	}{
+		{name: "excluded labels travel", query: ReadyQuery{ExcludeLabels: []string{"gc:nudge"}}, wantExclude: []string{"gc:nudge"}},
 		{name: "unset query asks for neither", query: ReadyQuery{}},
 		{name: "unassigned travels", query: ReadyQuery{Unassigned: true}, wantUnassign: true},
 		{
@@ -48,6 +50,9 @@ func TestNativeDoltStoreReadyPushesTheAdvisoryPredicatesDown(t *testing.T) {
 			}
 			if !reflect.DeepEqual(captured.MetadataFields, tc.wantMetadata) {
 				t.Fatalf("MetadataFields = %v, want %v", captured.MetadataFields, tc.wantMetadata)
+			}
+			if !reflect.DeepEqual(captured.ExcludeLabels, tc.wantExclude) {
+				t.Fatalf("ExcludeLabels = %v, want %v", captured.ExcludeLabels, tc.wantExclude)
 			}
 		})
 	}
@@ -259,4 +264,15 @@ func readyRowIDs(rows []Bead) []string {
 		ids = append(ids, b.ID)
 	}
 	return ids
+}
+
+func TestBdReadyArgsExcludesLabels(t *testing.T) {
+	got := bdReadyArgs(ReadyQuery{ExcludeLabels: []string{"gc:nudge"}}, true)
+	want := []string{"ready", "--json", "--include-ephemeral", "--exclude-label", "gc:nudge", "--limit", "0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("bdReadyArgs = %q, want %q", got, want)
+	}
+	if readyReadIsWholeFrontier(ReadyQuery{ExcludeLabels: []string{"gc:nudge"}}) {
+		t.Fatal("a read that left labels out counts as the whole frontier")
+	}
 }

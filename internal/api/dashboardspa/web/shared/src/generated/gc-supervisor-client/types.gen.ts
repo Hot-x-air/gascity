@@ -3329,6 +3329,7 @@ export type ReadyBead = {
     parent?: string;
     priority?: number;
     ref?: string;
+    source_status?: string;
     status: string;
     title: string;
     updated_at?: string;

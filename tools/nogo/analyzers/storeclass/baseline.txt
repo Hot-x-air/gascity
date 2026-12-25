@@ -196,7 +196,6 @@ cmd/gc/build_desired_state.go	controlDispatcherRouteRepair.repairBead	raw-param	
 cmd/gc/build_desired_state.go	controlDispatcherRouteRepair.write	raw-param	1
 cmd/gc/build_desired_state.go	convergedRoutedWorkBinding	raw-param	2
 cmd/gc/build_desired_state.go	convergedRoutedWorkBinding	raw-result	1
-cmd/gc/build_desired_state.go	createPoolSessionBeadWithGuardedAliasUsingLock	mint	1
 cmd/gc/build_desired_state.go	defaultNamedSessionDemand	raw-field	2
 cmd/gc/build_desired_state.go	defaultScaleCheckCountsAndDemand	raw-field	2
 cmd/gc/build_desired_state.go	defaultScaleCheckTarget	raw-field	1
@@ -1052,9 +1051,12 @@ cmd/gc/nudge_beads.go	openOwnedNudgeBeadStore	raw-var	1
 cmd/gc/nudge_dispatcher.go	dispatchAllQueuedNudges	mint	1
 cmd/gc/nudge_dispatcher.go	dispatchAllQueuedNudges	raw-param	2
 cmd/gc/nudge_dispatcher.go	dispatchQueuedNudges	raw-param	2
-cmd/gc/nudge_file_queue.go	enqueueQueuedNudgeWithStoreAndClock	unwrap	2
+cmd/gc/nudge_file_queue.go	enqueueQueuedNudgeUnless	unwrap	2
 cmd/gc/nudge_file_queue.go	nudgeMaintenanceStore	raw-field	1
 cmd/gc/nudge_file_queue.go	nudgeMaintenanceStore.ensureOpen	unwrap	1
+cmd/gc/nudge_poll_session_cache.go	nudgePollSessionCache.observe	raw-param	1
+cmd/gc/nudge_poll_session_cache.go	workerObserveNudgeTargetByCachedID	mint	1
+cmd/gc/nudge_poll_session_cache.go	workerObserveNudgeTargetByCachedID	raw-param	1
 cmd/gc/nudge_shadow_debts.go	payAndConfirmNudgeShadowDebtsBy	unwrap	1
 cmd/gc/op_record.go	cliOp	raw-field	1
 cmd/gc/op_record.go	cliOpenOpStore	mint	1
