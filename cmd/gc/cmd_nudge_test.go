@@ -2837,12 +2837,27 @@ func TestTryDeliverQueuedNudgesByPollerDeliversAndAcks(t *testing.T) {
 	}
 	obs := worker.LiveObservation{Running: true, Alive: true, LastActivity: &idleSince}
 
+	// Delivery already has its nudges store. A new open must not be needed
+	// to pay the ack's debt (it can spend the entire payment budget).
+	prevOpen := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		return beads.NudgesStore{}, nil, errors.New("cannot reopen the store")
+	}
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpen })
+
 	delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, fake, 3*time.Second, obs)
 	if err != nil {
 		t.Fatalf("tryDeliverQueuedNudgesByPoller: %v", err)
 	}
 	if !delivered {
 		t.Fatal("delivered = false, want true")
+	}
+	shadows := nudgeShadowsIn(t, store.Store)
+	if len(shadows) != 1 || shadows[0].Metadata["state"] != "injected" {
+		t.Fatalf("shadows after ack = %+v, want one injected shadow", shadows)
+	}
+	if retired := loadNudgeStateForTest(t, dir).Retired; len(retired) != 0 {
+		t.Fatalf("retired after ack = %d, want 0", len(retired))
 	}
 
 	var nudgeCalls []runtime.Call

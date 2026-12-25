@@ -152,13 +152,12 @@ func nudgeQueueHasWork(state *nudgeQueueState) bool {
 
 // maintainNudgeQueue runs the whole-queue recovery passes in the lock: lapsed
 // leases return to pending, items past their deadline are dead-lettered (their
-// shadow debts taken by ledger), and dead letters and retired items age out.
+// shadow debts taken by ledger), and dead letters age out.
 // It is pure: it touches no store.
 func maintainNudgeQueue(state *nudgeQueueState, ledger *nudgeShadowLedger, now, deadline time.Time, clk clock.Clock) {
 	recoverExpiredInFlightNudgesWithClock(state, ledger, now, deadline, clk)
 	pruneExpiredQueuedNudgesWithClock(state, ledger, now, deadline, clk)
 	pruneDeadQueuedNudgesWithClock(state, now, deadline, clk)
-	pruneRetiredQueuedNudges(state, now)
 }
 
 func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool) ([]queuedNudge, error) {
@@ -963,15 +962,29 @@ func runNudgeQueueMaintenanceSweepWithStore(cityPath string, store beads.NudgesS
 		return nil
 	}
 	ledger := newNudgeShadowLedger(now)
+	var dropped []queuedNudge
 	if err := updateNudgeQueueState(cityPath, "maintain", func(state *nudgeQueueState) error {
 		ledger.reset()
 		maintainNudgeQueue(state, ledger, now, now.Add(nudgeMaintenanceSweepBudget), clock.Real{})
+		dropped = pruneRetiredQueuedNudges(state, now)
 		// The controller also pays the debts other payers left: a crash, a
 		// spent budget, a failing store.
 		takeDueNudgeShadowDebts(state, ledger, len(ledger.taken)+nudgeShadowPayBatch)
 		return nil
 	}); err != nil {
 		return err
+	}
+	// The callback may have run speculatively or retried the lock. Only
+	// report drops from the transaction that actually committed.
+	for _, item := range dropped {
+		if nudgeWarningWriter != nil {
+			detail := item.Shadow.LastError
+			if detail == "" {
+				detail = "no payment error recorded"
+			}
+			fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: dropping acked nudge %q with shadow debt unpaid since %s: %s\n", //nolint:errcheck
+				item.ID, item.Shadow.At.Format(time.RFC3339), detail)
+		}
 	}
 	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeControllerPayBudget, now)
 	return nil
@@ -1069,23 +1082,25 @@ func pruneDeadQueuedNudgesWithClock(state *nudgeQueueState, now, deadline time.T
 	state.Dead = filtered
 }
 
-// pruneRetiredQueuedNudges drops, with a warning, a retired item whose shadow
-// debt has gone unpaid for defaultQueuedNudgeTTL: the store has failed for a
-// day, and the stale-shadow sweep owns that shadow. This bounds the file.
-func pruneRetiredQueuedNudges(state *nudgeQueueState, now time.Time) {
+// pruneRetiredQueuedNudges drops retired items whose debt has gone unpaid for
+// defaultQueuedNudgeTTL. The stale-shadow sweep then owns those shadows. It
+// returns the dropped debts for the controller to report after commit.
+func pruneRetiredQueuedNudges(state *nudgeQueueState, now time.Time) []queuedNudge {
 	cutoff := now.Add(-defaultQueuedNudgeTTL)
 	filtered := state.Retired[:0]
+	var dropped []queuedNudge
 	for _, item := range state.Retired {
-		if item.Shadow == nil || item.Shadow.At.Before(cutoff) {
-			if item.Shadow != nil && nudgeWarningWriter != nil {
-				fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: dropping acked nudge %q whose shadow write has failed since %s: %s\n", //nolint:errcheck
-					item.ID, item.Shadow.At.Format(time.RFC3339), item.Shadow.LastError)
-			}
+		if item.Shadow == nil {
+			continue
+		}
+		if item.Shadow.At.Before(cutoff) {
+			dropped = append(dropped, item)
 			continue
 		}
 		filtered = append(filtered, item)
 	}
 	state.Retired = filtered
+	return dropped
 }
 
 func queuedNudgeExists(state *nudgeQueueState, id string) bool {
@@ -1252,7 +1267,7 @@ func fileRollbackQueuedNudge(cityPath string, store beads.NudgesStore, item queu
 // verb pays that debt after the lock is released (settleNudgeShadowDebts). A
 // failed shadow write leaves the debt for a later payer; it does not undo the
 // ack, so it cannot redeliver the item.
-func fileAckQueuedNudges(cityPath string, ids []string, outcome, reason, commitBoundary string) error {
+func fileAckQueuedNudges(cityPath string, store beads.NudgesStore, ids []string, outcome, reason, commitBoundary string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1295,7 +1310,7 @@ func fileAckQueuedNudges(cityPath string, ids []string, outcome, reason, commitB
 	if err != nil {
 		return err
 	}
-	settleNudgeShadowDebts(cityPath, beads.NudgesStore{}, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
+	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
 	return nil
 }
 
@@ -1642,7 +1657,7 @@ func (q *fileNudgeQueue) Snapshot() (nudgequeue.State, error) {
 
 // Ack retires ids with outcome.
 func (q *fileNudgeQueue) Ack(ids []string, outcome, reason, commitBoundary string) error {
-	return fileAckQueuedNudges(q.cityPath, ids, outcome, reason, commitBoundary)
+	return fileAckQueuedNudges(q.cityPath, q.store, ids, outcome, reason, commitBoundary)
 }
 
 // ReleaseClaims returns in-flight ids to pending.
