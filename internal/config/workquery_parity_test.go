@@ -409,7 +409,7 @@ func renormalizeFederatedCommand(federated string) string {
 
 // openRowsGate matches the gate readyReadBehindOpenRowsScript wraps round a
 // ready read, capturing the read itself.
-var openRowsGate = regexp.MustCompile(`gc_open=\$\(bd list --status open [^)]*\) \|\| gc_open=""; \w+="\[\]"; if \[ "\$gc_open" != "\[\]" \]; then (.*?exit "\$gc_rc"; \}; )fi; `)
+var openRowsGate = regexp.MustCompile(`gc_open=\$\(bd list --status open,deferred [^)]*\) \|\| gc_open=""; \w+="\[\]"; if \[ "\$gc_open" != "\[\]" \]; then (.*?exit "\$gc_rc"; \}; )fi; `)
 
 func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 	for _, shape := range parityAgentShapes() {

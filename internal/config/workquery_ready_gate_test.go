@@ -46,11 +46,23 @@ func TestEffectiveWorkQuerySendsOneReadyRead(t *testing.T) {
 	})
 }
 
+// `bd ready` reopens a deferred bead whose date has passed before it reads, so
+// a seat whose only assignment is deferred must still reach that read.
+func TestEffectiveWorkQueryReadsReadyForADeferredAssignment(t *testing.T) {
+	row := assignedOpenRow("mine", assignedHoldTestSessionID)
+	row.Status = "deferred"
+	row.DeferUntil = "2026-01-01T00:00:00Z"
+	_, log := runFilteredQuery(t, assignedHoldPoolAgent().EffectiveWorkQuery(), assignedHoldSeatEnv(), []fakeReaderRow{row})
+	if !strings.Contains(log, "bd ready --assignee="+assignedHoldTestSessionID+" ") {
+		t.Errorf("a deferred assignment did not reach its ready read:\n%s", log)
+	}
+}
+
 // The ready read stays the authority: a gate that fails must not hide work.
 func TestEffectiveWorkQueryReadsReadyWhenTheGateFails(t *testing.T) {
 	out := runEffectiveWorkQuery(t, Agent{Name: "worker"}, map[string]string{"GC_SESSION_ID": "gc-1"}, `#!/bin/sh
 case "$*" in
-  "list --status open "*) exit 1 ;;
+  "list --status open,deferred "*) exit 1 ;;
   "ready --assignee=gc-1 "*) printf '[{"id":"mine"}]' ;;
   *) printf '[]' ;;
 esac

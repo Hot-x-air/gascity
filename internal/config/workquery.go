@@ -1014,19 +1014,21 @@ func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 }
 
 // readyReadBehindOpenRowsScript runs read, a ready read assigning shellVar, only
-// when `bd list` shows an open row matching listArgs, and leaves shellVar "[]"
-// otherwise. A ready read is the dear part of a claim and most of these have
+// when `bd list` shows an open or deferred row matching listArgs, and leaves
+// shellVar "[]" otherwise. A ready read is the dear part of a claim and most of these have
 // nothing to find: a fresh seat owns no open bead, and a city has no legacy
 // run_target workflow. The gate must list every row the read could return, so it
 // admits the wisp table (--include-infra), where no-history rows live and which
-// a plain `bd list` skips. A gate that fails lets the read run: the read is the
+// a plain `bd list` skips. It admits deferred rows because `bd ready` first
+// reopens those whose date has passed, and `bd list` does not. A gate that fails
+// lets the read run: the read is the
 // authority and reports its own failure. A federated city reads more stores than
 // `bd list` does, so it keeps the bare read.
 func readyReadBehindOpenRowsScript(shellVar, listArgs, read string, topo QueryTopology) string {
 	if topo.FederatedReady {
 		return read
 	}
-	return `gc_open=$(bd list --status open` + listArgs +
+	return `gc_open=$(bd list --status open,deferred` + listArgs +
 		` --include-infra --include-gates --include-templates --json --limit=1) || gc_open=""; ` +
 		shellVar + `="[]"; if [ "$gc_open" != "[]" ]; then ` + read + `fi; `
 }

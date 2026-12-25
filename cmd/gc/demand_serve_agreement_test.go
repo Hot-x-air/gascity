@@ -683,7 +683,7 @@ func readerArgsForMarker(t *testing.T, query, marker, target string) []string {
 	t.Helper()
 	// A `bd list` gate may carry the same marker ahead of its ready read, so
 	// take the first occurrence whose nearest command is a reader.
-	idx, head := -1, -1
+	var idx, head int
 	for from := 0; ; from = idx + len(marker) {
 		at := strings.Index(query[from:], marker)
 		if at < 0 {

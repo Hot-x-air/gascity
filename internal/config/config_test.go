@@ -6084,7 +6084,7 @@ func runEffectiveWorkQueryForBeads(t *testing.T, a Agent, beads BeadsConfig, env
 // the ready read still sees that read run.
 func gateFindsWork(bdScript string) string {
 	return strings.Replace(bdScript, "#!/bin/sh\n",
-		"#!/bin/sh\ncase \"$*\" in 'list --status open '*) printf '[{\"id\":\"gate\"}]'; exit 0 ;; esac\n", 1)
+		"#!/bin/sh\ncase \"$*\" in 'list --status open,deferred '*) printf '[{\"id\":\"gate\"}]'; exit 0 ;; esac\n", 1)
 }
 
 // runShellWithFakeBd executes shellCmd with a fake `bd` script on PATH so
