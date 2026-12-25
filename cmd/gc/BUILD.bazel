@@ -2451,6 +2451,7 @@ go_test(
         "session_dependency_probe_test.go",
         "session_diagnostics_wiring_test.go",
         "session_dolt_port_test.go",
+        "session_drain_ack_claim_after_ack_test.go",
         "session_drain_ack_min_floor_test.go",
         "session_drain_ack_rewake_regression_test.go",
         "session_drain_skip_log_test.go",
