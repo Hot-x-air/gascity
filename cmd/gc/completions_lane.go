@@ -40,16 +40,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // Cadences are consts, not config. Every one of them is an operational knob
@@ -267,17 +273,11 @@ func (l *completionsLane) deltaFields(now time.Time) map[string]any {
 // The reason is not decoration. A sweep running because the event feed declared
 // a gap and a sweep running on its hourly cadence are different events with
 // different follow-ups, and the trace field they both land in cannot tell them
-// apart unless the lane says which. The reason also selects VisitStamped (only
-// a startup sweep re-examines converged-stamped roots), so the ORDER of these
-// cases is load-bearing.
+// apart unless the lane says which.
 //
-// Startup is checked BEFORE forced, and must be: a startup sweep visits stamped
-// AND unstamped roots, a strict superset of the cursor-gap sweep's unstamped
-// walk, so answering "startup" for a boot that was also forced loses no
-// coverage. The reverse order does lose: the delta-feed gap callback can
-// force() the lane before its first sweep, and if forced won that race the boot
-// sweep would be cursor-gap-labeled with VisitStamped=false — skipping stamped
-// roots so the per-boot stale-stamp heal never runs on the one sweep that could.
+// Startup is checked BEFORE forced, so the first sweep of a boot that was also
+// forced (the delta-feed gap callback can force() the lane before it) reports
+// itself as what it is. Every sweep covers the same roots, whatever its reason.
 // Once the first full traversal completes, noteSweepChunk sets sweepRan and
 // clears forced together, so this case stops firing and a later force is
 // correctly reported as a cursor gap.
@@ -463,7 +463,7 @@ func (cr *CityRuntime) runCompletionsSweepLoop(ctx context.Context, lane *comple
 	if cr.cs == nil {
 		return
 	}
-	backstop := &executionevent.CompletionBackstop{ChunkSize: completionsBackstopChunk}
+	backstop := &executionevent.CompletionBackstop{ChunkSize: completionsBackstopChunk, Windows: cr.loadCompletionSweepWindows()}
 	ticker := time.NewTicker(lane.pollEvery())
 	defer ticker.Stop()
 	for {
@@ -493,15 +493,15 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 		// touched until it resumes.
 		return executionevent.CompletionBackstopResult{}
 	}
-	ep, graphStores := cr.cs.completionReconcileInputs(reconcilePlane)
+	ep, graphStores, storeNames := cr.cs.completionReconcileInputs(reconcilePlane)
 	if ep == nil {
 		return executionevent.CompletionBackstopResult{}
 	}
-	// Startup sweeps re-examine stamped roots; the converged stamp is a
-	// cadence optimization whose stale entries (hand-reopened steps, vacuous
-	// stamps from a past wedge) are healed by the per-boot full traversal.
-	backstop.VisitStamped = reason == backstopReasonStartup
+	backstop.StoreNames = storeNames
 	result := backstop.Pass(ep, graphStores, "execution-reconcile")
+	if result.WindowsMoved {
+		cr.saveCompletionSweepWindows(backstop.Windows)
+	}
 	if result.WarmFailed {
 		// The chunk read nothing: its idempotency record could not be loaded.
 		// Back the retry off instead of re-issuing the journal read at the
@@ -523,6 +523,55 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 		fmt.Fprintf(cr.stderr, "%s: completions sweep: %s\n", cr.logPrefix, summary) //nolint:errcheck // best-effort stderr
 	}
 	return result
+}
+
+// completionSweepWindowsPath is where the sweep keeps, per store, how far it
+// has checked for changed steps. Empty when the runtime has no city directory.
+func (cr *CityRuntime) completionSweepWindowsPath() string {
+	if cr.cityPath == "" {
+		return ""
+	}
+	return filepath.Join(citylayout.RuntimeDataDir(cr.cityPath), "completion-sweep-windows.json")
+}
+
+// loadCompletionSweepWindows reads the saved windows. With none, or with a file
+// that cannot be read, the next sweep visits every finished workflow once.
+func (cr *CityRuntime) loadCompletionSweepWindows() map[string]time.Time {
+	path := cr.completionSweepWindowsPath()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	var windows map[string]time.Time
+	if err == nil {
+		err = json.Unmarshal(data, &windows)
+	}
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(cr.stderr, "%s: completions sweep: reading %s: %v\n", cr.logPrefix, path, err) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	}
+	return windows
+}
+
+// saveCompletionSweepWindows keeps the windows across a restart. A failed write
+// only widens the next controller's first window.
+func (cr *CityRuntime) saveCompletionSweepWindows(windows map[string]time.Time) {
+	path := cr.completionSweepWindowsPath()
+	if path == "" {
+		return
+	}
+	data, err := json.Marshal(windows)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(path), 0o755)
+	}
+	if err == nil {
+		err = fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644)
+	}
+	if err != nil {
+		fmt.Fprintf(cr.stderr, "%s: completions sweep: saving %s: %v\n", cr.logPrefix, path, err) //nolint:errcheck // best-effort stderr
+	}
 }
 
 // addBackstopAgeFields records a convergence lane's age on the tick record that

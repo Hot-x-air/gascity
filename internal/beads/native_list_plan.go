@@ -88,6 +88,18 @@ func nativeListPushableStatus(status string) bool {
 	return status == "in_progress" || status == "closed"
 }
 
+// nativeListExcludesClosed reports whether the request may leave closed rows in
+// the backend: a not-closed query that only metadata narrows. No index covers
+// metadata, so without this one condition the backend reads every bead ever
+// written; with it, the status index leaves only the unclosed ones. A query
+// that another predicate keys (parent, assignee, label, type, ids) is left as
+// it was, so the status index cannot displace a narrower one.
+func nativeListExcludesClosed(query ListQuery) bool {
+	return len(query.Metadata) > 0 && !query.IncludeClosed && query.Status == "" && query.Type == "" &&
+		query.ParentID == "" && len(query.ParentIDs) == 0 && query.Label == "" &&
+		query.Assignee == "" && len(query.Assignees) == 0 && len(query.IDs) == 0
+}
+
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
 // backing as bd's raw status rather than answered as gc's folded "open".
 //
@@ -221,8 +233,8 @@ func nativeListTypeRefused(err error) bool {
 // NativeListRequestKeyed reports whether req carries a predicate that narrows
 // the backend's candidate set below the whole ledger. A request without one
 // returns every row of both tiers, closed rows included, and is the full walk
-// the list-request tripwire counts. An IDFilter is one: the exact batch read
-// (GetExactBatch) narrows its listing to the ids it reads.
+// the list-request tripwire counts. An IDFilter is one: it narrows the listing
+// to the ids it names.
 func NativeListRequestKeyed(req issueops.ListRequest) bool {
 	return req.IDFilter != "" ||
 		req.ParentID != "" ||
@@ -230,6 +242,7 @@ func NativeListRequestKeyed(req issueops.ListRequest) bool {
 		len(req.Labels) > 0 ||
 		len(req.MetadataFields) > 0 ||
 		req.CreatedBefore != nil ||
+		req.UpdatedAfter != nil ||
 		req.Status != "" ||
 		req.IssueType != ""
 }
@@ -238,8 +251,8 @@ func NativeListRequestKeyed(req issueops.ListRequest) bool {
 type ListRequestStats struct {
 	// Lists is the number of List calls the store served.
 	Lists int64
-	// Requests is the number of backend listing requests the store issued: its
-	// List calls' and its exact batch reads' (GetExactBatch).
+	// Requests is the number of backend listing requests the store issued for
+	// its List calls.
 	Requests int64
 	// Unkeyed is the number of requests that carried no narrowing predicate
 	// and therefore read the whole ledger.

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The two lines are the acceptance gate's own output (ga-gcasrs run c3,
@@ -138,6 +139,71 @@ func TestBDScopePIDs(t *testing.T) {
 	if _, err := bdScopePIDs("abc /bin/dolt sql-server --config "+city+"/.beads/dolt/config.yaml", city); err == nil {
 		t.Fatal("bdScopePIDs() = nil error for an unparseable pid")
 	}
+}
+
+func TestRunInitWithUsageReportsElapsedAndRetries(t *testing.T) {
+	stallOut := gateInitOutputPrefix + gateStallLine + gateInitOutputHintLine
+	errExit := errors.New("exit status 1")
+	const firstWait, secondWait = 10 * time.Millisecond, 5 * time.Millisecond
+
+	t.Run("reports total elapsed and retry count across a proxy-stall retry", func(t *testing.T) {
+		calls := 0
+		cpu := []time.Duration{120 * time.Millisecond, 80 * time.Millisecond}
+		reported := false
+		var clock time.Time
+		out, usage, err := runInitWithUsage(
+			true,
+			func() time.Time { return clock },
+			func() (string, time.Duration, error) {
+				i := calls
+				calls++
+				if i == 0 {
+					clock = clock.Add(firstWait)
+					return stallOut, cpu[i], errExit
+				}
+				clock = clock.Add(secondWait)
+				return "ok", cpu[i], nil
+			},
+			func() error { return nil },
+			func(string) { reported = true },
+		)
+		if err != nil || out != "ok" {
+			t.Fatalf("got (%q, %v), want (ok, nil)", out, err)
+		}
+		if !reported || calls != 2 {
+			t.Fatalf("reported=%v calls=%d, want one report and one retry", reported, calls)
+		}
+		if usage.CPU != cpu[0]+cpu[1] {
+			t.Errorf("CPU = %s, want summed %s", usage.CPU, cpu[0]+cpu[1])
+		}
+		if usage.Retries != 1 {
+			t.Errorf("Retries = %d, want 1", usage.Retries)
+		}
+		if usage.Elapsed != firstWait+secondWait {
+			t.Errorf("Elapsed = %s, want %s across both attempts", usage.Elapsed, firstWait+secondWait)
+		}
+	})
+
+	t.Run("reports zero retries and elapsed without a stall", func(t *testing.T) {
+		const wait = 10 * time.Millisecond
+		var clock time.Time
+		out, usage, err := runInitWithUsage(
+			true,
+			func() time.Time { return clock },
+			func() (string, time.Duration, error) {
+				clock = clock.Add(wait)
+				return "ok", 50 * time.Millisecond, nil
+			},
+			func() error { t.Fatal("reset called without a stall"); return nil },
+			func(string) { t.Fatal("report called without a stall") },
+		)
+		if err != nil || out != "ok" {
+			t.Fatalf("got (%q, %v), want (ok, nil)", out, err)
+		}
+		if usage.CPU != 50*time.Millisecond || usage.Retries != 0 || usage.Elapsed != wait {
+			t.Fatalf("usage = %+v, want CPU 50ms, retries 0, elapsed %s", usage, wait)
+		}
+	})
 }
 
 func TestResetBDProxiedCityEmptiesTheDirectory(t *testing.T) {

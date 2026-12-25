@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
@@ -147,7 +148,9 @@ func doMoleculeAutocloseWith(store beads.Store, storeRef string, rec events.Reco
 	// orphans and is re-routed to a fresh worker indefinitely. Reverse-
 	// resolve any live workflow roots whose source bead is this bead and
 	// close them once their own subtree is terminal.
-	autocloseRootsForSourceBead(graphStore, storeRef, rec, beadID, stdout, &run)
+	if mayBeWorkflowSource(bead) {
+		autocloseRootsForSourceBead(graphStore, storeRef, rec, beadID, stdout, &run)
+	}
 
 	// locate resolves id over the epoch's molecule plan of kind
 	// (MoleculeParentNear: the closed bead's own store, then graph;
@@ -229,6 +232,32 @@ func autocloseMoleculeIfComplete(store beads.Store, rec events.Recorder, mol bea
 		return
 	}
 	announceClosedMolecule(store, rec, mol, moleculeAutocloseReason, stdout, run)
+}
+
+// mayBeWorkflowSource reports whether a workflow root can name the closed bead
+// b in gc.source_bead_id. It is false for the rows the city writes for its own
+// bookkeeping, more than half of all closes, so their close costs no reverse
+// lookup: a session, a mail message, a nudge, a wait, an order run and the
+// other owned rows (coordclass), a convoy, and a workflow's own root and
+// finalize step.
+//
+// Why no root names one of them: only sling's doStartGraphWorkflow writes the
+// key on a workflow root, for a bead a formula was attached to. A graph.v2
+// launch passes it no source (the bead is tracked through its input convoy),
+// and a convoy only ever launches that way or is expanded into its children,
+// where sling refuses the owned rows. The one door without a type check is a
+// person slinging such a row by its own id with an older formula, and that
+// launch fails unless it also writes workflow_id on the source. So a row that
+// carries workflow_id is looked up whatever its kind.
+func mayBeWorkflowSource(b beads.Bead) bool {
+	if strings.TrimSpace(b.Metadata["workflow_id"]) != "" {
+		return true
+	}
+	switch strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) {
+	case beadmeta.KindWorkflow, beadmeta.KindWorkflowFinalize:
+		return false
+	}
+	return !beads.IsContainerType(b.Type) && !coordclass.ControllerOwned(b) && !coordclass.CoordinationOwned(b)
 }
 
 // autocloseRootsForSourceBead closes any live graph-workflow roots whose
