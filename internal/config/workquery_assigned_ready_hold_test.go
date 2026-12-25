@@ -20,7 +20,7 @@ import (
 // fake reader that honors the filter flags, so they pin observable behavior.
 
 // fakeFilteringReader stands in for both `bd` and `gc`. `ready` and `list`
-// filter the rows in $FAKE_ROWS by --status (a comma list, default open), --assignee,
+// filter the rows in $FAKE_ROWS by --status (default open), --assignee,
 // --unassigned, every --metadata-field key=value and every --exclude-label,
 // then apply --limit, in file order; `query` answers the ephemeral tier with
 // the rows in $FAKE_WISPS whose status is the one its expression names; `show`
@@ -56,7 +56,7 @@ done
 jq -c --arg st "$status" --arg a "$assignee" --argjson u "$unassigned" \
   --argjson meta "$meta" --argjson excl "$excl" --argjson lim "$limit" '
   [.[] | . as $row | select(
-    (($st | split(",")) | index($row.status) != null)
+    ($row.status == $st)
     and ($a == "" or ($row.assignee // "") == $a)
     and (($u | not) or ($row.assignee // "") == "")
     and all($meta[]; . as $kv | ($kv | index("=")) as $i |
@@ -79,7 +79,6 @@ type fakeReaderRow struct {
 	Labels          []string          `json:"labels,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	CreatedAt       string            `json:"created_at,omitempty"`
-	DeferUntil      string            `json:"defer_until,omitempty"`
 	DependencyCount int               `json:"dependency_count,omitempty"`
 }
 
@@ -234,14 +233,8 @@ func TestAssignedReadyHeldOnlyFallsThroughToRoutedTier(t *testing.T) {
 						routedOpenRow(),
 					})
 					assertServed(t, got, "routed")
-					// A single-store city leaves the holds out at the gate
-					// already, so no ready read runs for a held-only seat.
-					want := "--assignee=" + identity + " --exclude-label hold:mayor --exclude-label hold:external --json --limit=1"
-					if !topo.FederatedReady {
-						want = "list --status open,deferred --assignee=" + identity + " --exclude-type message --exclude-label hold:mayor --exclude-label hold:external "
-					}
-					if !strings.Contains(log, want) {
-						t.Errorf("assigned-ready tier for %s does not exclude the dispatch holds before its limit; reads:\n%s", identity, log)
+					if !strings.Contains(log, "--assignee="+identity+" --exclude-label hold:mayor --exclude-label hold:external --json --limit=1") {
+						t.Errorf("assigned-ready read for %s does not exclude the dispatch holds before its limit; reads:\n%s", identity, log)
 					}
 				})
 			}
