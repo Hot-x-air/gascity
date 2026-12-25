@@ -13,9 +13,11 @@ var _ ExactBatchGetter = (*NativeDoltStore)(nil)
 
 // GetExactBatch reads ids by exact id: per chunk of nativeServerEdgeAnchorCap
 // ids, one BatchGetter read and one edge read of the rows it found. The batch
-// read asks only the plane that holds each id, for the row and its labels; a
-// listing keyed on the ids would read both planes, counts and edges included,
-// only to drop the counts. Each id it finds is answered as Get answers it,
+// read looks every id up in wisps first, then asks issues for the ids it did
+// not find there, for the row and its labels. A listing keyed on the ids runs
+// its full-row query on both planes, though one is normally empty; even without
+// counts it measured slower (16 ms against 15 ms for one id on 20k issues,
+// gc-22wdjg). Each id it finds is answered as Get answers it,
 // through Get's own conversion (beadFromNativeIssueDetails). It may not be
 // thinner: a CachingStore installs what its backing's batch answers as that
 // bead's Get row, edges and all (readBackingRows).
