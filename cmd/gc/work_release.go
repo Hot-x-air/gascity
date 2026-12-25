@@ -234,10 +234,11 @@ func (s *releaseSeat) nameWorkStarted(raw string) {
 
 // keepsStarted reports whether the drain-ack release keeps b as the seat's
 // started work: its started records name it, or may, and it is on no
-// dispatch hold (hold:mayor, hold:external), whose claim goes back as it
+// hold label (beadmeta.HasHoldLabel, the hook fence's own answer in
+// hookHeldStartedClaim, so ack and fence agree), whose claim goes back as it
 // always has (gas-kg6).
 func (s releaseSeat) keepsStarted(b beads.Bead) bool {
-	return (s.recordedUnread || s.recorded[strings.TrimSpace(b.ID)]) && !beadmeta.HasDispatchHold(b.Labels)
+	return (s.recordedUnread || s.recorded[strings.TrimSpace(b.ID)]) && !beadmeta.HasHoldLabel(b.Labels)
 }
 
 // keepsNamedIdentity reports whether the drain-ack release keeps b because it
@@ -246,7 +247,7 @@ func (s releaseSeat) keepsStarted(b beads.Bead) bool {
 // that one also decides whether a seat's own drain-ack is refused, and a
 // named seat holding only this kind of claim must still be able to ack.
 func (s releaseSeat) keepsNamedIdentity(b beads.Bead) bool {
-	return s.namedIdentity != "" && strings.TrimSpace(b.Assignee) == s.namedIdentity && !beadmeta.HasDispatchHold(b.Labels)
+	return s.namedIdentity != "" && strings.TrimSpace(b.Assignee) == s.namedIdentity && !beadmeta.HasHoldLabel(b.Labels)
 }
 
 // startedClaimBead is the bead an execution_claim_started stamp names

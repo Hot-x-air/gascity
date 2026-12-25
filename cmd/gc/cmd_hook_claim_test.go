@@ -120,7 +120,8 @@ func TestDoHookClaimUsesSelectedStoreContextForMutationAndContinuation(t *testin
 	}
 
 	ops := hookClaimOps{
-		Runner: func(string, string) (string, error) { return string(output), nil },
+		InputVerdict: unheldInputVerdict,
+		Runner:       func(string, string) (string, error) { return string(output), nil },
 		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedDir = dir
 			claimedEnv = append([]string(nil), env...)

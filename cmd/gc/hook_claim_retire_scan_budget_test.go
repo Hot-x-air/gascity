@@ -31,8 +31,8 @@ func retireScanStep(id, rootID string) beads.Bead {
 // input-convoy reads hang until their deadline. Each candidate used to get its
 // own fresh mutation budget, so the scan alone ran candidates × 10 s, past the
 // agent's 110 s shell timeout, and the seat drained without claiming. The scan
-// now shares one budget, keeps the candidates it could not check, and the
-// claim of the first candidate still lands.
+// now shares one budget. A candidate it could not check is not claimed
+// (gc-snsf.365: a failed lookup is not proof of no hold).
 func TestDoHookClaimBoundsInputConvoyScanAcrossCandidates(t *testing.T) {
 	const budget = 100 * time.Millisecond
 	prev := hookRetireScanBudget
@@ -87,14 +87,15 @@ func TestDoHookClaimBoundsInputConvoyScanAcrossCandidates(t *testing.T) {
 	}, ops, &stdout, &stderr)
 	elapsed := time.Since(start)
 
-	if code != 0 {
-		t.Fatalf("doHookClaim = %d, want 0 (stderr=%q)", code, stderr.String())
+	// No work and no --drain-ack is exit 1.
+	if code != 1 {
+		t.Fatalf("doHookClaim = %d, want 1 (stderr=%q)", code, stderr.String())
 	}
-	if claimedID != "step-0" {
-		t.Fatalf("claimed = %q, want step-0 (stderr=%q)", claimedID, stderr.String())
+	if claimedID != "" {
+		t.Fatalf("claimed = %q with its input unread, want no claim (stderr=%q)", claimedID, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), `"action":"work"`) {
-		t.Fatalf("stdout = %q, want a work result", stdout.String())
+	if !strings.Contains(stdout.String(), `"action":"drain"`) {
+		t.Fatalf("stdout = %q, want a drain result", stdout.String())
 	}
 	// One hanging read spends the shared budget; the scan does not start a
 	// second read on a spent budget.

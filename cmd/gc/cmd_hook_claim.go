@@ -2524,7 +2524,7 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") && hookClaimHasIdentity(b.Assignee, identities) &&
-			!beadmeta.HasDispatchHold(b.Labels) {
+			!beadmeta.HasHoldLabel(b.Labels) {
 			return b, nil
 		}
 	}
@@ -2669,9 +2669,9 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 			// Pre-assignment is a decision about what to DO with a bead, and a
 			// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
 			// sibling's required next actor is, by construction, not this
-			// claimant — the same beadmeta.HasDispatchHold answer the hook's
+			// claimant — the same beadmeta.HasHoldLabel answer the hook's
 			// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
-			beadmeta.HasDispatchHold(sibling.Labels) ||
+			beadmeta.HasHoldLabel(sibling.Labels) ||
 			// A pin runs the sibling in this seat's directory, so a sibling
 			// whose evidence binds it to another managed worktree is left
 			// routed for a seat in that worktree, as a fresh claim leaves it.
@@ -2715,6 +2715,12 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 // Candidates that share a workflow root are checked once: the root's verdict
 // is the same for every step. A candidate outside any workflow is not checked
 // at all: there is no root to retire.
+//
+// The same check gates a new pickup (gc-snsf.365): a candidate whose workflow
+// tracks input on a hold is dropped and left queued, so it runs with no new
+// sling once the hold lifts. A failed or unreached check is not proof of no
+// hold, so it drops the candidate too, for this invocation only. A step this
+// session already holds in_progress is not a new pickup and stays.
 func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) []beads.Bead {
 	if (ops.InputVerdict == nil && ops.InputVerdicts == nil) || ops.RetireWorkflow == nil {
 		return candidates
@@ -2744,9 +2750,20 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 	// under it is dropped. A root kept (pending, its check failed, or the
 	// budget did not reach it) has no entry.
 	retiredRoot := map[string]bool{}
+	// unheldRoot records each root whose input was read and is on no hold. A
+	// root or input that no store here has (ErrNotFound, or an absence proof
+	// that could not finish) holds nothing this claim can read.
+	unheldRoot := map[string]bool{}
 	checked := 0
 	settle := func(i int, check hookInputCheck) {
 		checked++
+		var unproven workflowInputUnprovenError
+		switch {
+		case errors.Is(check.Err, beads.ErrNotFound) || errors.As(check.Err, &unproven) || (check.Err == nil && check.Verdict.State != workflowInputHeld):
+			unheldRoot[workflowRootIDForInputCheck(toCheck[i])] = true
+		case check.Err == nil:
+			fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input is on a hold; left queued\n", toCheck[i].ID, check.Verdict.RootID) //nolint:errcheck
+		}
 		if hookRetireCheckedWorkflow(toCheck[i], check, opts, ops, dir, stderr) {
 			retiredRoot[workflowRootIDForInputCheck(toCheck[i])] = true
 		}
@@ -2756,8 +2773,12 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 
 	kept := candidates[:0:0]
 	for _, candidate := range candidates {
-		if hookRetireScanServes(candidate, opts, ops) && retiredRoot[workflowRootIDForInputCheck(candidate)] {
-			continue
+		if rootID := workflowRootIDForInputCheck(candidate); rootID != "" && hookRetireScanServes(candidate, opts, ops) {
+			started := strings.EqualFold(strings.TrimSpace(candidate.Status), "in_progress") &&
+				hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates)
+			if retiredRoot[rootID] || (!unheldRoot[rootID] && !started) {
+				continue
+			}
 		}
 		kept = append(kept, candidate)
 	}
@@ -2961,6 +2982,11 @@ func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, 
 	if missing := unresolvedMemberIDs(tracked); purgeable && len(missing) == len(tracked) {
 		return purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove)
 	}
+	for _, m := range tracked {
+		if !convoy.IsTerminalStatus(m.Status) && beadmeta.HasHoldLabel(m.Labels) {
+			return workflowInputVerdict{RootID: rootID, State: workflowInputHeld}, nil
+		}
+	}
 	settleKey, settleValue := workflowInputSettleRule(root)
 	settled, err := workflowInputMembersSettledWithPolicy(tracked, identityCandidates, func() ([]string, error) {
 		return workflowStepAssignees(graph, rootID)
@@ -3053,7 +3079,7 @@ func workflowInputSettleRule(root beads.Bead) (key, value string) {
 func workflowInputMemberHeld(m beads.Bead) bool {
 	return strings.TrimSpace(m.Status) == "blocked" ||
 		strings.TrimSpace(m.SourceStatus) == "blocked" ||
-		beadmeta.HasDispatchHold(m.Labels)
+		beadmeta.HasHoldLabel(m.Labels)
 }
 
 // workflowInputMemberLeftLane reports whether an unassigned tracked member

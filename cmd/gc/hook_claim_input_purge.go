@@ -20,7 +20,8 @@ type workflowInputState int
 
 const (
 	// workflowInputPending is input still to wait on, or input the check
-	// could not settle: the candidate stays claimable.
+	// could not settle: the candidate stays claimable, unless the check
+	// failed (retireDoneWorkflowCandidates).
 	workflowInputPending workflowInputState = iota
 	// workflowInputComplete is input whose tracked work is terminal, left the
 	// lane declared by the root's settlement metadata (an unassigned settled
@@ -30,6 +31,9 @@ const (
 	// workflowInputPurged is input proven to exist in no store of the city:
 	// the workflow is retired as a hard failure.
 	workflowInputPurged
+	// workflowInputHeld is input with a tracked bead on a hold: the workflow
+	// stays as it is and no new seat picks up its steps (gc-snsf.365).
+	workflowInputHeld
 )
 
 // workflowInputVerdict is the claim-time input check's answer for one
@@ -105,13 +109,23 @@ func workflowInputAbsent(ctx context.Context, legs []workflowInputReader, ids []
 	return absent, nil
 }
 
+// workflowInputUnprovenError marks a failed absence proof. The claim's own
+// stores had already answered that the input is not there, so no hold was
+// left unread by them and the candidate stays claimable.
+type workflowInputUnprovenError struct{ error }
+
+func (e workflowInputUnprovenError) Unwrap() error { return e.error }
+
 // purgedIfProven returns pending as a purged verdict naming ids as the missing
 // input when workflowInputAbsent proves them absent from legs and the rest of
 // the city, and pending unchanged otherwise.
 func purgedIfProven(ctx context.Context, pending workflowInputVerdict, legs []workflowInputReader, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	absent, err := workflowInputAbsent(ctx, legs, ids, prove)
-	if err != nil || !absent {
-		return pending, err
+	if err != nil {
+		return pending, workflowInputUnprovenError{err}
+	}
+	if !absent {
+		return pending, nil
 	}
 	return workflowInputVerdict{RootID: pending.RootID, State: workflowInputPurged, MissingIDs: ids}, nil
 }

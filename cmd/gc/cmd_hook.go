@@ -2058,9 +2058,8 @@ func isSelfBlockedHookCandidate(item map[string]any) bool {
 // hold dimension is filtered here, in the one seam every hook path already runs
 // through (the claim, the cross-store federation, and plain `gc hook`).
 //
-// Only the two canonical values match: each label is trimmed and compared
-// whole, case-insensitively, against the shared beadmeta constants, so
-// unrelated labels that merely look hold-ish (`mpr-human-hold`, the routing
+// Every hold:<value> label matches except hold:cleared (beadmeta.HasHoldLabel),
+// trimmed and case-insensitive, so unrelated labels that merely look hold-ish (`mpr-human-hold`, the routing
 // label `needs-mayor`) are ordinary work and must not be stranded.
 //
 // An absent or null labels field means "no labels", never "unknown" — bd emits
@@ -2068,7 +2067,7 @@ func isSelfBlockedHookCandidate(item map[string]any) bool {
 // is_blocked projection above it.
 //
 // Scope (ga-5736js): this filters what the hook SERVES as work, on every hook
-// path. The controller applies the same predicate (beadmeta.HasDispatchHold)
+// path. The controller applies the same predicate (beadmeta.HasHoldLabel)
 // to assigned OPEN work, so a held OPEN row carries no wake readiness, does not
 // keep its assignee awake, and is not a drain-ack strand. The rest of the
 // assignment's accounting stays hold-transparent: the assigned-work snapshot,
@@ -2089,7 +2088,7 @@ func isHeldHookCandidate(item map[string]any) bool {
 	// claimability gates (assignedOpenWorkHeld, classifyDemandRowClaimability)
 	// answer with the same function, so they cannot drift from what the hook
 	// actually refuses to serve.
-	return beadmeta.HasDispatchHold(labels)
+	return beadmeta.HasHoldLabel(labels)
 }
 
 // isClosedHookCandidate reports whether item is a closed bead. Defense-in-depth

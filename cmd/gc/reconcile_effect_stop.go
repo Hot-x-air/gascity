@@ -307,7 +307,7 @@ func releaseStalledClaim(r *closeReleases, c stalledClaim) {
 		if hit.bead.ID != c.beadID {
 			continue
 		}
-		if c.started && !beadmeta.HasDispatchHold(hit.bead.Labels) {
+		if c.started && !beadmeta.HasHoldLabel(hit.bead.Labels) {
 			fmt.Fprintf(r.stderr, "execution-stalled stop: %s keeps claim %s: the seat records that a turn began it\n", c.row.ID, c.beadID) //nolint:errcheck // best-effort
 			continue
 		}
