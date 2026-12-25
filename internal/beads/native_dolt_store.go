@@ -3596,6 +3596,9 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 	if query.Type != "" {
 		issueType := beadslib.IssueType(query.Type)
 		filter.IssueType = &issueType
+	} else if query.Untyped {
+		var untyped beadslib.IssueType // set but empty: issue_type = ''
+		filter.IssueType = &untyped
 	}
 	if query.Label != "" {
 		filter.Labels = []string{query.Label}

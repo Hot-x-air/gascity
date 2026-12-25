@@ -178,8 +178,8 @@ github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapp
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.53.0/go.mod h1:cSgYe11MCNYunTnRXrKiR/tHc0eoKjICUuWpNZoVCOo=
 github.com/HdrHistogram/hdrhistogram-go v1.1.2 h1:5IcZpTvzydCQeHzK4Ef/D5rrSqwxob0t8PQPMybUNFM=
 github.com/HdrHistogram/hdrhistogram-go v1.1.2/go.mod h1:yDgFjdqOqDEKOvasDdhWNXYg9BVp4O+o5f6V/ehm6Oo=
-github.com/Hot-x-air/beads v1.4.4 h1:z41N+sYx2m6AOWB/UdW1JlQSkyY9EktqjZ59LmpKRa4=
-github.com/Hot-x-air/beads v1.4.4/go.mod h1:j+p1Pz1PqjG0YMUBS0kKOmb4sRjsVG48eesYAXimV0M=
+github.com/Hot-x-air/beads v1.4.5 h1:x++NpBOlXd7iNyVn/jwxtT+skXQHKRAbYXGtObs1Ick=
+github.com/Hot-x-air/beads v1.4.5/go.mod h1:j+p1Pz1PqjG0YMUBS0kKOmb4sRjsVG48eesYAXimV0M=
 github.com/Masterminds/semver/v3 v3.1.1/go.mod h1:VPu/7SZ7ePZ3QOrcuXROw5FAcLl4a0cBrbBpGY/8hQs=
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=

@@ -486,7 +486,7 @@ http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "ht
 # deps.env BD_VERSION and BD_CURRENT_VERSION (v1.4.0): the "current" cell of
 # the bd CLI contract and the bd the integration and acceptance targets put
 # first on PATH. This bd is older than the beads gc links: go.mod replaces it
-# with v1.4.4 of Hot-x-air/beads, which has no release. Their migrations are
+# with v1.4.5 of Hot-x-air/beads, which has no release. Their migrations are
 # identical (internal/beads TestPinnedBeadsMigrationsMatchCLIPin).
 http_archive(
     name = "bd_bin_v1_4_0",

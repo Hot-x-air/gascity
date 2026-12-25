@@ -151,3 +151,27 @@ func sqliteExplainPlan(t *testing.T, s *SQLiteStore, sqlText string, args []any)
 	}
 	return strings.Join(plan, " | ")
 }
+
+// TestSQLiteListUntyped pins ListQuery.Untyped in SQL: with a limit, the page is
+// cut from the untyped rows and not from the typed ones before them.
+func TestSQLiteListUntyped(t *testing.T) {
+	s := newSQLiteGraphApplyStore(t, t.TempDir(), WithSQLiteStoreIDPrefix(sqliteGraphPrefix))
+	if _, err := s.Create(Bead{Title: "typed", Type: "session", Labels: []string{"gc:session"}}); err != nil {
+		t.Fatalf("Create typed: %v", err)
+	}
+	untyped, err := s.Create(Bead{Title: "untyped", Labels: []string{"gc:session"}})
+	if err != nil {
+		t.Fatalf("Create untyped: %v", err)
+	}
+	empty := ""
+	if err := s.Update(untyped.ID, UpdateOpts{Type: &empty}); err != nil {
+		t.Fatalf("clear type: %v", err)
+	}
+	got, err := s.List(ListQuery{Label: "gc:session", Untyped: true, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: 1})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != untyped.ID {
+		t.Fatalf("List = %+v, want %s alone", got, untyped.ID)
+	}
+}

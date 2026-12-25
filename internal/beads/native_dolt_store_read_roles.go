@@ -232,6 +232,14 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 func (s *NativeDoltStore) listPlanRequest(ctx context.Context, reader issueops.Reader, req issueops.ListRequest, tally *nativeListTally) (issueops.IssuePage, error) {
 	page, err := reader.List(ctx, req)
 	tally.noteRequest(req, len(page.Items))
+	var unsupported *beadslib.ErrUnsupported
+	if req.NoType && errors.As(err, &unsupported) {
+		// A backend that cannot select the untyped rows (bd over http) is asked
+		// for the wider set, which ApplyListQuery cuts.
+		req.NoType = false
+		page, err = reader.List(ctx, req)
+		tally.noteRequest(req, len(page.Items))
+	}
 	if err == nil || req.IssueType == "" || !nativeListTypeRefused(err) {
 		return page, err
 	}
@@ -801,6 +809,7 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 	if pushableTypes[query.Type] {
 		req.IssueType = query.Type
 	}
+	req.NoType = query.Untyped && query.Type == ""
 	if nativeListExcludesClosed(query) {
 		req.ExcludeStatus = []string{"closed"}
 	}
@@ -840,7 +849,7 @@ func nativeListLimitPushdown(query ListQuery) int {
 	// Live "open" reaches it only as bd's raw status, nativeListPushesRawOpen),
 	// and a pushed type is dropped again if the backend refuses it. A backing
 	// limit under any of them would cut rows before the residual filter.
-	if query.Status != "" || !query.IncludeClosed || query.Type != "" || query.TierMode != TierBoth {
+	if query.Status != "" || !query.IncludeClosed || query.Type != "" || query.Untyped || query.TierMode != TierBoth {
 		return 0
 	}
 	// SeekAfter, UpdatedBefore, plural Assignees and IDs are Go-side too

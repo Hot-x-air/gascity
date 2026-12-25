@@ -17,7 +17,19 @@ import (
 //
 // Two indexed store.List queries are issued:
 //   - one with Type=BeadType — the authoritative source for session beads
-//   - one with Label=LabelSession — catches repairable Type="" beads
+//   - one with Label=LabelSession — catches repairable Type="" beads; a
+//     non-Live read adds Untyped so it does not read every typed session row a
+//     second time, while a Live read keeps the full label set so a bead whose
+//     type another process repaired is still listed and the cache is refreshed
+//     by the read (a narrower Live read would miss the repaired row through a
+//     recent cache copy)
+//
+// The label leg runs first, so a bead whose empty type is repaired between the
+// two reads is seen by one of them. When a leg did not answer in full (a refused
+// type, a partial result, or an untyped label read that failed outright), the
+// label leg is read again without Untyped, because only it can then supply the
+// typed rows. An untyped read that fails with no row left would otherwise be a
+// hard error and discard the type leg's rows, which the wider label read kept.
 //
 // Results are unioned, deduped by bead ID, and filtered through
 // IsSessionBeadOrRepairable so the returned slice is exactly the set of
@@ -47,11 +59,20 @@ func ListAllSessionBeads(store beads.SessionStore, base beads.ListQuery) ([]bead
 	// base.Limit into each leg independently could return up to 2× the
 	// requested rows or drop the correct top-N when the union spans
 	// both legs.
+
+	byLabelQuery := base
+	byLabelQuery.Type = ""
+	byLabelQuery.Label = LabelSession
+	byLabelQuery.Limit = 0
+	byLabelQuery.Untyped = !base.Live
+	byLabel, labelErr := store.List(byLabelQuery)
+
 	byTypeQuery := base
 	byTypeQuery.Type = BeadType
 	byTypeQuery.Label = ""
 	byTypeQuery.Limit = 0
 	byType, typeErr := store.List(byTypeQuery)
+	typeLegIncomplete := typeErr != nil
 	if beads.IsIssueTypeRefused(typeErr) {
 		// A store whose type registry does not define the session type holds
 		// no row of it (an adopted rig store gc does not serve), so the leg is
@@ -63,11 +84,14 @@ func ListAllSessionBeads(store beads.SessionStore, base beads.ListQuery) ([]bead
 		return nil, fmt.Errorf("listing session beads by type: %w", typeErr)
 	}
 
-	byLabelQuery := base
-	byLabelQuery.Type = ""
-	byLabelQuery.Label = LabelSession
-	byLabelQuery.Limit = 0
-	byLabel, labelErr := store.List(byLabelQuery)
+	// The untyped label read keeps nothing on a store with no damaged bead, so
+	// a tier that fails there comes back as a hard error rather than a partial
+	// result. Read the label leg again without the filter, which is how it
+	// answered before and what still leaves rows after the failure.
+	if typeLegIncomplete || byLabelQuery.Untyped && labelErr != nil && !beads.IsPartialResult(labelErr) {
+		byLabelQuery.Untyped = false
+		byLabel, labelErr = store.List(byLabelQuery)
+	}
 	if labelErr != nil && !beads.IsPartialResult(labelErr) {
 		return nil, fmt.Errorf("listing session beads by label: %w", labelErr)
 	}
@@ -204,10 +228,10 @@ func (s *Store) ListAll(opts ListAllOptions) ([]Info, error) {
 // because the breaker cluster (the session_circuit_* keys) is deliberately NOT
 // on Info (a separate concern from lifecycle-decision facts); the reconciler is
 // the one consumer that needs both, read once per tick from the same bead. A
-// per-id Store.CircuitState Get would break the pinned 0-Get tick budget, and a
-// parallel map[id]CircuitState would break the row-lockstep the dedup pass needs
-// (a retired row must carry its circuit with it), so the row carries both. This
-// mirrors the ListedSession{Info, Response} precedent.
+// per-id Store.CircuitState Get would break the pinned 0-Get tick budget, and
+// a parallel map[id]CircuitState would break the row-lockstep the dedup pass
+// needs (a retired row must carry its circuit with it), so the row carries both.
+// This mirrors the ListedSession{Info, Response} precedent.
 type ReconcileSession struct {
 	Info    Info
 	Circuit CircuitState
