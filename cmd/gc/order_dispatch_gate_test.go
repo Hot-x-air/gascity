@@ -62,17 +62,18 @@ func TestGateOpenWorkBoundedPropagatesGateError(t *testing.T) {
 	}
 }
 
-// slowGateReadStore delays the open-work gate's shared index read, counts its
-// calls, and tracks in-flight reads so a test can wait for the background
-// refresh to finish. It reuses countAndDelayGateQuery (the single direct-sleep
-// site shared by the gate tests) so this file adds no fixed_sleep debt.
+// slowGateReadStore can hold the open-work gate's shared index read until a
+// test releases it, counts its calls, and tracks in-flight reads so a test can
+// wait for the background refresh to finish. It reuses countAndDelayGateQuery
+// (the single direct-sleep site shared by the gate tests) so this file adds no
+// fixed_sleep debt.
 type slowGateReadStore struct {
 	beads.Store
 
 	mu        sync.Mutex
 	gateCalls int
 	active    int
-	delay     time.Duration
+	hold      chan struct{}
 }
 
 func (s *slowGateReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
@@ -80,7 +81,7 @@ func (s *slowGateReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 		return s.Store.List(q)
 	}
 	s.mu.Lock()
-	delay := s.delay
+	hold := s.hold
 	s.active++
 	s.mu.Unlock()
 	defer func() {
@@ -88,14 +89,17 @@ func (s *slowGateReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 		s.active--
 		s.mu.Unlock()
 	}()
-	countAndDelayGateQuery(&s.mu, &s.gateCalls, delay)
+	countAndDelayGateQuery(&s.mu, &s.gateCalls, 0)
+	if hold != nil {
+		<-hold
+	}
 	return s.Store.List(q)
 }
 
-func (s *slowGateReadStore) setGateDelay(d time.Duration) {
+func (s *slowGateReadStore) setGateHold(hold chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.delay = d
+	s.hold = hold
 }
 
 func (s *slowGateReadStore) gateReadsIdle() bool {
@@ -139,7 +143,7 @@ func seedNotDueOrder(t *testing.T, store beads.Store, now time.Time) []orders.Or
 func TestOrderDispatchGateAnswersFromFreshSharedReadWhenRefreshIsSlow(t *testing.T) {
 	prevTimeout := orderGateTimeout
 	prevAge := orderGateMaxAnswerAge
-	orderGateTimeout = 100 * time.Millisecond
+	orderGateTimeout = 200 * time.Millisecond
 	orderGateMaxAnswerAge = 3 * time.Minute
 	defer func() {
 		orderGateTimeout = prevTimeout
@@ -158,7 +162,6 @@ func TestOrderDispatchGateAnswersFromFreshSharedReadWhenRefreshIsSlow(t *testing
 	cityPath := t.TempDir()
 
 	// Tick 1: a fast read fills the shared gate cache; the order is not due.
-	store.setGateDelay(0)
 	ad.dispatch(context.Background(), cityPath, now)
 	ad.drain(context.Background())
 	if got := len(trackingBeads(t, store, "order-run:test-order")); got != 1 {
@@ -167,14 +170,17 @@ func TestOrderDispatchGateAnswersFromFreshSharedReadWhenRefreshIsSlow(t *testing
 	awaitCond(t, func() bool { return sharedGateCacheLen(m.sharedGateIndex()) > 0 }, "shared gate read to finish")
 	awaitCond(t, store.gateReadsIdle, "tick 1 gate read to finish")
 
-	// Tick 2: the shared read now takes 5x orderGateTimeout, but the fresh
+	// Tick 2: hold the shared read well past orderGateTimeout, but the fresh
 	// snapshot from tick 1 must still let the due order through its gate.
-	store.setGateDelay(500 * time.Millisecond)
+	hold := make(chan struct{})
+	store.setGateHold(hold)
 	ad.dispatch(context.Background(), cityPath, now.Add(31*time.Minute))
 	ad.drain(context.Background())
 	if got := len(trackingBeads(t, store, "order-run:test-order")); got != 2 {
+		close(hold)
 		t.Fatalf("tick 2: order-run beads = %d, want seed + tracking bead (gate must answer from the fresh shared read, not time out)", got)
 	}
+	close(hold)
 	awaitCond(t, store.gateReadsIdle, "tick 2 background refresh to finish")
 }
 
@@ -185,7 +191,7 @@ func TestOrderDispatchGateAnswersFromFreshSharedReadWhenRefreshIsSlow(t *testing
 func TestOrderDispatchGateFailsClosedWithoutFreshSharedRead(t *testing.T) {
 	prevTimeout := orderGateTimeout
 	prevAge := orderGateMaxAnswerAge
-	orderGateTimeout = 100 * time.Millisecond
+	orderGateTimeout = 200 * time.Millisecond
 	orderGateMaxAnswerAge = 3 * time.Minute
 	defer func() {
 		orderGateTimeout = prevTimeout
@@ -203,7 +209,6 @@ func TestOrderDispatchGateFailsClosedWithoutFreshSharedRead(t *testing.T) {
 	m := ad.(*memoryOrderDispatcher)
 	cityPath := t.TempDir()
 
-	store.setGateDelay(0)
 	ad.dispatch(context.Background(), cityPath, now)
 	ad.drain(context.Background())
 	awaitCond(t, func() bool { return sharedGateCacheLen(m.sharedGateIndex()) > 0 }, "shared gate read to finish")
@@ -218,12 +223,15 @@ func TestOrderDispatchGateFailsClosedWithoutFreshSharedRead(t *testing.T) {
 	}
 	cache.mu.Unlock()
 
-	store.setGateDelay(500 * time.Millisecond)
+	hold := make(chan struct{})
+	store.setGateHold(hold)
 	ad.dispatch(context.Background(), cityPath, now.Add(31*time.Minute))
 	ad.drain(context.Background())
 	if got := len(trackingBeads(t, store, "order-run:test-order")); got != 1 {
+		close(hold)
 		t.Fatalf("expired snapshot must not dispatch: order-run beads = %d, want the seed only", got)
 	}
+	close(hold)
 	awaitCond(t, store.gateReadsIdle, "tick 2 background refresh to finish")
 }
 
