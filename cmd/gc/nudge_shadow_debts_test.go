@@ -323,11 +323,11 @@ func TestNudgeAckShadowWritesDoNotBlockProducers(t *testing.T) {
 	h := newNQCharHarness(t)
 	enqueueAndClaimForTest(t, h, "n-1", "n-2", "n-3")
 	gated := &gatedShadowStore{Store: h.store(), entered: make(chan struct{}), gate: make(chan struct{})}
-	prevOpen := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-		return beads.NudgesStore{Store: gated}, gated
+	prevOpen := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		return beads.NudgesStore{Store: gated}, gated, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpen })
 
 	acked := make(chan error, 1)
 	go func() {
@@ -414,11 +414,11 @@ func TestNudgeAckTailInsideAHookEndsBeforeTheDeadline(t *testing.T) {
 	h := newNQCharHarness(t)
 	enqueueAndClaimForTest(t, h, "n-1", "n-2")
 	gated := &gatedShadowStore{Store: h.store(), entered: make(chan struct{}), gate: make(chan struct{})}
-	prevOpen := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-		return beads.NudgesStore{Store: gated}, gated
+	prevOpen := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		return beads.NudgesStore{Store: gated}, gated, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpen })
 	abandoned := make(chan (<-chan struct{}), 1)
 	prevAbandoned := nudgeHookTailAbandoned
 	nudgeHookTailAbandoned = func(done <-chan struct{}) { abandoned <- done }
@@ -471,7 +471,7 @@ func TestNudgeAckTailInsideAHookEndsBeforeTheDeadline(t *testing.T) {
 		}
 	}
 	t.Setenv(hookDeadlineEnv, "")
-	openOwnedNudgeBeadStore = prevOpen
+	openOwnedNudgeBeadStoreErr = prevOpen
 	if err := controllerPassForTest(h, time.Now().Add(nudgeShadowPayLease+time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -520,11 +520,11 @@ func TestNudgeHookTailPaysThroughAStoreItOpens(t *testing.T) {
 	enqueueAndClaimForTest(t, h, "n-1")
 	gate := make(chan struct{})
 	own := &gatedShadowStore{Store: h.store(), entered: make(chan struct{}), gate: gate}
-	prevOpen := openOwnedNudgeBeadStore
-	openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-		return beads.NudgesStore{Store: own}, own
+	prevOpen := openOwnedNudgeBeadStoreErr
+	openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
+		return beads.NudgesStore{Store: own}, own, nil
 	}
-	t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
+	t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpen })
 	caller := &closingCallerStore{gatedShadowStore: gatedShadowStore{Store: h.store(), entered: make(chan struct{}), gate: gate}}
 	abandoned := make(chan (<-chan struct{}), 1)
 	prevAbandoned := nudgeHookTailAbandoned

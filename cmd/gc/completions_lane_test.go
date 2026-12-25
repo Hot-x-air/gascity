@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -124,7 +125,7 @@ func TestCompletionReconcileInputsNarrowToTheInfraStoreOnTheRuntimePlane(t *test
 		eventProv:     events.NewFake(),
 	}
 
-	ep, runtimeFan := cs.completionReconcileInputs(runtimePlane)
+	ep, runtimeFan, _ := cs.completionReconcileInputs(runtimePlane)
 	if ep == nil {
 		t.Fatal("no event provider; the fixture cannot express the invariant")
 	}
@@ -133,7 +134,7 @@ func TestCompletionReconcileInputsNarrowToTheInfraStoreOnTheRuntimePlane(t *test
 	}
 	// Control: the convergence lane keeps every store, so "one leg" above is a
 	// narrowing and not a fan that collapsed for some other reason.
-	_, reconcileFan := cs.completionReconcileInputs(reconcilePlane)
+	_, reconcileFan, _ := cs.completionReconcileInputs(reconcilePlane)
 	if len(reconcileFan) <= len(runtimeFan) {
 		t.Fatalf("the convergence lane fans out to %d store(s) and the runtime plane to %d; the planes are not distinguishable",
 			len(reconcileFan), len(runtimeFan))
@@ -385,12 +386,9 @@ func TestCompletionsSweepReportsWhyItWasDue(t *testing.T) {
 
 // TestCompletionsLaneForceBeforeFirstSweepStaysStartup pins Finding 2's fix: a
 // feed-gap force that arrives BEFORE the lane's first sweep must not demote that
-// boot sweep from startup to cursor-gap. Only a startup-labeled sweep sets
-// VisitStamped (executionevent's per-boot pass that re-examines converged
-// stamps), so a cursor-gap-labeled first sweep would skip stamped roots and the
-// stale-stamp heal would never run on the one sweep that could — nullifying the
-// "startup sweeps heal stale stamps" property. sweepDue keeps startup ahead of
-// forced until the first full sweep completes.
+// boot sweep from startup to cursor-gap: the summary line and the trace field
+// would then report a gap for every boot. sweepDue keeps startup ahead of forced
+// until the first full sweep completes.
 func TestCompletionsLaneForceBeforeFirstSweepStaysStartup(t *testing.T) {
 	now := time.Now()
 	lane := newCompletionsLane()
@@ -401,7 +399,7 @@ func TestCompletionsLaneForceBeforeFirstSweepStaysStartup(t *testing.T) {
 
 	reason, due := lane.sweepDue(now)
 	if !due || reason != backstopReasonStartup {
-		t.Fatalf("a force before the first sweep left it due=%t reason=%q, want due with reason %q — a cursor-gap boot sweep suppresses VisitStamped and skips stamped roots", due, reason, backstopReasonStartup)
+		t.Fatalf("a force before the first sweep left it due=%t reason=%q, want due with reason %q", due, reason, backstopReasonStartup)
 	}
 
 	// Once the first full traversal completes, sweepRan latches and the force is
@@ -733,5 +731,27 @@ func TestCityRuntimeRunWaitsForTheCompletionsDeltaPass(t *testing.T) {
 	}
 	if got := cr.completionsLaneOf().deltaFields(time.Now()); got["named_roots"] != 1 || got["delta_last_unread"] != 1 {
 		t.Fatalf("trace fields after the canceled pass = %v, want the second root still named", got)
+	}
+}
+
+// TestCompletionSweepWindowsSurviveRestart: what one controller saved, the next
+// one loads; with nothing saved, or a file it cannot read, it starts with none.
+func TestCompletionSweepWindowsSurviveRestart(t *testing.T) {
+	city := t.TempDir()
+	cr := &CityRuntime{cityPath: city, stderr: io.Discard}
+	if got := cr.loadCompletionSweepWindows(); len(got) != 0 {
+		t.Fatalf("windows before any save = %v, want none", got)
+	}
+	want := time.Date(2026, 12, 25, 1, 2, 3, 4, time.UTC)
+	cr.saveCompletionSweepWindows(map[string]time.Time{"rig:a": want})
+	next := &CityRuntime{cityPath: city, stderr: io.Discard}
+	if got := next.loadCompletionSweepWindows()["rig:a"]; !got.Equal(want) {
+		t.Fatalf("loaded window = %s, want %s", got, want)
+	}
+	if err := os.WriteFile(next.completionSweepWindowsPath(), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := next.loadCompletionSweepWindows(); len(got) != 0 {
+		t.Fatalf("windows from a broken file = %v, want none", got)
 	}
 }

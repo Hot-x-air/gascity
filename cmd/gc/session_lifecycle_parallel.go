@@ -714,6 +714,9 @@ type asyncStartTracker struct {
 	// admitted counts the starts handed out by start and not yet finished, for
 	// busy. It is read without mu, from the controller's tick.
 	admitted atomic.Int64
+	// drainAckStopQueued is set when a drain-ack stop is queued, and taken by
+	// the tick's honor_drain_acks step, which then has a row to look for.
+	drainAckStopQueued atomic.Bool
 }
 
 func (t *asyncStartTracker) start() (func(), bool) {
@@ -758,10 +761,19 @@ func (t *asyncStartTracker) startDrainAckStop(key string) (func(), bool) {
 		t.drainAckStopKeys.Delete(key)
 		return nil, false
 	}
+	t.drainAckStopQueued.Store(true)
 	return func() {
 		t.drainAckStopKeys.Delete(key)
 		done()
 	}, true
+}
+
+// drainAckStopRunning reports a drain-ack stop, ordinary or forceful, that has
+// not ended yet for the session drainAckAsyncStopKey names.
+func (t *asyncStartTracker) drainAckStopRunning(key string) bool {
+	_, ordinary := t.drainAckStopKeys.Load(key)
+	_, forceful := t.drainAckStopKeys.Load(drainAckEscalationKeyPrefix + key)
+	return ordinary || forceful
 }
 
 func (t *asyncStartTracker) wait(timeout time.Duration) bool {

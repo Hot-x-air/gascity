@@ -88,6 +88,37 @@ func (c *City) Init(provider string) {
 	})
 }
 
+// InitUsage is the measured cost of one City.Init invocation. CPU is the
+// user+system time of the gc process across attempts; Elapsed is total
+// wall-clock time including proxy-stall wait, reset and retry; Retries is the
+// number of proxy-stall retries performed (0 or 1).
+type InitUsage struct {
+	CPU     time.Duration
+	Elapsed time.Duration
+	Retries int
+}
+
+// InitWithUsage is Init and returns the init's measured cost. A fast-path
+// test gated on CPU judges work done, not scheduler delay; Elapsed (including
+// proxy wait and retry) and Retries stay visible alongside it without becoming
+// a hard gate on noisy shared-runner wall-clock time.
+func (c *City) InitWithUsage(provider string) InitUsage {
+	c.t.Helper()
+	args := []string{"init", "--skip-provider-readiness"}
+	if provider != "" {
+		args = append(args, "--provider", provider)
+	}
+	args = append(args, c.Dir)
+	out, usage, err := c.runInitUsage(args...)
+	if err != nil {
+		c.t.Fatalf("gc init failed: %v\n%s", err, out)
+	}
+	c.t.Cleanup(func() {
+		c.cleanupRuntime()
+	})
+	return usage
+}
+
 // InitSingleStore is Init with --storage=single: the city keeps every storage
 // class on its work ledger instead of being born split, for tests whose
 // subject is single-store behavior.
