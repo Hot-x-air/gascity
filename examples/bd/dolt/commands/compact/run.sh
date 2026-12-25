@@ -3389,6 +3389,9 @@ check_preflight_branch() {
   fi
 
   if [ "$pb_found" = "$pb_kept" ]; then
+    # Under a quarantine marker the marker logic owns the branch: its auto-clear
+    # reads the old history there.
+    ! has_compact_marker "$quarantine_dir" "$db" || return 0
     if [ -n "$dry_run" ]; then
       printf 'compact: db=%s preflight branch=%s is proven equal to HEAD history — dry-run (would drop it)\n' "$db" "$pb_ref"
       return 0
@@ -3402,10 +3405,15 @@ check_preflight_branch() {
   printf 'compact: db=%s preflight branch=%s commit=%s is not proven equal to HEAD=%s — keeping the branch, quarantine. Compare them with DOLT_DIFF; to accept HEAD delete the branch and the quarantine marker\n' \
     "$db" "$pb_ref" "$pb_pin" "$pb_head" >&2
   [ -z "$dry_run" ] || return 1
-  head="$pb_pin"
-  flatten_head="$pb_head"
-  flatten_preflight_ref="$pb_ref"
-  write_quarantine_marker "$db" "preflight branch not proven equal to HEAD" || return 1
+  # An existing marker keeps its evidence. Either way the quarantine is
+  # reported here, so alerts keep their cadence and no auto-clear runs.
+  if ! has_compact_marker "$quarantine_dir" "$db"; then
+    head="$pb_pin"
+    flatten_head="$pb_head"
+    flatten_preflight_ref="$pb_ref"
+    write_quarantine_marker "$db" "preflight branch not proven equal to HEAD" || return 1
+  fi
+  report_existing_quarantine "$db"
   return 1
 }
 

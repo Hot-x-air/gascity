@@ -181,6 +181,9 @@ esac
 			t.Fatalf("run after an unchecked flatten succeeded\n%s\n%s", first, second)
 		}
 		kept(second)
+		if !strings.Contains(second, "integrity quarantine marker exists") {
+			t.Fatalf("the quarantine is not reported\n%s", second)
+		}
 		// An operator who only clears the marker gets the same answer.
 		if err := os.RemoveAll(filepath.Join(city.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine")); err != nil {
 			t.Fatal(err)
