@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -3565,6 +3566,42 @@ func TestSlingAttachGraphFormulaSecondBareBeadTargetLaunchBlocksAsDuplicate(t *t
 	}
 	if live := liveGraphV2Roots(t, deps.Store); len(live) != 1 {
 		t.Fatalf("live graph roots = %d, want exactly 1 (no duplicate launched); roots=%+v", len(live), live)
+	}
+}
+
+// A convoy the caller passes in is not fresh: it is still searched, so a second
+// sling of it returns the workflow it has (gc-37lb3u).
+func TestSlingAttachGraphFormulaSameCallerConvoyReusesItsRoot(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	source, err := deps.Store.Create(beads.Bead{Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convoy, err := graphv2.CreateSingleItemInputConvoy(beadstest.Work(deps.Store), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+	first, err := s.AttachFormula(context.Background(), "graph-work", convoy.ID, a, FormulaOpts{})
+	if err != nil {
+		t.Fatalf("first AttachFormula: %v", err)
+	}
+	if first.WorkflowID == "" {
+		t.Fatal("first launch: WorkflowID empty, want a live workflow root")
+	}
+	second, err := s.AttachFormula(context.Background(), "graph-work", convoy.ID, a, FormulaOpts{})
+	if err != nil {
+		t.Fatalf("second AttachFormula: %v", err)
+	}
+	if second.WorkflowID != first.WorkflowID {
+		t.Fatalf("second WorkflowID = %q, want the first, %q", second.WorkflowID, first.WorkflowID)
+	}
+	if live := liveGraphV2Roots(t, deps.Store); len(live) != 1 {
+		t.Fatalf("live graph roots = %d, want exactly 1; roots=%+v", len(live), live)
 	}
 }
 
