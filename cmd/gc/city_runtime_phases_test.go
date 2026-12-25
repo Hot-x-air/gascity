@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/usage"
@@ -400,6 +401,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase reap_stale_session_beads",
 				"controller.tick.phase reap_closed_bead_worktrees",
 				"controller.tick.phase finalize_drain_ack_stop_pending",
+				"controller.tick.phase honor_drain_acks",
 				"demand_snapshot.load load_demand_snapshot",
 				"session_snapshot.load load_session_snapshot.after_demand",
 				"desired_state.build refresh_desired_state.before_sync",
@@ -422,6 +424,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 				"controller.tick.phase bead_reconcile.nudge_stalled_pool_claims",
 				"controller.tick.phase bead_reconcile_tick",
+				"controller.tick.phase honor_drain_acks",
 				"controller.tick.phase reconcile_execution_completions",
 				"controller.tick.phase wisp_gc",
 				"controller.tick.phase workspace_service_tick",
@@ -461,6 +464,8 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
+				"List status=open type=session label= metadata= include_closed=false live=false",
+				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 				"List status= type=spec label= metadata= include_closed=true live=true",
 				"List status= type= label= metadata=gc.kind include_closed=true live=true",
 				"List status=closed type=molecule label= metadata= include_closed=false live=false",
@@ -497,6 +502,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase sweep_process_table_orphans",
 				"controller.tick.phase reap_stale_session_beads",
 				"controller.tick.phase finalize_drain_ack_stop_pending",
+				"controller.tick.phase honor_drain_acks",
 				"demand_snapshot.load load_demand_snapshot",
 				"session_snapshot.load load_session_snapshot.after_demand",
 				"desired_state.build refresh_desired_state.before_sync",
@@ -517,6 +523,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 				"controller.tick.phase bead_reconcile.nudge_stalled_pool_claims",
 				"controller.tick.phase bead_reconcile_tick",
+				"controller.tick.phase honor_drain_acks",
 				"controller.tick.phase reconcile_execution_completions",
 				"controller.tick.phase workspace_service_tick",
 				"controller.tick.phase process_convergence_requests",
@@ -552,6 +559,8 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
+				"List status=open type=session label= metadata= include_closed=false live=false",
+				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 			},
 		},
 	} {
@@ -593,12 +602,14 @@ func TestCityRuntimeTickLegacyPhaseSequenceUnchanged(t *testing.T) {
 		"reap_stale_session_beads (session)",
 		"reap_closed_bead_worktrees",
 		"finalize_drain_ack_stop_pending (session)",
+		"honor_drain_acks.before_demand (session)",
 		"demand_desired_state_and_sync (session)",
 		"reap_stale_extmsg_bindings",
 		"reap_stale_extmsg_participants",
 		"refresh_desired_state (session)",
 		"apply_soft_reload_acceptance (session)",
 		"bead_reconcile_tick (session)",
+		"honor_drain_acks.after_reconcile (session)",
 		"retire_suspended_rig_scopes",
 		"reconcile_execution_completions",
 		"wisp_gc",
@@ -1195,6 +1206,147 @@ func TestCityRuntimeCorpseCleanupSkipsReloadWhenNothingCleaned(t *testing.T) {
 			}
 			if !cleanup {
 				t.Fatalf("no cleanup_dead_runtime_session_corpses record in:\n\t%s", strings.Join(ops, "\n\t"))
+			}
+		})
+	}
+}
+
+// flakyLivenessProvider fails every liveness read once unreadable is set.
+type flakyLivenessProvider struct {
+	runtime.Provider
+	unreadable *atomic.Bool
+}
+
+func (p flakyLivenessProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if p.unreadable.Load() {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLiveness(p.Provider, name, processNames), nil
+}
+
+// Kills: a finished pool seat keeping its slot until a later pass
+// (gc-snsf.438.5). A seat that acked its own drain before the pass is closed
+// before the demand build, which is what creates its replacement; one that acks
+// after the pass's bead reconcile is closed by the same pass. An ack that leaves
+// something to decide, a runtime that survived its stop or cannot be read, a
+// stop still running and a seat woken again are all still open after the step
+// before the demand build (what the rest of the pass does with them is its own).
+func TestCityRuntimeTickClosesDrainAckedSeatInTheSamePass(t *testing.T) {
+	const demand, afterReconcile = "demand_desired_state_and_sync", "honor_drain_acks.after_reconcile"
+	for _, tc := range []struct {
+		name      string
+		ackBefore string // the phase the seat acks before; "" is before the pass
+		setup     func(t *testing.T, cr *CityRuntime, store beads.Store, fake *runtime.Fake, id string)
+		stopEnds  func(cr *CityRuntime, store beads.Store, id string, unreadable *atomic.Bool)
+		wantOpen  bool
+	}{
+		{name: "acked before the pass"},
+		{name: "acked after the pass's bead reconcile", ackBefore: afterReconcile},
+		{name: "runtime survives the stop", wantOpen: true, setup: func(_ *testing.T, _ *CityRuntime, _ beads.Store, fake *runtime.Fake, id string) {
+			fake.StopLeavesRunning = map[string]bool{"worker-" + id: true}
+		}},
+		{name: "runtime unreadable after the stop", wantOpen: true, stopEnds: func(_ *CityRuntime, _ beads.Store, _ string, unreadable *atomic.Bool) {
+			unreadable.Store(true)
+		}},
+		{name: "another stop of it still running", wantOpen: true, stopEnds: func(cr *CityRuntime, _ beads.Store, id string, _ *atomic.Bool) {
+			if done, ok := cr.asyncStops.startDrainAckStop(drainAckEscalationKeyPrefix + drainAckAsyncStopKey(id, "worker-"+id)); ok {
+				time.AfterFunc(time.Second, done)
+			}
+		}},
+		{name: "woken again", wantOpen: true, stopEnds: func(_ *CityRuntime, store beads.Store, id string, _ *atomic.Bool) {
+			_ = store.SetMetadataBatch(id, map[string]string{"state": "awake", "state_reason": "creation_complete"})
+		}},
+		{name: "holds work", wantOpen: true, setup: func(t *testing.T, _ *CityRuntime, store beads.Store, _ *runtime.Fake, id string) {
+			work, err := store.Create(beads.Bead{Title: "claimed step", Type: "task", Assignee: id})
+			if err != nil {
+				t.Fatalf("Create(work): %v", err)
+			}
+			status := "in_progress"
+			if err := store.Update(work.ID, beads.UpdateOpts{Status: &status}); err != nil {
+				t.Fatalf("Update(work): %v", err)
+			}
+		}},
+		{name: "ack of an earlier incarnation", wantOpen: true, setup: func(t *testing.T, _ *CityRuntime, store beads.Store, _ *runtime.Fake, id string) {
+			if err := store.SetMetadataBatch(id, map[string]string{"instance_token": "a-later-token"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, store, fake, id := newDeadRuntimeCorpseFixture(t)
+			name := "worker-" + id
+			delete(fake.Zombies, name)
+			if err := store.SetMetadataBatch(id, map[string]string{"instance_token": "seat-token"}); err != nil {
+				t.Fatal(err)
+			}
+			unreadable := &atomic.Bool{}
+			cr.sp = flakyLivenessProvider{Provider: cr.sp, unreadable: unreadable}
+			ack := func() {
+				for k, v := range map[string]string{
+					"GC_INSTANCE_TOKEN":               "seat-token",
+					drainAckRequesterInstanceTokenKey: drainAckInstanceTokenDigest("seat-token"),
+					reconcilerDrainAckSourceKey:       drainAckSourceAgentValue,
+					"GC_DRAIN_ACK":                    "1",
+				} {
+					if err := fake.SetMeta(name, k, v); err != nil {
+						t.Fatalf("SetMeta(%s): %v", k, err)
+					}
+				}
+			}
+
+			timeout, wait, poke := drainAckStopConfirmDeadTimeout, drainAckStepWait, drainAckAsyncStopPokeController
+			drainAckStopConfirmDeadTimeout, drainAckStepWait = 10*time.Millisecond, 2*time.Second
+			if tc.name == "another stop of it still running" {
+				drainAckStepWait = 50 * time.Millisecond
+			}
+			// The stop pokes as its last act, before it counts as ended.
+			drainAckAsyncStopPokeController = func(string, reconcilekey.Key) error {
+				if tc.stopEnds != nil {
+					tc.stopEnds(cr, store, id, unreadable)
+				}
+				return nil
+			}
+			t.Cleanup(func() {
+				cr.asyncStops.wait(10 * time.Second)
+				drainAckStopConfirmDeadTimeout, drainAckStepWait, drainAckAsyncStopPokeController = timeout, wait, poke
+			})
+			if tc.setup != nil {
+				tc.setup(t, cr, store, fake, id)
+			}
+
+			open := func() bool {
+				row, err := store.Get(id)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", id, err)
+				}
+				return row.Status != "closed"
+			}
+			openAtDemand := false
+			var phases []tickPhase
+			for _, phase := range legacyTickPhases {
+				if phase.name == tc.ackBefore {
+					phases = append(phases, tickPhase{name: "test: ack", run: func(*CityRuntime, *tickPass) bool { ack(); return false }})
+				}
+				if phase.name == demand {
+					phases = append(phases, tickPhase{name: "test: look", run: func(*CityRuntime, *tickPass) bool { openAtDemand = open(); return false }})
+				}
+				phases = append(phases, phase)
+			}
+			if tc.ackBefore == "" {
+				ack()
+			}
+			lastProviderName, prevPoolRunning := "fake", map[string]bool{}
+			p := &tickPass{ctx: context.Background(), dirty: &atomic.Bool{}, lastProviderName: &lastProviderName, cityRoot: cr.cityPath, prevPoolRunning: &prevPoolRunning, trigger: "patrol"}
+			if !cr.runTickPhases(p, phases) {
+				t.Fatal("the pass stopped early")
+			}
+
+			if wantAtDemand := tc.wantOpen || tc.ackBefore != ""; openAtDemand != wantAtDemand {
+				t.Fatalf("seat row open = %v at the demand build, want %v", openAtDemand, wantAtDemand)
+			}
+			if !tc.wantOpen && open() {
+				row, _ := store.Get(id)
+				t.Fatalf("seat row still open after the pass (state %q, reason %q)", row.Metadata["state"], row.Metadata["state_reason"])
 			}
 		})
 	}

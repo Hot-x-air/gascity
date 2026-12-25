@@ -450,6 +450,7 @@ go_library(
         "doltlite_store_default.go",
         "drain_ack_escalation.go",
         "drain_fence_unavailable.go",
+        "drain_ack_step.go",
         "drain_reminder.go",
         "drift.go",
         "drift_client.go",
