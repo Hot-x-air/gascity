@@ -136,12 +136,14 @@ py_test(
     name = "timing_gate_test",
     size = "medium",
     timeout = "long",
-    srcs = ["test/timinggate/timing_gate_test.py"],
+    srcs = ["//test:timinggate/timing_gate_test.py"],
     data = glob(["schemas/timing-gate/**"]) + [
         "schemas/metadata-lookup-index/common.sh",
         "schemas/metadata-lookup-index/migrate.sh",
+        # metadata-lookup-index/common.sh sources it.
+        "schemas/wisps-composite-index/common.sh",
     ],
-    main = "test/timinggate/timing_gate_test.py",
+    main = "//test:timinggate/timing_gate_test.py",
 )
 
 go_library(
