@@ -12,6 +12,8 @@ exports_files(
         "bazel-hermeticity.toml",
         "test-resource-counts.toml",
         "test-resources.toml",
+        # //:timing_gate_test runs it.
+        "timinggate/timing_gate_test.py",
     ],
     visibility = ["//visibility:public"],
 )

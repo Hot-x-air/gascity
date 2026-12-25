@@ -130,6 +130,22 @@ py_test(
     main = ".github/workflows/scripts/test_security_scan_gate.py",
 )
 
+# schemas/timing-gate: make-copy.sh, fill.py and gate.sh against stand-ins for
+# dolt, gc and bd, and the refusal of the indexes that failed the gate.
+py_test(
+    name = "timing_gate_test",
+    size = "medium",
+    timeout = "long",
+    srcs = ["//test:timinggate/timing_gate_test.py"],
+    data = glob(["schemas/timing-gate/**"]) + [
+        "schemas/metadata-lookup-index/common.sh",
+        "schemas/metadata-lookup-index/migrate.sh",
+        # metadata-lookup-index/common.sh sources it.
+        "schemas/wisps-composite-index/common.sh",
+    ],
+    main = "//test:timinggate/timing_gate_test.py",
+)
+
 go_library(
     name = "gascity",
     srcs = ["schemas_embed.go"],
@@ -288,6 +304,16 @@ go_library(
         "schemas/perf/run/result.schema.json",
         "schemas/perf/session-new/result.schema.json",
         "schemas/analyze/work-record/result.schema.json",
+        "schemas/metadata-lookup-index/README.md",
+        "schemas/timing-gate/README.md",
+        "schemas/timing-gate/claim.sh",
+        "schemas/timing-gate/claimcity/agent.toml",
+        "schemas/timing-gate/claimcity/city.toml",
+        "schemas/timing-gate/claimcity/pack.toml",
+        "schemas/timing-gate/fill.py",
+        "schemas/timing-gate/gate.sh",
+        "schemas/timing-gate/make-copy.sh",
+        "schemas/timing-gate/state.sh",
     ],
     importpath = "github.com/gastownhall/gascity",
     visibility = ["//visibility:public"],

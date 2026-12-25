@@ -1,0 +1,8 @@
+# The claim city of the timing gate: one pool, no rig, no order.
+[workspace]
+provider = "pi"
+
+[providers]
+[providers.pi]
+base = "builtin:pi"
+ready_delay_ms = 0

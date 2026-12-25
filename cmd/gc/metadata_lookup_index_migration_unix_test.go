@@ -146,6 +146,7 @@ func (h *metadataIndexHarness) run(script string, fault *metadataIndexFault) (st
 		fmt.Sprintf("GC_DOLT_PORT=%d", h.port),
 		"GC_DOLT_USER=root",
 		"GC_DOLT_PASSWORD=",
+		"GC_TIMING_GATE_PASSED=1", // a scratch server, never a live store
 		"REAL_DOLT="+h.dolt,
 		"DOLT_BIN="+h.double,
 	)
