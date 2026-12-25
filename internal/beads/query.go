@@ -124,6 +124,11 @@ type ListQuery struct {
 	// Legacy beads with zero UpdatedAt fall back to CreatedAt. Purge callers
 	// using CachingStore must also set Live: true to avoid stale cached timestamps.
 	UpdatedBefore time.Time
+	// UpdatedAfter matches beads whose UpdatedAt is after this timestamp, with
+	// the same CreatedAt fallback and the same need for Live as UpdatedBefore.
+	// Some backends compare in whole seconds, so a caller that must not miss a
+	// change at the boundary passes a slightly earlier time.
+	UpdatedAfter  time.Time
 	Limit         int
 	IncludeClosed bool
 	AllowScan     bool
@@ -260,6 +265,7 @@ func (q ListQuery) HasFilter() bool {
 		len(q.Metadata) > 0 ||
 		!q.CreatedBefore.IsZero() ||
 		!q.UpdatedBefore.IsZero() ||
+		!q.UpdatedAfter.IsZero() ||
 		q.SeekAfter != nil
 }
 
@@ -337,6 +343,9 @@ func (q ListQuery) Matches(b Bead) bool {
 		return false
 	}
 	if !q.UpdatedBefore.IsZero() && !beadUpdatedReferenceTime(b).Before(q.UpdatedBefore) {
+		return false
+	}
+	if !q.UpdatedAfter.IsZero() && !beadUpdatedReferenceTime(b).After(q.UpdatedAfter) {
 		return false
 	}
 	if q.SeekAfter != nil && !q.SeekAfter.After(b, q.Sort) {
