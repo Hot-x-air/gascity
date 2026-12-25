@@ -3441,15 +3441,6 @@ defer_writer_race_after_flatten() {
       "$db" "${current_head:-<empty>}" >&2
     return 1
   fi
-  # This run verified the flattened state and proved preservation: record why
-  # the branch may go, then drop it so the retry's full GC can reclaim the old
-  # history. A run that dies before the marker exists keeps the branch.
-  defer_marker=$(compact_marker_path "$pending_gc_dir" "$db")
-  {
-    printf 'preflight_proven_head=%s\n' "$flatten_head"
-    printf 'preflight_proven_ref=%s\n' "$(preflight_evidence_ref "$db" || true)"
-  } >> "$defer_marker"
-  unpin_preflight_evidence "$db"
   preserve_head_after_writer_race_defer "$db" "$flatten_head" || true
   return 0
 }
@@ -4691,6 +4682,8 @@ flatten_database() {
           rm -f "$preflight_tmp"
           return 1
         fi
+        # Every table matched the preflight snapshot: the old history is proven.
+        unpin_preflight_evidence "$db"
         rm -f "$preflight_tmp"
         return 0
       fi
@@ -4733,6 +4726,8 @@ flatten_database() {
       rm -f "$preflight_tmp"
       return 1
     fi
+    # Every table matched the preflight snapshot: the old history is proven.
+    unpin_preflight_evidence "$db"
     rm -f "$preflight_tmp"
     return 0
   fi

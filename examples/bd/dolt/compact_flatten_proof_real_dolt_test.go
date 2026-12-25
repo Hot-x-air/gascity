@@ -231,3 +231,33 @@ exec "$real" "$@"
 		t.Fatalf("rows in HEAD = %q\n%s", got, out)
 	}
 }
+
+// A writer commits before the flatten, which also loses a row. The run may
+// take the drift for the writer's, so the old history must outlive that
+// inference and every later run.
+func TestCompactRealDoltWriterRaceDoesNotExcuseALossyFlatten(t *testing.T) {
+	_, flatten := compactorSteps(t)
+	city := startSafetyCity(t)
+	lossy, _ := city.withFault(flatten, `n=$#
+while [ "$n" -gt 0 ]; do arg=$1; shift; set -- "$@" "${arg%%CALL DOLT_COMMIT*}"; n=$((n - 1)); done
+"$real" "$@"
+writer "DELETE FROM a WHERE id = 3; CALL DOLT_COMMIT('-Am', 'compaction: flatten history')"
+exit 0`)
+	// This writer goes straight to Dolt, so the inner wrapper does not count it.
+	raced, _ := lossy.withFault(flatten-1, fmt.Sprintf(`(real=%q; writer "INSERT INTO a VALUES (500), (501); CALL DOLT_COMMIT('-Am', 'writer commit')")`, city.doltPath))
+	first, _ := raced.compact()
+	second, _ := city.compact()
+	third, _ := city.compact()
+	if got := city.rows("HEAD"); got != "1 2 500 501" {
+		t.Fatalf("fixture: HEAD rows = %q, want the flatten to have lost row 3\n%s", got, first)
+	}
+	if got := city.query("SELECT COUNT(*) FROM dolt_log")[0]; got != "2" {
+		t.Fatalf("fixture: %s commits, want the loss inside the flatten commit\n%s", got, first)
+	}
+	if got := city.query("SELECT COUNT(*) FROM dolt_branches WHERE name = '" + preflightBranch + "'")[0]; got != "1" {
+		t.Fatalf("old history deleted\n%s\n%s\n%s", first, second, third)
+	}
+	if got := city.rows(preflightBranch); got != "1 2 3" {
+		t.Fatalf("branch rows = %q\n%s\n%s", got, first, second)
+	}
+}

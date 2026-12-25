@@ -258,10 +258,10 @@ so nothing moves or drops it.
   and keeps the branch. To accept HEAD, compare the two with
   `DOLT_DIFF_STAT('<branch>', HEAD)` and `DOLT_DIFF`, then delete the branch and
   the marker.
-- A run that defers on a proven writer race has just verified the flattened
-  state. It records the proof in its pending-GC marker and drops the branch, so
-  the retry's full GC can reclaim the old history. So does a flatten that
-  passes its check, just before that GC.
+- A flatten that passes its check drops the branch just before its full GC. So
+  does a deferral that follows a passed per-table check (absorbed working-set
+  state, or a commit that landed after the check). A deferral that only infers a
+  writer race keeps the branch for the next run's comparison.
 
 ## Live-database gate
 
