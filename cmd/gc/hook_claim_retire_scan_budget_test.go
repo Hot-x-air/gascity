@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,14 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 )
+
+// scanAndRetire runs the done-workflow scan and then its retirements, as one
+// claim does, and returns the candidates left to claim.
+func scanAndRetire(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, stderr io.Writer) []beads.Bead {
+	kept, retire := retireDoneWorkflowCandidates(candidates, opts, ops, "/work", stderr)
+	retire()
+	return kept
+}
 
 // retireScanStep is a routed, claimable mol-do-work step under rootID.
 func retireScanStep(id, rootID string) beads.Bead {
@@ -139,7 +149,7 @@ func TestRetireDoneWorkflowCandidatesChecksEachRootOnce(t *testing.T) {
 	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}}
 
 	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates(candidates, opts, ops, "/work", &stderr)
+	kept := scanAndRetire(candidates, opts, ops, &stderr)
 
 	ids := make([]string, 0, len(kept))
 	for _, b := range kept {
@@ -156,57 +166,108 @@ func TestRetireDoneWorkflowCandidatesChecksEachRootOnce(t *testing.T) {
 	}
 }
 
-// TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget: a verdict that
-// lands as the scan budget runs out still retires its workflow with a live
-// context, rather than half-closing it on an expired one.
-func TestRetireDoneWorkflowCandidatesGivesRetirementItsOwnBudget(t *testing.T) {
-	const budget = 50 * time.Millisecond
-	prev := hookRetireScanBudget
-	hookRetireScanBudget = budget
-	t.Cleanup(func() { hookRetireScanBudget = prev })
+// TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds: a
+// check that uses up the whole scan budget still gets its workflow retired,
+// because the retirements run on a budget of their own. Without it a slow store
+// cuts the same first retirement off on every claim.
+func TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds(t *testing.T) {
+	for _, invoked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invocation window=%t", invoked), func(t *testing.T) {
+			scaleHookClaimBudgets(t)
+			retired := 0
+			ops := hookClaimOps{
+				InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
+					<-ctx.Done() // the verdict arrives just as the scan's reads end
+					return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
+				},
+				RetireWorkflow: func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+					if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > hookClaimWriteCap {
+						t.Errorf("retirement deadline = %v, want inside the %s write cap", deadline, hookClaimWriteCap)
+					}
+					select {
+					case <-time.After(hookClaimWriteCap / 5): // a retirement is a few reads
+						retired++
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+			if invoked {
+				ops.InvokedAt = time.Now()
+			}
+			opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}}
 
-	ops := hookClaimOps{
-		InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
-			<-ctx.Done() // the verdict arrives just as the scan budget ends
-			return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
-		},
-		RetireWorkflow: func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
-			return ctx.Err()
-		},
-	}
-	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}}
-
-	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates([]beads.Bead{retireScanStep("done-a", "root-done")}, opts, ops, "/work", &stderr)
-	if len(kept) != 0 {
-		t.Fatalf("kept = %v, want the settled workflow retired (stderr=%q)", kept, stderr.String())
+			var stderr bytes.Buffer
+			kept := scanAndRetire([]beads.Bead{retireScanStep("done-a", "root-done")}, opts, ops, &stderr)
+			if retired != 1 || len(kept) != 0 {
+				t.Fatalf("retired = %d, kept = %v, want root-done retired and its step dropped (stderr=%q)", retired, kept, stderr.String())
+			}
+		})
 	}
 }
 
-// TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds is the
-// production shape of the test above (review finding F1): the invocation has
-// an InvokedAt, so the scan's reads end before the read deadline, and a
-// verdict that lands as they end is still retired, inside the write cap.
-func TestRetireDoneWorkflowCandidatesRetiresAVerdictThatLandsAsTheScanEnds(t *testing.T) {
+// TestDoHookClaimNeverServesASettledWorkflow: a workflow the scan found
+// finished is neither claimed nor adopted, however its retirement went.
+func TestDoHookClaimNeverServesASettledWorkflow(t *testing.T) {
+	retirements := map[string]func(context.Context) error{
+		"retirement cut off": func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+		"retirement failed":  func(context.Context) error { return errors.New("store is busy") },
+	}
+	for name, retire := range retirements {
+		for _, live := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, live step behind=%t", name, live), func(t *testing.T) {
+				scaleHookClaimBudgets(t)
+				store := newInputBatchCountingStore()
+				_, routed := seedInputBatchWorkflow(t, store, "closed")
+				_, held := seedInputBatchWorkflow(t, store, "closed")
+				held.Status, held.Assignee = "in_progress", "worker-1"
+				steps := []beads.Bead{held, routed}
+				want := ""
+				if live {
+					_, step := seedInputBatchWorkflow(t, store, "open")
+					steps = append(steps, step)
+					want = step.ID
+				}
+				var retired []string
+				ops := slowStoreClaimOps(t, store, steps, nil, &retired)
+				ops.RetireWorkflow = func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
+					return retire(ctx)
+				}
+				ops.InvokedAt = time.Now()
+
+				var stdout, stderr bytes.Buffer
+				doHookClaim("query", "/rig", slowStoreClaimOptions, ops, &stdout, &stderr)
+				result := hookClaimResultOf(t, &stdout, &stderr)
+				if result.BeadID != want || (result.Action == "work") != live {
+					t.Fatalf("result = %+v, want bead %q and no settled step (stderr=%q)", result, want, stderr.String())
+				}
+			})
+		}
+	}
+}
+
+// TestRetireSettledHookWorkflowsReportsTheBudgetTheyGot: the retirements are
+// capped at the write cap, and the message names that budget, not the
+// configured one.
+func TestRetireSettledHookWorkflowsReportsTheBudgetTheyGot(t *testing.T) {
 	scaleHookClaimBudgets(t)
+	hookRetireScanBudget = 10 * hookClaimWriteCap
 	ops := hookClaimOps{
-		InputVerdict: func(ctx context.Context, _ string, _ []string, _ beads.Bead, _ []string, _ workflowInputAbsenceProver) (workflowInputVerdict, error) {
-			<-ctx.Done() // the verdict arrives just as the scan's reads end
-			return workflowInputVerdict{RootID: "root-done", State: workflowInputComplete}, nil
-		},
 		RetireWorkflow: func(ctx context.Context, _ string, _ []string, _ workflowInputVerdict) error {
-			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > hookClaimWriteCap {
-				t.Errorf("retirement deadline = %v, want inside the %s write cap", deadline, hookClaimWriteCap)
-			}
+			<-ctx.Done()
 			return ctx.Err()
 		},
-		InvokedAt: time.Now(),
 	}
-	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}}
+	due := []hookSettledWorkflow{
+		{candidateID: "a", verdict: workflowInputVerdict{RootID: "root-a", State: workflowInputComplete}},
+		{candidateID: "b", verdict: workflowInputVerdict{RootID: "root-b", State: workflowInputComplete}},
+	}
 
 	var stderr bytes.Buffer
-	kept := retireDoneWorkflowCandidates([]beads.Bead{retireScanStep("done-a", "root-done")}, opts, ops, "/work", &stderr)
-	if len(kept) != 0 {
-		t.Fatalf("kept = %v, want the settled workflow retired (stderr=%q)", kept, stderr.String())
+	retireSettledHookWorkflows(due, hookClaimOptions{}, ops, "/work", &stderr)
+	want := fmt.Sprintf("workflow root-b is ready to retire; left for a later claim, the %s retirement budget is spent", hookClaimWriteCap)
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
 	}
 }

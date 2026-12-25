@@ -212,7 +212,7 @@ type ReadyQuery struct {
 	// remain reachable under bd 1.0.4.
 	TierMode TierMode
 
-	// Unassigned and MetadataEquals are ADVISORY narrowing predicates, the
+	// Unassigned, MetadataEquals and ExcludeLabels are ADVISORY narrowing predicates, the
 	// same contract ListQuery.ParentIDs carries: a store MAY apply them to
 	// narrow its answer, and a store that does not recognize them ignores them
 	// and returns a superset. A store that applies one must apply it exactly —
@@ -229,13 +229,16 @@ type ReadyQuery struct {
 	// equality semantics on every backend (a value that is a JSON literal, a
 	// key outside bd's key grammar) must not push it.
 	MetadataEquals map[string]string
+	// ExcludeLabels leaves out beads that carry any of these labels, as `bd
+	// ready --exclude-label` does. It is advisory on the same terms.
+	ExcludeLabels []string
 }
 
 // IsZero reports whether q selects nothing beyond Ready's historical default:
 // every open, unblocked, main-tier bead.
 func (q ReadyQuery) IsZero() bool {
 	return q.Assignee == "" && q.Limit == 0 && q.TierMode == TierIssues &&
-		!q.Unassigned && len(q.MetadataEquals) == 0
+		!q.Unassigned && len(q.MetadataEquals) == 0 && len(q.ExcludeLabels) == 0
 }
 
 func readyQueryFromArgs(queries []ReadyQuery) ReadyQuery {

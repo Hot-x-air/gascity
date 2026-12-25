@@ -177,7 +177,7 @@ func TestPokedTickFeedsOutOfProcessSessionToDesiredStateBuild(t *testing.T) {
 		mu    sync.Mutex
 		built []*sessionBeadSnapshot
 	)
-	cr.buildFnWithSessionBeads = func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, snap *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, snap *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 		mu.Lock()
 		built = append(built, snap)
 		mu.Unlock()
@@ -228,7 +228,7 @@ func TestPatrolOverPendingPokeTickSeesOutOfProcessCreate(t *testing.T) {
 		mu    sync.Mutex
 		built []*sessionBeadSnapshot
 	)
-	cr.buildFnWithSessionBeads = func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, snap *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, snap *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 		mu.Lock()
 		built = append(built, snap)
 		mu.Unlock()
@@ -320,7 +320,7 @@ func TestRunLoopPatrolOverDebouncingPokeSeesOutOfProcessCreate(t *testing.T) {
 		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
 			return DesiredStateResult{State: map[string]TemplateParams{}}
 		},
-		BuildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, snap *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle) DesiredStateResult {
+		BuildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, snap *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 			mu.Lock()
 			defer mu.Unlock()
 			ticks++
