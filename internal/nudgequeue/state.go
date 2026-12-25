@@ -52,7 +52,11 @@ type Item struct {
 	// under this key, so a redelivery after an unknown outcome is the same
 	// delivery to a runtime that deduplicates by key. A rejection clears it,
 	// and the next claim pins a new batch.
-	DeliveryBatch string    `json:"delivery_batch,omitempty"`
+	DeliveryBatch string `json:"delivery_batch,omitempty"`
+	// Coalesced marks an item that also stands for a later identical request,
+	// whose sender was told it is queued. A rollback by the sender that queued
+	// it leaves it in the queue.
+	Coalesced     bool      `json:"coalesced,omitempty"`
 	LastAttemptAt time.Time `json:"last_attempt_at,omitempty"`
 	LastError     string    `json:"last_error,omitempty"`
 	ClaimedAt     time.Time `json:"claimed_at,omitempty"`
