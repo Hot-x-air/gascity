@@ -301,7 +301,6 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	// The workflow input sweep retires settled-input workflows outside the
 	// claim path's shared read budget (workflow_input_sweep.go).
 	go cr.runWorkflowInputSweepLoop(ctx)
-	cr.startCompletionsDeltaLane(ctx, completions)
 	go cr.runCompletionsSweepLoop(ctx, completions)
 	go cr.runDetachedOrphanBackstopLoop(ctx, orphans)
 }

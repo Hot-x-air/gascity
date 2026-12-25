@@ -3,6 +3,7 @@
 package executionevent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,8 @@ var (
 	// ErrInvalidConvoyReference means gc.input_convoy_id is present but cannot be
 	// represented as an opaque work reference.
 	ErrInvalidConvoyReference = errors.New("executionevent: invalid input convoy reference")
+
+	errJournalUnreadable = errors.New("executionevent: completion facts could not be loaded from the journal")
 )
 
 // WorkAssociation relates one physical input work bead to an execution run.
@@ -689,16 +692,54 @@ func (idx *CompletedFactIndex) Invalidate() {
 // one) leaves no bead.closed — so the full pass remains the convergence
 // backstop.
 func (idx *CompletedFactIndex) ReconcileRoots(recorder events.Provider, graphStores []beads.GraphStore, rootIDs []string, actor string) int {
+	return idx.ReconcileNamedRoots(context.Background(), recorder, graphStores, rootIDs, actor).Emitted
+}
+
+// NamedRootsResult is what one pass over named roots did.
+type NamedRootsResult struct {
+	// Emitted counts the completion facts the pass recorded.
+	Emitted int
+	// Unread holds, sorted and without repeats, the named roots the pass could
+	// not check: a read failed, the journal could not be loaded, or the pass was
+	// canceled first. A missing fact of theirs is still missing, so the caller
+	// has to name them again.
+	Unread []string
+	// Err is the first reason a root was left unread, nil when none was.
+	Err error
+}
+
+// noteUnread adds roots the pass could not check.
+func (r *NamedRootsResult) noteUnread(err error, rootIDs ...string) {
+	if len(rootIDs) == 0 {
+		return
+	}
+	if r.Err == nil {
+		r.Err = err
+	}
+	r.Unread = append(r.Unread, rootIDs...)
+	slices.Sort(r.Unread)
+	r.Unread = slices.Compact(r.Unread)
+}
+
+// ReconcileNamedRoots is [CompletedFactIndex.ReconcileRoots] for a caller that
+// can be stopped and that keeps the roots it could not check. A canceled ctx ends
+// the pass after the root it is on.
+func (idx *CompletedFactIndex) ReconcileNamedRoots(ctx context.Context, recorder events.Provider, graphStores []beads.GraphStore, rootIDs []string, actor string) NamedRootsResult {
+	var result NamedRootsResult
 	if recorder == nil || len(rootIDs) == 0 {
-		return 0
+		return result
 	}
 	if !idx.warm(recorder) {
-		return 0
+		result.noteUnread(errJournalUnreadable, rootIDs...)
+		return result
 	}
-	emitted := 0
 	for _, graphStore := range graphStores {
 		if graphStore == (beads.GraphStore{}) {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			result.noteUnread(err, rootIDs...)
+			break
 		}
 		// One batched read for every named root this store might hold, rather
 		// than one Get per root per store.
@@ -708,12 +749,15 @@ func (idx *CompletedFactIndex) ReconcileRoots(recorder events.Provider, graphSto
 			TierMode:      beads.TierBoth,
 		})
 		if err != nil {
+			result.noteUnread(fmt.Errorf("listing named roots: %w", err), rootIDs...)
 			continue
 		}
 		sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
-		emitted += reconcileRoots(recorder, graphStore, roots, idx, actor)
+		pass := reconcileRoots(ctx, recorder, graphStore, roots, idx, actor)
+		result.Emitted += pass.Emitted
+		result.noteUnread(pass.Err, pass.Unread...)
 	}
-	return emitted
+	return result
 }
 
 // warm loads the set from the journal when it is cold and reports whether the
@@ -979,7 +1023,7 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 			}
 		}
 		chunk := remaining[:budget]
-		result.Emitted += reconcileRoots(recorder, graphStore, chunk, &b.index, actor)
+		result.Emitted += reconcileRoots(context.Background(), recorder, graphStore, chunk, &b.index, actor).Emitted
 		result.RootsVisited += len(chunk)
 		if len(chunk) > 0 {
 			b.afterRootID = chunk[len(chunk)-1].ID
@@ -1114,23 +1158,29 @@ func sameStoreFan(a, b []beads.GraphStore) bool {
 // reconcileRoots projects the closed steps of the supplied roots and records the
 // completion facts the journal is missing. The index is updated as it goes so
 // one pass cannot emit the same fact twice across stores. Each root's converged
-// stamp is written or cleared from the signals its step pass gathered.
-func reconcileRoots(recorder events.Recorder, graphStore beads.GraphStore, roots []beads.Bead, completed *CompletedFactIndex, actor string) int {
-	emitted := 0
+// stamp is written or cleared from the signals its step pass gathered. A
+// canceled ctx leaves the roots not started yet unread.
+func reconcileRoots(ctx context.Context, recorder events.Recorder, graphStore beads.GraphStore, roots []beads.Bead, completed *CompletedFactIndex, actor string) NamedRootsResult {
+	var result NamedRootsResult
 	for _, root := range roots {
 		if root.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindWorkflow ||
 			root.Metadata[beadmeta.FormulaContractMetadataKey] != beadmeta.FormulaContractGraphV2 {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			result.noteUnread(err, root.ID)
+			continue
+		}
 		rows, err := currentStepRows(graphStore, root.ID)
 		if err != nil {
+			result.noteUnread(err, root.ID)
 			continue
 		}
 		emittedForRoot, unconfirmedForRoot, everyStepClosed := reconcileRootSteps(recorder, root, rows, completed, actor)
-		emitted += emittedForRoot
+		result.Emitted += emittedForRoot
 		applyConvergenceStamp(graphStore, root, len(rows), emittedForRoot, unconfirmedForRoot, everyStepClosed)
 	}
-	return emitted
+	return result
 }
 
 // reconcileRootSteps records the completion facts the journal is missing for one

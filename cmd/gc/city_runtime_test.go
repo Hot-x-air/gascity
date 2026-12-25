@@ -2040,7 +2040,7 @@ func TestCityRuntimeSweepReconcilesGraphStepClosedWithNoEvent(t *testing.T) {
 	// emits nothing further.
 	lane.observe(events.Event{Type: events.ExecutionStepCompleted, RunID: root.ID})
 	cr.tick(ctx, &dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "patrol")
-	cr.runCompletionsDeltaPass(lane)
+	cr.runCompletionsDeltaPass(ctx, lane)
 	if lane.deltaLast.Roots != 1 {
 		t.Fatalf("delta pass = %+v, want it to have visited the one named root", lane.deltaLast)
 	}

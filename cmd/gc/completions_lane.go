@@ -163,14 +163,22 @@ func (l *completionsLane) observe(evt events.Event) {
 	if rootID == "" {
 		return
 	}
+	l.namePending(rootID)
+}
+
+// namePending adds roots to the pending set. Past the cap the sweep answers for
+// all of them instead.
+func (l *completionsLane) namePending(rootIDs ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.pending) >= completionsCandidateCap {
-		l.pending = map[string]struct{}{}
-		l.forced = true
-		return
+	for _, rootID := range rootIDs {
+		if len(l.pending) >= completionsCandidateCap {
+			l.pending = map[string]struct{}{}
+			l.forced = true
+			return
+		}
+		l.pending[rootID] = struct{}{}
 	}
-	l.pending[rootID] = struct{}{}
 }
 
 // completionRootFromEvent extracts the execution run a journal event names.
@@ -214,6 +222,7 @@ type completionsDeltaPass struct {
 	At      time.Time // when it finished; zero means none has
 	Took    time.Duration
 	Roots   int
+	Unread  int // of Roots, those it could not check and named again
 	Emitted int
 }
 
@@ -247,6 +256,7 @@ func (l *completionsLane) deltaFields(now time.Time) map[string]any {
 		fields["delta_age_seconds"] = int(now.Sub(l.deltaLast.At).Round(time.Second) / time.Second)
 		fields["delta_last_ms"] = l.deltaLast.Took.Milliseconds()
 		fields["delta_last_roots"] = l.deltaLast.Roots
+		fields["delta_last_unread"] = l.deltaLast.Unread
 		fields["delta_last_emitted"] = l.deltaLast.Emitted
 	}
 	return fields
@@ -396,14 +406,34 @@ func (cr *CityRuntime) invalidateCompletionFacts() {
 // as long as its last pass ran, so a slow store is not read back to back.
 func (cr *CityRuntime) startCompletionsDeltaLane(ctx context.Context, lane *completionsLane) <-chan struct{} {
 	return startPacedLane(ctx, completionsDeltaBackstop, 0, lane.deltaWake, func(bool) {
-		cr.safeTick(func() { cr.runCompletionsDeltaPass(lane) }, "completions-delta")
+		cr.safeTick(func() { cr.runCompletionsDeltaPass(ctx, lane) }, "completions-delta")
 	})
 }
 
+// runCompletionsDeltaLane starts the delta goroutine under a child of ctx and
+// returns its stop: cancel the lane, then wait for the pass it is in.
+func (cr *CityRuntime) runCompletionsDeltaLane(ctx context.Context) (stop func()) {
+	laneCtx, cancel := context.WithCancel(ctx)
+	done := cr.startCompletionsDeltaLane(laneCtx, cr.completionsLaneOf())
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 // runCompletionsDeltaPass repairs the completion facts of the roots the journal
-// named since the last pass. With none named it reads nothing.
-func (cr *CityRuntime) runCompletionsDeltaPass(lane *completionsLane) {
-	if cr.cs == nil || cr.beadsQuiescent.Load() {
+// named since the last pass. With none named it reads nothing. Roots it could
+// not check, because a read failed (a config reload can close the store under a
+// pass) or ctx was canceled, wait for the next pass.
+//
+// The pass is store work (beginStoreWork) from before the quiescence check, so a
+// city that goes quiescent during it keeps its stores up until it ends.
+func (cr *CityRuntime) runCompletionsDeltaPass(ctx context.Context, lane *completionsLane) {
+	if cr.cs == nil || ctx.Err() != nil {
+		return
+	}
+	defer cr.cs.beginStoreWork()()
+	if cr.beadsQuiescent.Load() {
 		// Suspended with nothing running: no store is read until resume, and
 		// the named roots wait for it.
 		return
@@ -413,8 +443,12 @@ func (cr *CityRuntime) runCompletionsDeltaPass(lane *completionsLane) {
 		return
 	}
 	start := time.Now()
-	emitted := cr.cs.reconcileExecutionCompletionsDelta(roots)
-	lane.noteDeltaPass(completionsDeltaPass{At: time.Now(), Took: time.Since(start), Roots: len(roots), Emitted: emitted})
+	result := cr.cs.reconcileExecutionCompletionsDelta(ctx, roots)
+	lane.namePending(result.Unread...)
+	lane.noteDeltaPass(completionsDeltaPass{At: time.Now(), Took: time.Since(start), Roots: len(roots), Unread: len(result.Unread), Emitted: result.Emitted})
+	if len(result.Unread) > 0 && ctx.Err() == nil {
+		fmt.Fprintf(cr.stderr, "%s: completions delta: %d of %d named root(s) not checked, retrying on the next pass: %v\n", cr.logPrefix, len(result.Unread), len(roots), result.Err) //nolint:errcheck // best-effort stderr
+	}
 }
 
 // runCompletionsSweepLoop drives the whole-corpus convergence sweep off-tick,

@@ -942,15 +942,15 @@ func (cs *controllerState) reconcileExecutionCompletions() {
 // on maintainer-city is every tick: 69.7s of a 373s tick, paid to re-derive a
 // set that had not changed (ga-l7jdg). The delta lane's goroutine is this
 // method's only caller (runCompletionsDeltaPass), and the sweep holds its own index.
-func (cs *controllerState) reconcileExecutionCompletionsDelta(rootIDs []string) int {
+func (cs *controllerState) reconcileExecutionCompletionsDelta(ctx context.Context, rootIDs []string) executionevent.NamedRootsResult {
 	if len(rootIDs) == 0 {
-		return 0
+		return executionevent.NamedRootsResult{}
 	}
 	ep, graphStores := cs.completionReconcileInputs(runtimePlane)
 	if ep == nil {
-		return 0
+		return executionevent.NamedRootsResult{}
 	}
-	return cs.completionsDeltaIndex.ReconcileRoots(ep, graphStores, rootIDs, "execution-reconcile")
+	return cs.completionsDeltaIndex.ReconcileNamedRoots(ctx, ep, graphStores, rootIDs, "execution-reconcile")
 }
 
 // completionReconcileInputs resolves the journal and the graph-store fan a
