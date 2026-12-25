@@ -8,8 +8,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math/rand/v2"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +18,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // managedDoltWindowCity is a stopped managed bd/Dolt city (S5 §10.1, S21):
@@ -36,21 +35,19 @@ type managedDoltWindowCity struct {
 // reservedDoltPorts are the ports a test must never start or reach a Dolt on.
 var reservedDoltPorts = map[int]bool{3307: true, 45865: true, 8123: true}
 
-// freeDoltTestPort picks a free loopback port, choosing the candidate outside
-// the reserved ones before anything binds it.
+// freeDoltTestPort reserves a loopback port outside the kernel's ephemeral
+// range, so no bind(":0") or outgoing connect can take it before the managed
+// Dolt starts or restarts on it, and never one of the reserved ports.
 func freeDoltTestPort(t *testing.T) int {
 	t.Helper()
 	for range 50 {
-		candidate := 20000 + rand.IntN(40000)
-		if reservedDoltPorts[candidate] {
-			continue
-		}
-		lis, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(candidate))
+		port, err := testutil.ReserveLoopbackPort()
 		if err != nil {
-			continue
+			t.Fatal(err)
 		}
-		_ = lis.Close()
-		return candidate
+		if !reservedDoltPorts[port] {
+			return port
+		}
 	}
 	t.Fatal("no free port outside the reserved ones")
 	return 0
