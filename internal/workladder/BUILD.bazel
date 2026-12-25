@@ -16,7 +16,7 @@ go_library(
 
 go_test(
     name = "workladder_test",
-    size = "medium",
+    size = "large",
     srcs = [
         "codec_test.go",
         "decide_test.go",
@@ -40,16 +40,18 @@ go_test(
     # order to shard i % shard_count. Six shards put two or three sims in one
     # shard, and two of those shards timed out at 300 s (ga-9yad1bw0). The
     # sims sit at positions 38, 43, 44, 45, 46, 48 and 49, all different mod 9,
-    # so nine shards give each a shard of its own and the slowest sim is the
-    # floor of the split. A test added or removed ahead of them shifts those
-    # positions: scripts/workladder_shards_test.go fails when two share a shard
-    # and prints the counts that keep them apart.
+    # so nine shards give each a shard of its own. Even one sim per shard
+    # exceeded the medium 300 s timeout on a loaded fork CI runner (3 of 9
+    # shards, run 48591266304, gc-snsf.282), so this rule is size = "large"
+    # (900 s). A test added or removed ahead of them shifts those positions:
+    # scripts/workladder_shards_test.go fails when two share a shard, when the
+    # rule is smaller than large, and prints the counts that keep them apart.
     shard_count = 9,
     deps = ["//internal/testenv"],
 )
 
 # The shard placement guard (scripts/workladder_shards_test.go) reads
-# workladder_test's srcs and shard_count.
+# workladder_test's srcs, shard_count and size.
 exports_files(
     ["BUILD.bazel"],
     visibility = ["//scripts:__pkg__"],
