@@ -608,13 +608,18 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	}
 	// A direct claim honours gc.exclude_claimants (bd_claim_exclusion.go). bd
 	// knows nothing of the key, so the bead is read here, from the store the
-	// claim would run against, before bd is asked.
-	if len(bdPassthroughClaimIDs(bdArgs)) > 0 {
-		if store, err := openStoreAtForCityWithConfig(target.ScopeRoot, cityPath, cfg); err == nil {
-			if msg, refused := bdPassthroughClaimRefusal(store.Get, bdArgs); refused {
-				fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
-				return 1
-			}
+	// claim would run against, before bd is asked. A store that does not open
+	// refuses the claim rather than skipping the check.
+	if _, claim, _ := bdPassthroughClaim(bdArgs); claim {
+		var get func(string) (beads.Bead, error)
+		if store, err := openStoreAtForCityWithConfig(target.ScopeRoot, cityPath, cfg); err != nil {
+			get = func(string) (beads.Bead, error) { return beads.Bead{}, fmt.Errorf("opening the bead store: %w", err) }
+		} else {
+			get = store.Get
+		}
+		if msg, refused := bdPassthroughClaimRefusal(get, bdArgs); refused {
+			fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+			return 1
 		}
 	}
 	if id, expectedAssignee, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok || err != nil {

@@ -1890,7 +1890,15 @@ func doBdByIDClaim(graph storebinding.GraphStore, id, assignee string, jsonOut b
 		fmt.Fprintf(stderr, "gc bd: claiming %s requires BEADS_ACTOR to name the claimant\n", id) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if bead, err := graph.Get(id); err == nil {
+	// gc.exclude_claimants is checked fail-closed (bd_claim_exclusion.go): a
+	// read error refuses the claim; only an absent bead goes on to Claim,
+	// which reports it.
+	bead, err := graph.Get(id)
+	if msg, refused := bdClaimUnreadableRefusal(id, err); refused {
+		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if err == nil {
 		if msg, refused := bdClaimExcludedRefusal(bead, assignee); refused {
 			fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
 			return 1
