@@ -693,6 +693,10 @@ func drainAckAsyncStopKey(sessionID, name string) string {
 	return "name:" + strings.TrimSpace(name)
 }
 
+// drainAckEscalationKeyPrefix sets a forceful stop's key apart from the
+// ordinary stop's of the same session.
+const drainAckEscalationKeyPrefix = "escalate:"
+
 // drainAckAsyncStopPokeController is a mutable test seam over enqueueController
 // for the async drain-ack stop path (see queueDrainAckAsyncStop).
 var drainAckAsyncStopPokeController = enqueueController
@@ -796,7 +800,8 @@ func queueDrainAckAsyncStop(cityPath string, store beads.Store, sp runtime.Provi
 		// The runtime session is now confirmed dead (or the confirm-dead
 		// deadline passed and we proceed best-effort), but its pool session
 		// bead stays open (occupying the pool slot) until
-		// finalizeDrainAckStopPendingSessions closes it on a subsequent tick.
+		// finalizeDrainAckStopPendingSessions closes it: in the running tick
+		// (tickHonorDrainAcks), or in the next one.
 		// Poke the controller so finalize + pool respawn runs on the next
 		// event-driven tick instead of waiting up to a full patrol interval
 		// (ga-ryhnhd). Mirrors the drain-ack CLI poke.
