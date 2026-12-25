@@ -1490,103 +1490,95 @@ func (idx *orderDispatchTrackingIndex) readOnce(
 func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
 	key := storeKey + "\x00history"
 	return idx.readOnce(key, func() (map[string]orderTrackingSummary, error) {
-		return idx.readHistoryEntries(store, key)
-	})
-}
-
-func (idx *orderDispatchTrackingIndex) readHistoryEntries(store beads.Store, key string) (map[string]orderTrackingSummary, error) {
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).RecentRunsAll(orderTrackingHistoryIndexLimit)
-	if err != nil {
-		wrapped := fmt.Errorf("listing order-tracking history: %w", err)
-		idx.mu.Lock()
-		idx.errs[key] = wrapped
-		idx.mu.Unlock()
-		return nil, wrapped
-	}
-	entries := make(map[string]orderTrackingSummary)
-	for _, run := range runs {
-		summary := entries[run.Scoped]
-		if run.CreatedAt.After(summary.lastRun) {
-			summary.lastRun = run.CreatedAt
+		runs, err := orders.NewStore(beads.OrdersStore{Store: store}).RecentRunsAll(orderTrackingHistoryIndexLimit)
+		if err != nil {
+			wrapped := fmt.Errorf("listing order-tracking history: %w", err)
+			idx.mu.Lock()
+			idx.errs[key] = wrapped
+			idx.mu.Unlock()
+			return nil, wrapped
 		}
-		entries[run.Scoped] = summary
-	}
-	idx.mu.Lock()
-	idx.entries[key] = entries
-	idx.mu.Unlock()
-	return entries, nil
+		entries := make(map[string]orderTrackingSummary)
+		for _, run := range runs {
+			summary := entries[run.Scoped]
+			if run.CreatedAt.After(summary.lastRun) {
+				summary.lastRun = run.CreatedAt
+			}
+			entries[run.Scoped] = summary
+		}
+		idx.mu.Lock()
+		idx.entries[key] = entries
+		idx.mu.Unlock()
+		return entries, nil
+	})
 }
 
 func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
 	return idx.readOnce(storeKey, func() (map[string]orderTrackingSummary, error) {
-		return idx.readEntries(store, storeKey)
-	})
-}
-
-func (idx *orderDispatchTrackingIndex) readEntries(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
-	// ONE read per store per tick, for every order at once.
-	//
-	// The label-per-order queries this replaces could not be batched — a
-	// ListQuery matches one Label, and there are as many order-run labels as
-	// there are orders — so the index reads the store's whole NON-CLOSED corpus
-	// and folds it by label. IncludeClosed stays false and no Status is set,
-	// which is exactly orders.Store.HasOpenWork's own question ("not closed"),
-	// so a wisp root that has gone in_progress is still seen as work in flight.
-	//
-	// The cost trade is deliberate and is stated in round trips, the unit the
-	// tick's latency is actually made of: one scan beats N label queries the
-	// moment there is more than one order, and on the runtime plane the store
-	// being scanned is the local infra binding (gateStoresFor takes the work
-	// ledger off this list), where a scan is milliseconds.
-	// Unsorted: the fold is a set membership question per order, so paying the
-	// backend to order a whole open corpus would buy nothing. The tier is
-	// TierBoth, which is what orders.Store.HasOpenWork has always asked — and
-	// wider than OpenRuns' zero-value TierIssues, so a wisp-tier tracking bead
-	// that used to be invisible to the first gate now suppresses it. Wider is the
-	// safe direction for single-flight: it can only ever suppress a dispatch that
-	// already had work in flight.
-	items, err := beads.HandlesFor(store).Live.List(beads.ListQuery{
-		AllowScan: true,
-		TierMode:  beads.TierBoth,
-	})
-	if err != nil {
-		wrapped := fmt.Errorf("listing order-run beads: %w", err)
-		idx.mu.Lock()
-		idx.errs[storeKey] = wrapped
-		idx.mu.Unlock()
-		logDispatchError(idx.stderr, "gc: order dispatch: order-run index for store %s unavailable, falling back to one live gate read per order: %v", storeKey, wrapped)
-		return nil, wrapped
-	}
-	entries := make(map[string]orderTrackingSummary)
-	for _, b := range items {
-		// A plain bead carrying an order-run label is no run of the order
-		// (orders.IsRunRecord, mc-v8g4p): it holds no single-flight.
-		if b.Status == "closed" || !orders.IsRunRecord(b) {
-			continue
+		// ONE read per store per tick, for every order at once.
+		//
+		// The label-per-order queries this replaces could not be batched — a
+		// ListQuery matches one Label, and there are as many order-run labels as
+		// there are orders — so the index reads the store's whole NON-CLOSED corpus
+		// and folds it by label. IncludeClosed stays false and no Status is set,
+		// which is exactly orders.Store.HasOpenWork's own question ("not closed"),
+		// so a wisp root that has gone in_progress is still seen as work in flight.
+		//
+		// The cost trade is deliberate and is stated in round trips, the unit the
+		// tick's latency is actually made of: one scan beats N label queries the
+		// moment there is more than one order, and on the runtime plane the store
+		// being scanned is the local infra binding (gateStoresFor takes the work
+		// ledger off this list), where a scan is milliseconds.
+		// Unsorted: the fold is a set membership question per order, so paying the
+		// backend to order a whole open corpus would buy nothing. The tier is
+		// TierBoth, which is what orders.Store.HasOpenWork has always asked — and
+		// wider than OpenRuns' zero-value TierIssues, so a wisp-tier tracking bead
+		// that used to be invisible to the first gate now suppresses it. Wider is the
+		// safe direction for single-flight: it can only ever suppress a dispatch that
+		// already had work in flight.
+		items, err := beads.HandlesFor(store).Live.List(beads.ListQuery{
+			AllowScan: true,
+			TierMode:  beads.TierBoth,
+		})
+		if err != nil {
+			wrapped := fmt.Errorf("listing order-run beads: %w", err)
+			idx.mu.Lock()
+			idx.errs[storeKey] = wrapped
+			idx.mu.Unlock()
+			logDispatchError(idx.stderr, "gc: order dispatch: order-run index for store %s unavailable, falling back to one live gate read per order: %v", storeKey, wrapped)
+			return nil, wrapped
 		}
-		tracking := orders.IsTrackingBead(b)
-		for _, label := range b.Labels {
-			scoped, ok := orders.ScopedFromRunLabel(label)
-			if !ok {
+		entries := make(map[string]orderTrackingSummary)
+		for _, b := range items {
+			// A plain bead carrying an order-run label is no run of the order
+			// (orders.IsRunRecord, mc-v8g4p): it holds no single-flight.
+			if b.Status == "closed" || !orders.IsRunRecord(b) {
 				continue
 			}
-			summary := entries[scoped]
-			switch {
-			case tracking:
-				summary.openWorkTracking = true
-				if b.Status == "open" {
-					summary.openTracking = true
+			tracking := orders.IsTrackingBead(b)
+			for _, label := range b.Labels {
+				scoped, ok := orders.ScopedFromRunLabel(label)
+				if !ok {
+					continue
 				}
-			default:
-				summary.openRoots = append(summary.openRoots, b)
+				summary := entries[scoped]
+				switch {
+				case tracking:
+					summary.openWorkTracking = true
+					if b.Status == "open" {
+						summary.openTracking = true
+					}
+				default:
+					summary.openRoots = append(summary.openRoots, b)
+				}
+				entries[scoped] = summary
 			}
-			entries[scoped] = summary
 		}
-	}
-	idx.mu.Lock()
-	idx.entries[storeKey] = entries
-	idx.mu.Unlock()
-	return entries, nil
+		idx.mu.Lock()
+		idx.entries[storeKey] = entries
+		idx.mu.Unlock()
+		return entries, nil
+	})
 }
 
 func indexStoreKey(storeKeys []string, index int) string {
