@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -230,6 +231,10 @@ type hookClaimOptions struct {
 	// fence did not read the row, which turns the seat checks of the
 	// fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
+	// Stores are every store this invocation may claim from, where
+	// hookSeatWorkflowRoot looks for the seat's last claim. Empty is the one
+	// store being claimed from.
+	Stores []hookStore
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -764,6 +769,14 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	if readyResult.terminal {
 		return readyResult
 	}
+	root, err := hookSeatWorkflowRoot(*opts, *ops, dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: reading the workflow of last claim %s: %v\n", opts.PoolSeat.LastClaim, err) //nolint:errcheck
+		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the last claim's workflow", *opts, *ops, stdout, stderr)}
+	}
+	if root != "" {
+		candidates = slices.DeleteFunc(candidates, func(c beads.Bead) bool { return workflowRootIDForInputCheck(c) != root })
+	}
 	eligibleResult := claimFirstEligibleHookCandidate(candidates, *opts, *ops, dir, stdout, stderr)
 	// A skipped assigned-tier claim error must survive the handoff to the routed
 	// tier: both tiers feed ONE shared drain, and dropping the flag here would
@@ -772,6 +785,58 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		eligibleResult.claimsErrored = true
 	}
 	return eligibleResult
+}
+
+// hookSeatWorkflowRoot returns the workflow a pool seat is still bound to: the
+// step it claimed last is closed and that workflow has a drain step. Such a
+// seat claims fresh work from no other root; once the drain step is closed, by
+// the seat or by a done-workflow sweep, nothing is left and it drains
+// (gc-snsf.416). "" leaves the claim unrestricted. The last claim may live in
+// another store than the one being claimed from, so every leg is asked; a leg
+// that cannot be read is an error, never proof that the seat is free.
+func hookSeatWorkflowRoot(opts hookClaimOptions, ops hookClaimOps, dir string) (string, error) {
+	last := opts.PoolSeat.LastClaim
+	if last == "" {
+		return "", nil
+	}
+	ctx, cancel := ops.claimReadContext(hookClaimWriteCap)
+	defer cancel()
+	// Memoizes a relocated graph step, which WorkflowStore then routes.
+	if _, err := ops.ClassRoute.holds(last); err != nil {
+		return "", err
+	}
+	legs := opts.Stores
+	if len(legs) == 0 {
+		legs = []hookStore{{dir: dir, env: opts.Env}}
+	}
+	var unread error
+	for _, leg := range legs {
+		store := ops.WorkflowStore(ctx, cmp.Or(leg.dir, dir), leg.env, last, opts.Assignee)
+		step, err := store.Get(last)
+		if errors.Is(err, beads.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			unread = errors.Join(unread, err)
+			continue
+		}
+		root := step.Metadata[beadmeta.RootBeadIDMetadataKey]
+		if root == "" || step.Status != "closed" {
+			return "", nil
+		}
+		steps, err := store.List(workflowStepSeatQuery(root))
+		if err != nil {
+			return "", err
+		}
+		for _, s := range steps {
+			ref := s.Metadata[beadmeta.StepRefMetadataKey]
+			if ref[strings.LastIndex(ref, ".")+1:] == "drain" {
+				return root, nil
+			}
+		}
+		return "", nil
+	}
+	return "", unread
 }
 
 // applyDefaults fills any unset op seam with its production implementation, so
@@ -3882,6 +3947,9 @@ type hookPoolSeat struct {
 	// the controller routes work bound to no managed worktree under
 	// (poolTriggerWorkDir), or "" when it does not resolve.
 	PoolDir string
+	// LastClaim is the row's current_claim_bead_id: the bead this session
+	// claimed most recently, "" before its first claim.
+	LastClaim string
 }
 
 // unboundWorkDir returns the directory the controller starts a session of
