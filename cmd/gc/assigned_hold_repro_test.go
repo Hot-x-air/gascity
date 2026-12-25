@@ -215,7 +215,7 @@ func TestAssignedHoldHeldOpenAliasAssignmentStillServesRoutedStep(t *testing.T) 
 					if !reader.federated {
 						// A single-store city leaves the holds out at the
 						// open-rows gate, so no ready read runs here.
-						assignedRead = reader.binary + " list --status open --assignee=" + identity + " "
+						assignedRead = reader.binary + " list --status open,deferred --assignee=" + identity + " "
 					}
 					var sawAssignedRead bool
 					for _, line := range strings.Split(log, "\n") {
