@@ -277,11 +277,11 @@ func TestDoHookClaimReportsWhereItsTimeWent(t *testing.T) {
 			ops.InvokedAt = time.Now()
 			runner, claim := ops.Runner, ops.Claim
 			ops.Runner = func(query, dir string) (string, error) {
-				time.Sleep(pause)
+				<-time.After(pause) // injected store latency, not a wait for a condition
 				return runner(query, dir)
 			}
 			ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
-				time.Sleep(pause)
+				<-time.After(pause) // injected store latency, not a wait for a condition
 				return claim(ctx, dir, env, beadID, assignee)
 			}
 
@@ -397,7 +397,7 @@ func TestDoHookClaimHeldStepAtTheReadDeadline(t *testing.T) {
 		ops, readTime := setup(t)
 		readDeadline := ops.InvokedAt.Add(hookClaimReadBudget)
 		ops.InputVerdict = func(context.Context, string, []string, beads.Bead, []string, workflowInputAbsenceProver) (workflowInputVerdict, error) {
-			time.Sleep(time.Until(readDeadline)) // a killed read that is slow to return
+			<-time.After(time.Until(readDeadline)) // a killed read that is slow to return
 			return workflowInputVerdict{}, errors.New("store is busy")
 		}
 		result, stderr := runInputCheckClaim(t, ops)
