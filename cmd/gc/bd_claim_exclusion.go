@@ -129,7 +129,7 @@ func bdPassthroughClaim(args []string) (ids []string, claim bool, err error) {
 			break
 		}
 		name, value, hasValue := strings.Cut(arg, "=")
-		if name != "--claim" {
+		if !isBdClaimFlag(name) {
 			// The value of another flag is not a flag. Without this skip,
 			// `update <id> --claim --notes --claim=false` reads the note's
 			// value as a later --claim and decides there is no claim, while bd

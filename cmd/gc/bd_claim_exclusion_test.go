@@ -41,8 +41,10 @@ func TestBdByIDClaimRefusesAnExcludedClaimant(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, classStore := foreignProviderCity(t)
-			step := mustCreateClassBead(t, classStore, beads.Bead{Title: "closer step", Type: "task", Status: "open",
-				Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "someone-else, " + tc.value}})
+			step := mustCreateClassBead(t, classStore, beads.Bead{
+				Title: "closer step", Type: "task", Status: "open",
+				Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "someone-else, " + tc.value},
+			})
 			t.Setenv("BEADS_ACTOR", "by-id-tester")
 			t.Setenv(tc.env, tc.value)
 

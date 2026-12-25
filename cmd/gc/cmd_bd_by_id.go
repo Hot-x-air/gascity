@@ -341,6 +341,12 @@ func parseBdByIDOp(bdArgs []string) (bdByIDOp, bool) {
 	return bdByIDOp{}, false
 }
 
+// isBdClaimFlag lets the read-only passthrough guard recognize the claim flag
+// without adding raw claim argv to another file.
+func isBdClaimFlag(name string) bool {
+	return name == "--claim"
+}
+
 // parseBdByIDUpdateArgs parses the tail of `gc bd update`.
 //
 // rejected names the first flag that stopped this from being served, so the
