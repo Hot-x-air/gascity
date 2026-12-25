@@ -1211,13 +1211,18 @@ func TestCityRuntimeCorpseCleanupSkipsReloadWhenNothingCleaned(t *testing.T) {
 	}
 }
 
-// flakyLivenessProvider fails every liveness read once unreadable is set.
+// flakyLivenessProvider fails every liveness read once unreadable is set, and
+// runs what beforeNextRead holds ahead of the next one.
 type flakyLivenessProvider struct {
 	runtime.Provider
-	unreadable *atomic.Bool
+	unreadable     *atomic.Bool
+	beforeNextRead *atomic.Pointer[func()]
 }
 
 func (p flakyLivenessProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if run := p.beforeNextRead.Swap(nil); run != nil {
+		(*run)()
+	}
 	if p.unreadable.Load() {
 		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
 	}
@@ -1312,7 +1317,7 @@ func TestCityRuntimeTickClosesDrainAckedSeatInTheSamePass(t *testing.T) {
 		name      string
 		ackBefore string // the phase the seat acks before; "" is before the pass
 		setup     setup  // runs after an ack made before the pass
-		stopEnds  func(cr *CityRuntime, store beads.Store, id string, unreadable *atomic.Bool)
+		stopEnds  func(cr *CityRuntime, store beads.Store, id string, sp flakyLivenessProvider)
 		want      string // the seat at the demand build, when acked before the pass
 	}{
 		{name: "acked before the pass", want: closed},
@@ -1320,17 +1325,21 @@ func TestCityRuntimeTickClosesDrainAckedSeatInTheSamePass(t *testing.T) {
 		{name: "runtime survives the stop", want: stopPending, setup: func(_ *testing.T, _ *CityRuntime, _ beads.Store, fake *runtime.Fake, id string) {
 			fake.StopLeavesRunning = map[string]bool{"worker-" + id: true}
 		}},
-		{name: "runtime unreadable after the stop", want: stopPending, stopEnds: func(_ *CityRuntime, _ beads.Store, _ string, unreadable *atomic.Bool) {
-			unreadable.Store(true)
+		{name: "runtime unreadable after the stop", want: stopPending, stopEnds: func(_ *CityRuntime, _ beads.Store, _ string, sp flakyLivenessProvider) {
+			sp.unreadable.Store(true)
 		}},
-		{name: "another stop of it still running", want: stopPending, stopEnds: func(cr *CityRuntime, _ beads.Store, id string, _ *atomic.Bool) {
+		{name: "another stop of it still running", want: stopPending, stopEnds: func(cr *CityRuntime, _ beads.Store, id string, _ flakyLivenessProvider) {
 			if done, ok := cr.asyncStops.startDrainAckStop(drainAckEscalationKeyPrefix + drainAckAsyncStopKey(id, "worker-"+id)); ok {
 				time.AfterFunc(time.Second, done)
 			}
 		}},
-		{name: "woken again during the wait", want: woken, stopEnds: func(_ *CityRuntime, store beads.Store, id string, _ *atomic.Bool) {
-			time.Sleep(200 * time.Millisecond) // the step has read the row and is waiting
-			_ = store.SetMetadataBatch(id, map[string]string{"state": "awake", "state_reason": "creation_complete"})
+		{name: "woken again during the wait", want: woken, stopEnds: func(_ *CityRuntime, store beads.Store, id string, sp flakyLivenessProvider) {
+			// The stop has not ended yet, so the next liveness read is the
+			// step's, after its wait: it has read the row by then.
+			wake := func() {
+				_ = store.SetMetadataBatch(id, map[string]string{"state": "awake", "state_reason": "creation_complete"})
+			}
+			sp.beforeNextRead.Store(&wake)
 		}},
 		{name: "holds work", want: untouched, setup: func(t *testing.T, _ *CityRuntime, store beads.Store, _ *runtime.Fake, id string) {
 			work, err := store.Create(beads.Bead{Title: "claimed step", Type: "task", Assignee: id})
@@ -1360,15 +1369,15 @@ func TestCityRuntimeTickClosesDrainAckedSeatInTheSamePass(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr, store, fake, id, ack := selfAckFixture(t)
-			unreadable := &atomic.Bool{}
-			cr.sp = flakyLivenessProvider{Provider: cr.sp, unreadable: unreadable}
+			sp := flakyLivenessProvider{Provider: cr.sp, unreadable: &atomic.Bool{}, beforeNextRead: &atomic.Pointer[func()]{}}
+			cr.sp = sp
 			wait := 2 * time.Second
 			if tc.name == "another stop of it still running" {
 				wait = 50 * time.Millisecond
 			}
 			shortDrainAckStop(t, cr, wait, func() {
 				if tc.stopEnds != nil {
-					tc.stopEnds(cr, store, id, unreadable)
+					tc.stopEnds(cr, store, id, sp)
 				}
 			})
 
@@ -1445,11 +1454,7 @@ func TestHonorDrainAcksLooksAgainAtAStopThatOutlastedItsWait(t *testing.T) {
 		t.Fatalf("row closed while a stop of it ran (status %q, err %v)", row.Status, err)
 	}
 	slow()
-	for deadline := time.Now().Add(5 * time.Second); cr.asyncStops.drainAckStopRunning(key); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the stop never ended")
-		}
-	}
+	cr.asyncStops.wg.Wait() // the stop the step queued has ended too
 	cr.tickHonorDrainAcks(drainAckStepPass(context.Background(), cr))
 	if row, err := store.Get(id); err != nil || row.Status != "closed" {
 		t.Fatalf("row not closed after its stop ended (status %q, err %v)", row.Status, err)
