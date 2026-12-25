@@ -38,6 +38,9 @@ jobs:
           dolt-version: ${{ env.DOLT_VERSION }}
           bd-version: ${{ env.BD_VERSION }}
           install-claude-cli: "false"
+      # gc-snsf.481: the limits of /rerun-failed, run against the workflow's own script.
+      - name: rerun-failed limits
+        run: node --test .github/workflows/scripts/rerun-failed.test.mjs
       - name: Build (compiles the whole tree — catches compile errors the macOS ICU break hides)
         run: go build ./...
       - name: Vet changed package
