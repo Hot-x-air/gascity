@@ -101,10 +101,22 @@ type Projection struct {
 // calls Events instead, which ignores the marker and re-states every step
 // deliberately.
 func EmitCurrent(recorder events.Recorder, graphStore beads.GraphStore, convoyStore beads.WorkStore, rootID, actor string) error {
+	return emitCurrent(recorder, graphStore, convoyStore, rootID, actor, nil)
+}
+
+// EmitCreated is EmitCurrent for a launch that has just created the workflow:
+// it reads the created beads by id. The listing by gc.root_bead_id that
+// EmitCurrent reads them with has no index and reads every bead. A bead someone
+// else adds under the root meanwhile is emitted by the next EmitCurrent.
+func EmitCreated(recorder events.Recorder, graphStore beads.GraphStore, convoyStore beads.WorkStore, rootID, actor string, ids []string) error {
+	return emitCurrent(recorder, graphStore, convoyStore, rootID, actor, ids)
+}
+
+func emitCurrent(recorder events.Recorder, graphStore beads.GraphStore, convoyStore beads.WorkStore, rootID, actor string, created []string) error {
 	if recorder == nil {
 		return nil
 	}
-	projection, err := ProjectCurrent(graphStore, convoyStore, rootID)
+	projection, err := projectCurrent(graphStore, convoyStore, rootID, created)
 	if err != nil {
 		return err
 	}
@@ -215,6 +227,12 @@ func (s StepDefinition) definedEvent(actor string) events.Event {
 // input convoy, the supplied work store exclusively owns that convoy's tracks
 // edges. A graph run without an input convoy is valid and projects only steps.
 func ProjectCurrent(graphStore beads.GraphStore, convoyStore beads.WorkStore, rootID string) (Projection, error) {
+	return projectCurrent(graphStore, convoyStore, rootID, nil)
+}
+
+// projectCurrent reads the steps from the created ids when the caller has them,
+// and lists them by root otherwise.
+func projectCurrent(graphStore beads.GraphStore, convoyStore beads.WorkStore, rootID string, created []string) (Projection, error) {
 	if graphStore == (beads.GraphStore{}) {
 		return Projection{}, fmt.Errorf("%w: nil graph store", ErrNotGraphV2Root)
 	}
@@ -233,7 +251,12 @@ func ProjectCurrent(graphStore beads.GraphStore, convoyStore beads.WorkStore, ro
 		return Projection{}, fmt.Errorf("%w: %q", ErrInvalidRootReference, root.ID)
 	}
 
-	steps, err := currentSteps(graphStore, root.ID)
+	var steps []StepDefinition
+	if len(created) > 0 {
+		steps, err = createdSteps(graphStore, root.ID, created)
+	} else {
+		steps, err = currentSteps(graphStore, root.ID)
+	}
 	if err != nil {
 		return Projection{}, err
 	}
@@ -342,11 +365,36 @@ func currentSteps(store beads.GraphStore, rootID string) ([]StepDefinition, erro
 	if err != nil {
 		return nil, err
 	}
+	return stepDefinitions(rows), nil
+}
+
+// createdSteps is currentSteps over the beads of ids that belong to rootID.
+func createdSteps(store beads.GraphStore, rootID string, ids []string) ([]StepDefinition, error) {
+	found, err := beads.PrefetchExact(store, ids)
+	if err != nil {
+		return nil, fmt.Errorf("reading created steps of root %q: %w", rootID, err)
+	}
+	rows := make([]beads.Bead, 0, len(ids))
+	for _, id := range ids {
+		row, ok := found[id]
+		if !ok {
+			if row, err = store.Get(id); err != nil {
+				return nil, fmt.Errorf("reading created step %q of root %q: %w", id, rootID, err)
+			}
+		}
+		if row.Metadata[beadmeta.RootBeadIDMetadataKey] == rootID {
+			rows = append(rows, row)
+		}
+	}
+	return stepDefinitions(stepRowsOf(rootID, rows)), nil
+}
+
+func stepDefinitions(rows []stepRow) []StepDefinition {
 	steps := make([]StepDefinition, 0, len(rows))
 	for _, row := range rows {
 		steps = append(steps, row.definition)
 	}
-	return steps, nil
+	return steps
 }
 
 func currentStepRows(store beads.GraphStore, rootID string) ([]stepRow, error) {
@@ -359,6 +407,11 @@ func currentStepRows(store beads.GraphStore, rootID string) ([]stepRow, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing workflow steps for root %q: %w", rootID, err)
 	}
+	return stepRowsOf(rootID, rows), nil
+}
+
+// stepRowsOf keeps the rows that are steps, once each and in id order.
+func stepRowsOf(rootID string, rows []beads.Bead) []stepRow {
 	byID := make(map[string]beads.Bead, len(rows))
 	for _, row := range rows {
 		byID[row.ID] = row
@@ -389,7 +442,7 @@ func currentStepRows(store beads.GraphStore, rootID string) ([]stepRow, error) {
 			bead: row,
 		})
 	}
-	return steps, nil
+	return steps
 }
 
 func canonicalTopology(raw, stepID string) *[]string {
