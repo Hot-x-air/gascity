@@ -324,6 +324,32 @@ func readyWorkFixtureWithDeferredChildrenForTest(issues []*beadslib.Issue, defer
 	return out
 }
 
+// GetMany is the batch read over the same raw row read Get is built from: rows
+// and labels, a miss reported in Missing.
+func (r rawIssueReader) GetMany(ctx context.Context, req issueops.GetManyRequest) (issueops.GetManyResult, error) {
+	var out issueops.GetManyResult
+	for _, id := range req.IDs {
+		issue, err := r.getIssue(ctx, id)
+		if err != nil {
+			return issueops.GetManyResult{}, err
+		}
+		if issue == nil {
+			out.Missing = append(out.Missing, id)
+			continue
+		}
+		out.Issues = append(out.Issues, issue)
+	}
+	return out, nil
+}
+
+func (s *nativeDoltStorageSpy) BatchGetter() (issueops.BatchGetter, error) {
+	return rawIssueReader{raw: s}, nil
+}
+
+func (s *nativeDoltMemStorage) BatchGetter() (issueops.BatchGetter, error) {
+	return rawIssueReader{raw: s}, nil
+}
+
 func (s *nativeDoltStorageSpy) IssueReader() (issueops.Reader, error) {
 	return rawIssueReader{raw: s}, nil
 }
@@ -360,6 +386,16 @@ type nativeDoltReaderSpy struct {
 	ready func(context.Context, issueops.ReadyRequest) (issueops.IssuePage, error)
 	get   func(context.Context, issueops.GetRequest) (*issueops.IssueDetails, error)
 	edges func(context.Context, issueops.EdgeReadRequest) (issueops.EdgeReadResult, error)
+	many  func(context.Context, issueops.GetManyRequest) (issueops.GetManyResult, error)
+}
+
+func (s *nativeDoltReaderSpy) BatchGetter() (issueops.BatchGetter, error) { return s, nil }
+
+func (s *nativeDoltReaderSpy) GetMany(ctx context.Context, req issueops.GetManyRequest) (issueops.GetManyResult, error) {
+	if s.many == nil {
+		return issueops.GetManyResult{}, nil
+	}
+	return s.many(ctx, req)
 }
 
 func (s *nativeDoltReaderSpy) IssueReader() (issueops.Reader, error) { return s, nil }
