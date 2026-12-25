@@ -43,7 +43,8 @@ type nudgeQueueHold struct {
 	// launch is the launch the holds were seen under (runtime.ReadLaunchID),
 	// empty when it could not be read.
 	launch string
-	// since is when each item of the last held delivery was first held.
+	// since is when each item held under launch, and not yet seen to have left
+	// the queue, was first held.
 	since map[string]time.Time
 	// seen is the last held pass, reported the last report that was written.
 	seen, reported time.Time
@@ -52,13 +53,16 @@ type nudgeQueueHold struct {
 // note records at now that items were held for the session key, and reports
 // whether that is due a report: one of them has been held longer than
 // starvedNudgeQueueAlertAfter under the launch that runs now, and no report was
-// written within starvedNudgeQueueAlertEvery. A hold is an item's, so one that
-// was delivered, withdrawn or expired ends its own, whoever took it. launch
-// reads the running launch; it is asked only as a hold starts and as it comes
-// due. A launch that replaced the one held starts the hold over: an item's
+// written within starvedNudgeQueueAlertEvery. A hold is an item's: it lasts
+// while the item is queued, also through passes that hold another batch, and
+// one that was delivered, withdrawn or expired ends its own, whoever took it.
+// queued reads the IDs still in the queue; it is asked only when a held item is
+// not in this pass, and its failure ends no hold. launch reads the running
+// launch; it is asked only when no earlier hold is left and as a hold comes
+// due. A launch that replaced the one held starts the holds over: an item's
 // wait while its session was down is no hold. A caller whose report was
 // written says so (reported).
-func (l *nudgeHoldLedger) note(key string, items []queuedNudge, launch func() string, now time.Time) bool {
+func (l *nudgeHoldLedger) note(key string, items []queuedNudge, queued func() (map[string]bool, bool), launch func() string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for k, h := range l.sessions {
@@ -68,26 +72,25 @@ func (l *nudgeHoldLedger) note(key string, items []queuedNudge, launch func() st
 	}
 	h := l.sessions[key]
 	if h == nil {
-		h = &nudgeQueueHold{}
+		h = &nudgeQueueHold{since: make(map[string]time.Time)}
 		l.sessions[key] = h
 	}
 	h.seen = now
+	h.forgetDequeued(items, queued)
+	if len(h.since) == 0 {
+		h.launch = launch()
+	}
 	first := now
-	since := make(map[string]time.Time, len(items))
 	for _, item := range items {
 		at, held := h.since[item.ID]
 		if !held {
 			at = now
+			h.since[item.ID] = at
 		}
-		since[item.ID] = at
 		if at.Before(first) {
 			first = at
 		}
 	}
-	if first.Equal(now) {
-		h.launch = launch()
-	}
-	h.since = since
 	if now.Sub(first) <= starvedNudgeQueueAlertAfter || (!h.reported.IsZero() && now.Sub(h.reported) < starvedNudgeQueueAlertEvery) {
 		return false
 	}
@@ -99,6 +102,33 @@ func (l *nudgeHoldLedger) note(key string, items []queuedNudge, launch func() st
 		return false
 	}
 	return true
+}
+
+// forgetDequeued ends the holds of the items that have left the queue. An item
+// of this pass is queued; queued is asked about the others, if any.
+func (h *nudgeQueueHold) forgetDequeued(items []queuedNudge, queued func() (map[string]bool, bool)) {
+	inPass := make(map[string]bool, len(items))
+	for _, item := range items {
+		inPass[item.ID] = true
+	}
+	var others []string
+	for id := range h.since {
+		if !inPass[id] {
+			others = append(others, id)
+		}
+	}
+	if len(others) == 0 {
+		return
+	}
+	ids, ok := queued()
+	if !ok {
+		return
+	}
+	for _, id := range others {
+		if !ids[id] {
+			delete(h.since, id)
+		}
+	}
 }
 
 // reported marks key's report written at now.
@@ -129,7 +159,8 @@ func noteHeldNudges(target nudgeTarget, sp runtime.Provider, items []queuedNudge
 		id, _ := runtime.ReadLaunchID(sp, target.sessionName)
 		return id
 	}
-	if !nudgeQueueHolds.note(key, items, launch, now) {
+	queued := func() (map[string]bool, bool) { return queuedNudgeIDsAt(target.cityPath, now) }
+	if !nudgeQueueHolds.note(key, items, queued, launch, now) {
 		return
 	}
 	due := dueNudgesForTarget(target, items, now)
@@ -179,6 +210,25 @@ func nudgeQueueHeldReason(lookErr error) string {
 	default:
 		return events.NudgeQueueHeldTurnUnreadable
 	}
+}
+
+// queuedNudgeIDsAt returns the IDs of the nudges that are queued for delivery
+// at now: pending or in flight, and not expired. It reports false when the
+// queue cannot be read.
+func queuedNudgeIDsAt(cityPath string, now time.Time) (map[string]bool, bool) {
+	state, err := openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.Snapshot()
+	if err != nil {
+		return nil, false
+	}
+	ids := make(map[string]bool, len(state.Pending)+len(state.InFlight))
+	for _, items := range [][]queuedNudge{state.Pending, state.InFlight} {
+		for _, item := range items {
+			if item.ExpiresAt.IsZero() || item.ExpiresAt.After(now) {
+				ids[item.ID] = true
+			}
+		}
+	}
+	return ids, true
 }
 
 // dueNudgesForTarget returns the queued nudges due for target's session at now,

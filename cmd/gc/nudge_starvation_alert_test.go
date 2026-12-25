@@ -277,6 +277,55 @@ func TestRefusedStarvedNudgeQueueIsReported(t *testing.T) {
 	}
 }
 
+// Kills the report that never came for two batches refused in turn: a pass
+// that held one forgot how long the other had waited, so neither ever got to
+// starvedNudgeQueueAlertAfter. A hold lasts while the item is queued.
+func TestRefusedStarvedNudgeBatchesTakingTurnsAreReportedOnce(t *testing.T) {
+	f := newStarvedPollFixture(t, 20*time.Minute)
+	f.sp.err = runtime.ErrIdleIndeterminate
+	f.sp.NudgeErrors = map[string]error{f.target.sessionName: fmt.Errorf("%w: a permission prompt", runtime.ErrPendingInteraction)}
+	const first, second = "review the deploy logs", "queued later"
+	sends := 0
+	refused := func(message string) {
+		t.Helper()
+		// Only the batch of message is due; the other one is backing off.
+		if err := withNudgeQueueState(f.target.cityPath, "test", func(state *nudgeQueueState) error {
+			for i := range state.Pending {
+				state.Pending[i].DeliverAfter = time.Now().Add(time.Hour)
+				if state.Pending[i].Message == message {
+					state.Pending[i].DeliverAfter = time.Time{}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("setting the backoff: %v", err)
+		}
+		sends++
+		if delivered, err := f.pass(); delivered || err != nil {
+			t.Fatalf("delivered %t, err %v; want the send refused and the items handed back", delivered, err)
+		}
+		if got := f.sp.CountCalls("Nudge", f.target.sessionName); got != sends {
+			t.Fatalf("Nudge calls = %d, want %d", got, sends)
+		}
+	}
+	refused(first)
+	if err := enqueueQueuedNudge(f.target.cityPath, newQueuedNudge("worker", second, time.Now().Add(-10*time.Minute))); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+	refused(second)
+	f.ageHold(t)
+	for _, message := range []string{first, second, first} {
+		refused(message)
+	}
+	got := f.alerts(t)
+	if len(got) != 1 {
+		t.Fatalf("alerts = %d, want 1", len(got))
+	}
+	if p := starvedPayload(t, got[0]); p.Reason != events.NudgeQueueHeldSendRefused {
+		t.Fatalf("payload = %+v, want reason %q", p, events.NudgeQueueHeldSendRefused)
+	}
+}
+
 // A turn that starts between the gate's look and the send holds the delivery
 // at the send look, and that hold is reported as the gate's is.
 func TestStarvedNudgeHeldAtTheSendLookIsReported(t *testing.T) {
@@ -350,6 +399,7 @@ func TestNudgeHoldLedger(t *testing.T) {
 		key    string
 		items  []queuedNudge
 		after  time.Duration
+		queued map[string]bool
 		want   bool
 		report bool
 	}{
@@ -361,16 +411,20 @@ func TestNudgeHoldLedger(t *testing.T) {
 		{name: "another session", key: "worker", items: a, after: due + time.Minute},
 		{name: "after the hour", key: "mayor", items: a, after: due + starvedNudgeQueueAlertEvery, want: true, report: true},
 		{name: "another item after a delivery", key: "worker", items: b, after: due + starvedNudgeQueueAlertEvery},
+		{name: "one batch", key: "two", items: a, after: due + starvedNudgeQueueAlertEvery},
+		{name: "another batch, the first still queued", key: "two", items: b, after: due + starvedNudgeQueueAlertEvery + time.Second, queued: map[string]bool{"a": true}},
+		{name: "the first again, held since the start", key: "two", items: a, after: 2*due + starvedNudgeQueueAlertEvery, queued: map[string]bool{"b": true}, want: true},
 	} {
 		now := base.Add(tc.after)
-		if got := l.note(tc.key, tc.items, launch, now); got != tc.want {
+		queued := func() (map[string]bool, bool) { return tc.queued, true }
+		if got := l.note(tc.key, tc.items, queued, launch, now); got != tc.want {
 			t.Fatalf("%s: note = %t, want %t", tc.name, got, tc.want)
 		}
 		if tc.report {
 			l.reported(tc.key, now)
 		}
 	}
-	l.note("late", a, launch, base.Add(due+3*starvedNudgeQueueAlertEvery))
+	l.note("late", a, nil, launch, base.Add(due+4*starvedNudgeQueueAlertEvery))
 	if len(l.sessions) != 1 {
 		t.Fatalf("sessions = %v, want only the one still held", l.sessions)
 	}
