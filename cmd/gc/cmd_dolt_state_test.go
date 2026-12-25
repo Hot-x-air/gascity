@@ -3962,6 +3962,11 @@ func TestDoltStateWriteProviderKeepsInfraScopeForSamePID(t *testing.T) {
 // that moves the state to the live port holder keeps it only when the holder
 // is that server; otherwise doctor would point at another server's journal.
 func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.T) {
+	processStart := time.Date(2026, 12, 23, 5, 37, 0, 0, time.UTC)
+	origStartedAt := doltProcessStartedAtFn
+	doltProcessStartedAtFn = func(int) (time.Time, bool) { return processStart, true }
+	t.Cleanup(func() { doltProcessStartedAtFn = origStartedAt })
+	const recordedStart = "2026-12-20T01:00:00Z"
 	cityPath := t.TempDir()
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
@@ -3974,10 +3979,13 @@ func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.
 	for _, tc := range []struct {
 		name        string
 		recordedPID int
+		startedAt   string
 		wantScope   string
+		wantStarted string
 	}{
-		{name: "recorded for the port holder", recordedPID: listener.Process.Pid, wantScope: unit},
-		{name: "recorded for a stale pid", recordedPID: 999999, wantScope: ""},
+		{name: "recorded for the port holder", recordedPID: listener.Process.Pid, startedAt: recordedStart, wantScope: unit, wantStarted: recordedStart},
+		{name: "no start recorded", recordedPID: listener.Process.Pid, wantScope: unit, wantStarted: processStart.Format(time.RFC3339)},
+		{name: "recorded for a stale pid", recordedPID: 999999, startedAt: recordedStart, wantScope: "", wantStarted: processStart.Format(time.RFC3339)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repaired, ok := repairedManagedDoltRuntimeState(cityPath, layout, doltRuntimeState{
@@ -3986,9 +3994,13 @@ func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.
 				Port:       port,
 				DataDir:    layout.DataDir,
 				InfraScope: unit,
+				StartedAt:  tc.startedAt,
 			})
 			if !ok {
 				t.Fatal("repairedManagedDoltRuntimeState = not ok, want ok")
+			}
+			if repaired.StartedAt != tc.wantStarted {
+				t.Fatalf("repaired started_at = %q, want %q", repaired.StartedAt, tc.wantStarted)
 			}
 			if repaired.PID != listener.Process.Pid || repaired.InfraScope != tc.wantScope {
 				t.Fatalf("repaired pid=%d infra_scope=%q, want pid=%d infra_scope=%q",
@@ -4043,5 +4055,95 @@ func TestRecoverManagedDoltHealthyPortRepairKeepsTheHoldersInfraScope(t *testing
 					state.PID, state.InfraScope, listener.Process.Pid, tc.wantScope)
 			}
 		})
+	}
+}
+
+// TestDoltStateWriteProviderStartedAtFollowsTheServer covers gc-snsf.248:
+// save_state rewrites the provider state on every ensure-ready against a
+// running server, so started_at must name when that server started, not when
+// the state was last rewritten.
+func TestDoltStateWriteProviderStartedAtFollowsTheServer(t *testing.T) {
+	stateFile := providerManagedDoltStatePath(t.TempDir())
+	const recorded = "2026-12-10T05:37:16Z"
+	if err := writeDoltRuntimeStateFile(stateFile, doltRuntimeState{
+		Running: true, PID: 4242, Port: 3311, DataDir: "/data", StartedAt: recorded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	serverStart := time.Date(2026, 12, 10, 5, 37, 16, 0, time.UTC)
+	readable := true
+	prev := doltProcessStartedAtFn
+	doltProcessStartedAtFn = func(pid int) (time.Time, bool) {
+		if !readable || pid != 4242 {
+			return time.Time{}, false
+		}
+		return serverStart, true
+	}
+	t.Cleanup(func() { doltProcessStartedAtFn = prev })
+
+	writeProvider := func(extra ...string) doltRuntimeState {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		cmd := newDoltStateCmd(&stdout, &stderr)
+		args := append([]string{"write-provider", "--file", stateFile, "--port", "3311", "--data-dir", "/data"}, extra...)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("write-provider %v: %v (stderr %q)", extra, err, stderr.String())
+		}
+		state, err := readDoltRuntimeStateFile(stateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	// A stale recorded value is corrected to the server's own start time.
+	if err := writeDoltRuntimeStateFile(stateFile, doltRuntimeState{
+		Running: true, PID: 4242, Port: 3311, DataDir: "/data", StartedAt: "2026-12-11T01:05:19Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := writeProvider("--pid", "4242", "--running", "true").StartedAt; got != recorded {
+		t.Fatalf("running server: started_at = %q, want the server's start %q", got, recorded)
+	}
+
+	// Unreadable start time: the value recorded for the same pid is kept.
+	readable = false
+	if got := writeProvider("--pid", "4242", "--running", "true").StartedAt; got != recorded {
+		t.Fatalf("same pid, start unreadable: started_at = %q, want kept %q", got, recorded)
+	}
+
+	// A different pid with an unreadable start time is a new server: now.
+	before := time.Now().UTC().Add(-time.Second)
+	got := writeProvider("--pid", "5151", "--running", "true").StartedAt
+	parsed, err := time.Parse(time.RFC3339, got)
+	if err != nil || parsed.Before(before.Truncate(time.Second)) {
+		t.Fatalf("new pid: started_at = %q (%v), want now", got, err)
+	}
+
+	// An explicit --started-at always wins.
+	readable = true
+	if got := writeProvider("--pid", "4242", "--running", "true", "--started-at", "2026-04-14T00:00:00Z").StartedAt; got != "2026-04-14T00:00:00Z" {
+		t.Fatalf("explicit --started-at: started_at = %q", got)
+	}
+}
+
+// TestDoltProcessStartedAtReadsThisProcess checks the /proc derivation against
+// a process whose start is known: this test binary started before the test ran
+// and not long before.
+func TestDoltProcessStartedAtReadsThisProcess(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("needs /proc")
+	}
+	started, ok := doltProcessStartedAt(os.Getpid())
+	if !ok {
+		t.Fatal("doltProcessStartedAt(self) not readable")
+	}
+	now := time.Now()
+	if started.After(now.Add(2*time.Second)) || started.Before(now.Add(-30*time.Minute)) {
+		t.Fatalf("doltProcessStartedAt(self) = %v, now %v", started, now)
+	}
+	if _, ok := doltProcessStartedAt(0); ok {
+		t.Fatal("doltProcessStartedAt(0) reported a start time")
 	}
 }
