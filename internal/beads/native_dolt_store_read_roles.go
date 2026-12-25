@@ -901,6 +901,7 @@ func nativeReadyRequestFromReadyQuery(q ReadyQuery) issueops.ReadyRequest {
 	}
 	req.ExcludeLabels = slices.Clone(q.ExcludeLabels)
 	req.HasMetadataKey = q.HasMetadataKey
+	req.Brief = q.Brief
 	return req
 }
 

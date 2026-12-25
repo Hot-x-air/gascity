@@ -287,7 +287,8 @@ func TestBdReadyArgsNarrowsByMetadataKeyAndBrief(t *testing.T) {
 	if q.IsZero() || readyReadIsWholeFrontier(q) {
 		t.Fatal("a read that asked for one metadata key counts as the whole frontier")
 	}
-	if key := nativeReadyRequestFromReadyQuery(q).HasMetadataKey; key != "gc.kind" {
-		t.Fatalf("native request HasMetadataKey = %q, want gc.kind", key)
+	req := nativeReadyRequestFromReadyQuery(q)
+	if req.HasMetadataKey != "gc.kind" || !req.Brief {
+		t.Fatalf("native request HasMetadataKey = %q, Brief = %v, want gc.kind and true", req.HasMetadataKey, req.Brief)
 	}
 }
