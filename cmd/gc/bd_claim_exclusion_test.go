@@ -68,8 +68,10 @@ func TestBdByIDClaimRefusesAnExcludedClaimant(t *testing.T) {
 
 	t.Run("not excluded", func(t *testing.T) {
 		cityPath, classStore := foreignProviderCity(t)
-		step := mustCreateClassBead(t, classStore, beads.Bead{Title: "closer step", Type: "task", Status: "open",
-			Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "gc-wisp-author"}})
+		step := mustCreateClassBead(t, classStore, beads.Bead{
+			Title: "closer step", Type: "task", Status: "open",
+			Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "gc-wisp-author"},
+		})
 		t.Setenv("BEADS_ACTOR", "by-id-tester")
 		t.Setenv("GC_SESSION_ID", "gc-wisp-reviewer")
 
@@ -99,8 +101,10 @@ func TestBdPassthroughClaimRefusesAnExcludedClaimant(t *testing.T) {
 	stubHookCitySessionStoreAbsent(t)
 	cityPath, cfg := t.TempDir(), &config.City{}
 	store := beads.NewMemStore()
-	work, err := store.Create(beads.Bead{Title: "closer", Type: "task", Status: "open",
-		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "gc-wisp-author"}})
+	work, err := store.Create(beads.Bead{
+		Title: "closer", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "gc-wisp-author"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
