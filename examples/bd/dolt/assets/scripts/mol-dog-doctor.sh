@@ -14,6 +14,9 @@
 # If BACKUP_STALE_S exceeds 2x the backup interval, a single missed backup cycle
 # is undetected. Keep BACKUP_STALE_S <= 2x the configured backup order
 # interval (`interval` in orders/mol-dog-backup.toml, currently 6h).
+#
+# GC_DOCTOR_BACKUP_CHECK=off skips the backup freshness check, for a city that
+# keeps no backups on purpose. Any other value leaves it on.
 set -euo pipefail
 
 PACK_DIR="${GC_PACK_DIR:-$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -234,7 +237,11 @@ fi
 # and this warning is what reports a database still missing one.
 BACKUP_ELIGIBLE_DBS=""
 BACKUP_STALE_ITEMS=""
-for db in $USER_DBS; do
+BACKUP_CHECK_DBS="$USER_DBS"
+if [ "${GC_DOCTOR_BACKUP_CHECK:-on}" = "off" ]; then
+    BACKUP_CHECK_DBS=""
+fi
+for db in $BACKUP_CHECK_DBS; do
     db_dir="$DOLT_DATA_DIR/$db"
     if [ -d "$db_dir/.dolt" ]; then
         if (cd "$db_dir" && run_bounded 30 dolt backup 2>/dev/null | awk '{print $1}' | grep -qxF -e default -e "${db}-backup"); then

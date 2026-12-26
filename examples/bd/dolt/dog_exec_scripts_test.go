@@ -33,6 +33,7 @@ func runDogScriptCommand(t *testing.T, scriptName, binDir, cityPath, dataDir str
 		"GC_BACKUP_OFFSITE_PATH",
 		"GC_BACKUP_OFFSITE_TIMEOUT",
 		"GC_BACKUP_ARTIFACT_DIR",
+		"GC_DOCTOR_BACKUP_CHECK",
 		"GC_PHANTOM_DATA_DIR",
 		"GC_ESCALATE_SCRIPT",
 		"GC_ESCALATE_SEARCH_PACKS",
@@ -6116,6 +6117,49 @@ exit 0
 	}
 	if strings.Contains(string(gcLog), "prod backup is") {
 		t.Fatalf("fresh prod backup should not be reported stale, log:\n%s", gcLog)
+	}
+}
+
+// TestDoctorBackupCheckSwitch asserts that GC_DOCTOR_BACKUP_CHECK=off drops
+// only the backup warning, and that the check stays on without it.
+func TestDoctorBackupCheckSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     []string
+		wantSig string
+	}{
+		{name: "default", wantSig: "orphan backup \n"},
+		{name: "off", env: []string{"GC_DOCTOR_BACKUP_CHECK=off"}, wantSig: "orphan \n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			dataDir := filepath.Join(cityPath, "dolt-data")
+			if err := os.MkdirAll(filepath.Join(dataDir, "prod", ".dolt"), 0o755); err != nil {
+				t.Fatalf("mkdir prod: %v", err)
+			}
+			binDir := t.TempDir()
+			writeDogFakeGC(t, binDir)
+			// prod has no registered backup; testdb_old is an orphan.
+			writeExecutable(t, filepath.Join(binDir, "dolt"), `#!/usr/bin/env bash
+case "$*" in
+  *"COUNT(*) FROM information_schema.PROCESSLIST"*) printf 'COUNT(*)\n1\n' ;;
+  *"SHOW DATABASES"*) printf 'Database\nprod\ntestdb_old\n' ;;
+esac
+exit 0
+`)
+			stateFile := filepath.Join(cityPath, "advisory-state")
+			env := append([]string{"GC_DOCTOR_ADVISORY_STATE_FILE=" + stateFile}, tc.env...)
+
+			runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir, env...)
+
+			sig, err := os.ReadFile(stateFile)
+			if err != nil {
+				t.Fatalf("read advisory state: %v", err)
+			}
+			if string(sig) != tc.wantSig {
+				t.Fatalf("advisory signature = %q, want %q", sig, tc.wantSig)
+			}
+		})
 	}
 }
 
