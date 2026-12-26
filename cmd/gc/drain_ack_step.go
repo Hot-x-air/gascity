@@ -75,12 +75,13 @@ func (cr *CityRuntime) honorAgentDrainAcks(p *tickPass, tally *drainAckStepTally
 	if cr.dops == nil || cr.sp == nil || p.sessionBeads == nil {
 		return 0
 	}
+	flags := &drainFlags{sp: cr.sp}
 	acked := func(info sessionpkg.Info) bool {
 		name := strings.TrimSpace(info.SessionNameMetadata)
 		if name == "" || !isPoolManagedSessionInfo(info) || isNamedSessionInfo(info) || isDrainAckStopPendingInfo(info) {
 			return false
 		}
-		yes, err := cr.dops.isDrainAcked(name)
+		yes, err := flags.isDrainAcked(cr.dops, name)
 		if err != nil && !runtime.IsSessionGone(err) {
 			tally.unread++
 		}

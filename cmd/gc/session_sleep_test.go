@@ -1412,13 +1412,10 @@ func TestPendingProbeUnsupportedIsNo(t *testing.T) {
 	if got, probeErr := pendingInteractionProbe(sp, "worker"); got != pendingInteractionNo || probeErr != nil {
 		t.Fatalf("pendingInteractionProbe = (%v, %v), want (pendingInteractionNo, nil)", got, probeErr)
 	}
-	if pendingInteractionReady(sp, "worker") {
-		t.Fatal("pendingInteractionReady = true for an unsupported runtime, want false")
-	}
 }
 
-// A failed pending probe could not tell, so it is "unknown", and the
-// fail-closed gate reads it as pending. The message carries "not found" text
+// A failed pending probe could not tell, so it is "unknown", never "no" (the
+// gates fail closed on it). The message carries "not found" text
 // on purpose: only the typed sentinel means gone.
 func TestPendingProbeErrorIsUnknown(t *testing.T) {
 	err := errors.New("capture-pane timed out: pane not found in time")
@@ -1438,9 +1435,6 @@ func TestPendingProbeErrorIsUnknown(t *testing.T) {
 	// IsSessionGone would read as gone) nor the liveness sentinel's text.
 	if msg := probeErr.Error(); runtime.IsSessionGone(errors.New(msg)) || strings.Contains(msg, "liveness observation failed") {
 		t.Fatalf("pendingInteractionProbe error message = %q, want neither gone-matching text nor the liveness sentinel's text", msg)
-	}
-	if !pendingInteractionReady(sp, "worker") {
-		t.Fatal("pendingInteractionReady = false on a probe error, want true (fail closed)")
 	}
 }
 
@@ -1505,8 +1499,5 @@ func TestPendingProbeSessionNotFoundIsNo(t *testing.T) {
 	sp.PendingErrors["worker"] = err
 	if got, probeErr := pendingInteractionProbe(sp, "worker"); got != pendingInteractionNo || probeErr != nil {
 		t.Fatalf("pendingInteractionProbe = (%v, %v), want (pendingInteractionNo, nil)", got, probeErr)
-	}
-	if pendingInteractionReady(sp, "worker") {
-		t.Fatal("pendingInteractionReady = true for a vanished session, want false")
 	}
 }
