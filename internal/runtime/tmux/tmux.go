@@ -3538,7 +3538,13 @@ func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
 
 // nudgeStartupSession sends the initial startup prompt. Copilot startup
 // prompts use provider-safe paste chunks so its TUI keeps the text inline.
+//
+// A pi pane is first waited on until its TUI accepts a paste, see
+// waitForPasteReady.
 func (t *Tmux) nudgeStartupSession(session, message string) error {
+	if err := t.waitForPasteReady(session, startupPasteReadyTimeout); err != nil {
+		return err
+	}
 	return t.nudgeSession(
 		context.Background(),
 		session,
@@ -3551,6 +3557,42 @@ func (t *Tmux) nudgeStartupSession(session, message string) error {
 		nil,
 		false,
 	)
+}
+
+// startupPasteReadyTimeout bounds waitForPasteReady. It comes on top of pi's
+// ready delay, inside the default 60s session startup timeout.
+const startupPasteReadyTimeout = 30 * time.Second
+
+// waitForPasteReady waits until a pi pane has bracketed paste on. Pi's profile
+// has a fixed ready delay and no prompt glyph to look for, and its whole
+// startup prompt arrives as this one paste. Pi turns bracketed paste on once
+// its TUI reads the terminal. Before that, a slow start (a loaded host, many
+// extensions) leaves the pane in line mode, where every line of the prompt is
+// submitted as a message of its own (gc-v1q4). A pane that is still not ready
+// at the timeout is an error, so the start fails and is retried. A tmux that
+// does not know the flag prints nothing, and the wait is skipped.
+func (t *Tmux) waitForPasteReady(session string, timeout time.Duration) error {
+	target, err := t.agentPaneTarget(session)
+	if err != nil {
+		return err
+	}
+	if sessionlog.ProviderFamily(t.providerEnv(target)) != "pi" {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		flag, err := t.run("display-message", "-t", paneTarget(target), "-p", "#{bracket_paste_flag}")
+		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
+			return err
+		}
+		if err == nil && strings.TrimSpace(flag) != "0" {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("pane of session %q does not accept a paste after %s", session, timeout)
+		}
+		time.Sleep(IdlePollInterval)
+	}
 }
 
 // errPromptLookFailed marks a look for a permission prompt that could not read
