@@ -259,7 +259,14 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	start := time.Now()
 	// An order run that listed the rigs before the suspend calls the rig's
 	// store late. gc must refuse it: bd would restart the retired pair.
-	lateOrder := city.Env.Clone().With("GC_ORDER_OUTCOME_FILE", filepath.Join(helpers.TempDir(t), "outcome"))
+	// gc knows a controller-dispatched run by the path it hands the order:
+	// outcome.json in a live gc-dispatched-order-* directory. Any other path is
+	// an operator's own gc order run, which is let through.
+	dispatchDir, err := os.MkdirTemp(helpers.TempDir(t), "gc-dispatched-order-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateOrder := city.Env.Clone().With("GC_ORDER_OUTCOME_FILE", filepath.Join(dispatchDir, "outcome.json"))
 	if out, err := helpers.RunGC(lateOrder, city.Dir, "bd", "--rig", rigName, "list", "--json"); err == nil || !strings.Contains(out, "is suspended") {
 		t.Fatalf("an order run's late gc bd on the suspended rig: err = %v, want a refusal\n%s", err, out)
 	}
