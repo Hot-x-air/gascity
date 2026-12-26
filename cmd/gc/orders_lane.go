@@ -33,12 +33,10 @@ import (
 //
 // A reload never waits for a pass. It stages the rebuilt dispatcher and tries
 // passMu: an idle lane installs it immediately (the pre-lane behavior, and what
-// every directly-driven test observes); a busy lane installs it at the start of
-// its next pass, draining the outgoing dispatcher first exactly as the reload
-// did. Waiting would make reload-reply latency scale with order count again
-// (#3206). The cost is bounded by one pass: a pass already in flight when the
-// reload lands finishes on the outgoing dispatcher, as if the reload had
-// arrived just after it.
+// every directly-driven test observes); a busy lane stops dispatching the old
+// set at the next order boundary and installs the replacement before returning
+// from the pass. The lane drains the outgoing dispatcher first; the controller
+// does not wait (#3206). The next paced pass reads a fresh config snapshot.
 //
 // A reload publishes its config and then, when it stages a dispatcher, bumps
 // the order-set generation under setMu. Each pass reads the generation and the
@@ -309,9 +307,24 @@ func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string
 	cr.runOrderTrackingSweepWatchdog(cfg, now)
 	cr.runOrderTrackingRetentionWatchdog(cfg, now)
 	cr.runNudgeMailSweepWatchdog(cfg, now)
-	if cr.od != nil {
+	lane := cr.ordersLaneOf()
+	if dispatcher, ok := cr.od.(*memoryOrderDispatcher); ok {
+		dispatcher.dispatchUntil(ctx, cityRoot, now, lane.replacementPending)
+	} else if cr.od != nil {
 		cr.od.dispatch(ctx, cityRoot, now)
 	}
+	// Install only after dispatch has returned: from here on the outgoing
+	// dispatcher can no longer launch work while its drain is running.
+	if ctx.Err() == nil && lane.replacementPending() {
+		cr.installPendingOrderDispatcherLocked(ctx)
+		lane.wake()
+	}
+}
+
+func (l *ordersLane) replacementPending() bool {
+	l.setMu.Lock()
+	defer l.setMu.Unlock()
+	return l.hasPending
 }
 
 // stageOrderDispatcher is the reload-side stage: it records next as the
@@ -359,7 +372,7 @@ func (cr *CityRuntime) scanOrderSet(cityRoot string, cfg *config.City, cmdName s
 }
 
 // tryInstallPendingOrderDispatcher installs a staged dispatcher now if no pass
-// holds the lane; otherwise the running pass's successor installs it.
+// holds the lane; otherwise the lane installs it at a dispatch boundary.
 func (cr *CityRuntime) tryInstallPendingOrderDispatcher(ctx context.Context) {
 	lane := cr.ordersLaneOf()
 	if !lane.passMu.TryLock() {

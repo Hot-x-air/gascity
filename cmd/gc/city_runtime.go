@@ -3159,8 +3159,8 @@ func (cr *CityRuntime) reloadConfigTraced(
 	// reloadOrderDrainTimeout and derives from ctx (the tick ctx), so a
 	// wedged exec order cannot stall the tick loop and a shutdown racing
 	// with reload short-circuits it; timed-out dispatchers are retained and
-	// drained again during shutdown. A lane mid-pass installs it at the
-	// start of its next pass instead — the reload never waits on dispatch.
+	// drained again during shutdown. A lane mid-dispatch installs it at
+	// an order boundary instead — the reload never waits on dispatch.
 	nextOD, orderSnapshot := buildOrderDispatcherWithSnapshot(cr.storageRoutes, cityRoot, nextCfg, cr.rec, cr.stderr, "gc reload: order scan")
 	orderSummary := cr.stageOrderDispatcher(nextOD, orderSnapshot.Orders, orderSnapshot.Signature, time.Now())
 	cr.tryInstallPendingOrderDispatcher(ctx)
