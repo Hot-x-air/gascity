@@ -17,8 +17,7 @@ import (
 // (GC_SESSION_NAME == GC_ALIAS).
 //
 // The script visits each distinct identity once and scans the open ephemeral
-// tier once, so the ceiling is the design's budget: 8 processes. Only one of
-// them is a ready read, the routed one: the others sit behind an empty gate.
+// tier once, so the ceiling is the design's budget: 8 processes.
 func TestEffectiveWorkQueryNoWorkBdInvocationBudget(t *testing.T) {
 	const ceiling = 8
 
@@ -43,9 +42,6 @@ printf '[]'
 	invocations := strings.Split(strings.TrimSpace(string(data)), "\n")
 	if len(invocations) > ceiling {
 		t.Fatalf("work query with no work ran %d bd processes, ceiling %d:\n%s", len(invocations), ceiling, strings.Join(invocations, "\n"))
-	}
-	if n := strings.Count("\n"+string(data), "\nready "); n != 1 {
-		t.Fatalf("work query with no work ran %d ready reads, want 1:\n%s", n, data)
 	}
 	t.Logf("work query with no work ran %d bd processes (ceiling %d)", len(invocations), ceiling)
 }
@@ -72,10 +68,10 @@ func TestEffectiveWorkQueryVisitsEachDistinctIdentityOnce(t *testing.T) {
 			for k, v := range tc.env {
 				env[k] = v
 			}
-			runEffectiveWorkQuery(t, Agent{Name: "worker"}, env, gateFindsWork(`#!/bin/sh
+			runEffectiveWorkQuery(t, Agent{Name: "worker"}, env, `#!/bin/sh
 printf '%s\n' "$*" >> "$BD_INVOCATIONS"
 printf '[]'
-`))
+`)
 			data, err := os.ReadFile(logPath)
 			if err != nil {
 				t.Fatalf("read bd invocation log: %v", err)

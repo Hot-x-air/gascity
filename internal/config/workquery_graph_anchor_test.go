@@ -114,7 +114,7 @@ func TestEffectiveWorkQueryWorkflowLatchesDoNotShadowLaterTiers(t *testing.T) {
 	a := Agent{Name: "worker", Dir: "hello-world"}
 	out := runEffectiveWorkQuery(t, a, map[string]string{
 		"GC_SESSION_ORIGIN": "ephemeral",
-	}, gateFindsWork(`#!/bin/sh
+	}, `#!/bin/sh
 set -eu
 case "$1" in
   list|query)
@@ -137,7 +137,7 @@ case "$1" in
     printf '[]'
     ;;
 esac
-`))
+`)
 
 	ids := workQueryOutputIDOrder(t, out)
 	if len(ids) != 1 || ids[0] != "legacy-root" {

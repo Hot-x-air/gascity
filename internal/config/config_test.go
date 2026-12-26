@@ -2172,13 +2172,13 @@ func TestEffectiveAssignedReadyQueryDefault(t *testing.T) {
 
 	out := runShellWithFakeBd(t, got, map[string]string{
 		"GC_SESSION_NAME": "worker-session",
-	}, gateFindsWork(`#!/bin/sh
+	}, `#!/bin/sh
 set -eu
 case "$*" in
   "ready --assignee=worker-session --exclude-label hold:mayor --exclude-label hold:external --json --limit=1") printf '[{"id":"assigned-ready"}]' ;;
   *) printf '[]' ;;
 esac
-`))
+`)
 	if strings.TrimSpace(out) != `[{"id":"assigned-ready"}]` {
 		t.Fatalf("EffectiveAssignedReadyQuery() output = %q, want assigned-ready work", out)
 	}
@@ -2297,7 +2297,7 @@ func TestEffectiveAssignedReadyQueryControlDispatcherClaimsLegacyAssignedWork(t 
 	out := runShellWithFakeBd(t, got, map[string]string{
 		"GC_SESSION_NAME": "gascity--control-dispatcher",
 		"GC_ALIAS":        "gascity/control-dispatcher",
-	}, gateFindsWork(`#!/bin/sh
+	}, `#!/bin/sh
 set -eu
 case "$*" in
   "ready --assignee=gascity--control-dispatcher --exclude-label hold:mayor --exclude-label hold:external --json --limit=1"|\
@@ -2312,7 +2312,7 @@ case "$*" in
     printf '[]'
     ;;
 esac
-`))
+`)
 	if got, want := strings.TrimSpace(out), `[{"id":"ga-legacy-ready"}]`; got != want {
 		t.Fatalf("legacy assigned-ready query output = %q, want %q", got, want)
 	}
@@ -2426,7 +2426,7 @@ func TestEffectiveWorkQueryControlDispatcherClaimsLegacyAssignedWork(t *testing.
 	out := runEffectiveWorkQuery(t, a, map[string]string{
 		"GC_SESSION_NAME": "gascity--control-dispatcher",
 		"GC_ALIAS":        "gascity/control-dispatcher",
-	}, gateFindsWork(`#!/bin/sh
+	}, `#!/bin/sh
 set -eu
 case "$*" in
   "list --status in_progress --assignee=gascity--control-dispatcher --json --limit=1"|\
@@ -2443,7 +2443,7 @@ case "$*" in
     printf '[]'
     ;;
 esac
-`))
+`)
 	if got, want := strings.TrimSpace(out), `[{"id":"ga-legacy-ready"}]`; got != want {
 		t.Fatalf("legacy assigned work query output = %q, want %q", got, want)
 	}
@@ -2555,7 +2555,7 @@ func TestEffectiveWorkQueryRoutedFallbackUsesNativeOldestSort(t *testing.T) {
 	a := Agent{Name: "worker", Dir: "hello-world"}
 	out := runEffectiveWorkQuery(t, a, map[string]string{
 		"GC_SESSION_ORIGIN": "ephemeral",
-	}, gateFindsWork(`#!/bin/sh
+	}, `#!/bin/sh
 set -eu
 case "$*" in
   *"ready --metadata-field gc.routed_to=hello-world/worker"*"--unassigned"*"--exclude-type=epic"*"--json"*"--sort oldest"*"--limit=20"*)
@@ -2568,7 +2568,7 @@ case "$*" in
     printf '[]'
     ;;
 esac
-`))
+`)
 	if !strings.Contains(out, "older-fallback") {
 		t.Fatalf("EffectiveWorkQuery() did not pick oldest routed fallback work: %q", out)
 	}
@@ -2676,7 +2676,7 @@ func TestEffectiveWorkQueryAssignedTierSurfacesEpicWisp(t *testing.T) {
 	out := runEffectiveWorkQueryForBeads(t, a, BeadsConfig{BDCompatibility: BeadsBDCompatibility105}, map[string]string{
 		"GC_SESSION_ID":     "witness-sess",
 		"GC_SESSION_ORIGIN": "ephemeral",
-	}, gateFindsWork(`#!/bin/sh
+	}, `#!/bin/sh
 set -eu
 case "$1" in
   ready)
@@ -2690,7 +2690,7 @@ case "$1" in
     esac ;;
   *) printf '[]' ;;
 esac
-`))
+`)
 	if !strings.Contains(out, "patrol-wisp") {
 		t.Fatalf("EffectiveWorkQuery() did not surface the self-assigned epic wisp (assigned tier still excludes epics?): %q", out)
 	}
@@ -6077,14 +6077,6 @@ func runEffectiveWorkQuery(t *testing.T, a Agent, env map[string]string, bdScrip
 func runEffectiveWorkQueryForBeads(t *testing.T, a Agent, beads BeadsConfig, env map[string]string, bdScript string) string {
 	t.Helper()
 	return runShellWithFakeBd(t, a.EffectiveWorkQueryFor(QueryTopology{Beads: beads}), env, bdScript)
-}
-
-// gateFindsWork makes a fake bd answer the open-rows gate ahead of a ready
-// read (readyReadBehindOpenRowsScript) with a row, so a fake that scripts only
-// the ready read still sees that read run.
-func gateFindsWork(bdScript string) string {
-	return strings.Replace(bdScript, "#!/bin/sh\n",
-		"#!/bin/sh\ncase \"$*\" in 'list --status open,deferred '*) printf '[{\"id\":\"gate\"}]'; exit 0 ;; esac\n", 1)
 }
 
 // runShellWithFakeBd executes shellCmd with a fake `bd` script on PATH so
