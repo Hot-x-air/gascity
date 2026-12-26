@@ -82,30 +82,38 @@ func (c safetyCity) withFlattenHook(hook string) safetyCity {
 	return wrapped
 }
 
+// ignoredWispsCity returns a city whose wisps table was committed and then
+// covered by dolt_ignore: row 1 is in HEAD, row 2 only in the working set.
+func ignoredWispsCity(t *testing.T) safetyCity {
+	city := startSafetyCity(t)
+	city.query("CREATE TABLE wisps (id INT PRIMARY KEY, v INT); INSERT INTO wisps VALUES (1, 0); CALL DOLT_ADD('wisps'); CALL DOLT_COMMIT('-m', 'track wisps')")
+	city.query("INSERT INTO dolt_ignore VALUES ('wisps', true); CALL DOLT_COMMIT('-Am', 'ignore wisps'); INSERT INTO wisps VALUES (2, 0)")
+	return city
+}
+
+func (c safetyCity) pins() string {
+	return c.query("SELECT COUNT(*) FROM dolt_branches WHERE name = '" + preflightBranch + "'")[0]
+}
+
 func TestCompactRealDoltProvesIgnoredWorkingTablesBeforeDroppingHistory(t *testing.T) {
-	for _, tc := range []struct {
-		name, change, undo string
-	}{
-		{name: "unchanged"},
-		{name: "writer", change: "INSERT INTO wisps VALUES (3)", undo: "DELETE FROM wisps WHERE id = 3"},
-		{name: "schema", change: "ALTER TABLE wisps ADD COLUMN note INT", undo: "ALTER TABLE wisps DROP COLUMN note"},
-		{name: "missing", change: "DROP TABLE wisps", undo: "CREATE TABLE wisps (id INT PRIMARY KEY); INSERT INTO wisps VALUES (1), (2)"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			city := startSafetyCity(t)
-			city.query("CREATE TABLE wisps (id INT PRIMARY KEY); INSERT INTO wisps VALUES (1); CALL DOLT_ADD('wisps'); CALL DOLT_COMMIT('-m', 'track wisps')")
-			city.query("INSERT INTO dolt_ignore VALUES ('wisps', true); CALL DOLT_COMMIT('-Am', 'ignore wisps'); INSERT INTO wisps VALUES (2)")
-			working := city.query("SELECT DOLT_HASHOF_TABLE('wisps')")[0]
-			// Some Dolt versions leave wisps staged after the soft reset.
-			// Unstage it in the real SQL batch to reproduce the committed
-			// drop without changing its live working-set rows.
-			after := ""
-			if tc.change != "" {
-				after = fmt.Sprintf("    writer %q || exit $?\n", tc.change)
-			}
-			tested := city.withFlattenHook(`case "$query" in
-  *DOLT_RESET*"compaction: flatten history"*)
-    n=$#
+	// Dolt may keep wisps in the flatten commit or leave it staged out of it.
+	for _, leaves := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, change, undo string
+		}{
+			{name: "unchanged"},
+			{name: "client writes", change: "INSERT INTO wisps VALUES (3, 0); UPDATE wisps SET v = 9 WHERE id = 2"},
+			{name: "lost row", change: "DELETE FROM wisps WHERE id = 2", undo: "INSERT INTO wisps VALUES (2, 0)"},
+			{name: "schema", change: "ALTER TABLE wisps ADD COLUMN note INT", undo: "ALTER TABLE wisps DROP COLUMN note"},
+			{name: "missing", change: "DROP TABLE wisps", undo: "CREATE TABLE wisps (id INT PRIMARY KEY, v INT); INSERT INTO wisps VALUES (1, 0), (2, 0)"},
+		} {
+			t.Run(fmt.Sprintf("leaves commit %v/%s", leaves, tc.name), func(t *testing.T) {
+				city := ignoredWispsCity(t)
+				// Unstaging wisps in the flatten's own SQL batch drops it from
+				// the commit without touching its working rows.
+				unstage := ""
+				if leaves {
+					unstage = `    n=$#
     while [ "$n" -gt 0 ]; do
       arg=$1; shift
       case "$arg" in
@@ -113,33 +121,79 @@ func TestCompactRealDoltProvesIgnoredWorkingTablesBeforeDroppingHistory(t *testi
       esac
       set -- "$@" "$arg"; n=$((n - 1))
     done
-    "$real" "$@" || exit $?
+`
+				}
+				after := ""
+				if tc.change != "" {
+					after = fmt.Sprintf("    writer %q || exit $?\n", tc.change)
+				}
+				tested := city.withFlattenHook(`case "$query" in
+  *DOLT_RESET*"compaction: flatten history"*)
+` + unstage + `    "$real" "$@" || exit $?
 ` + after + `    exit 0 ;;
 esac`)
-			pinCount := func() string {
-				return city.query("SELECT COUNT(*) FROM dolt_branches WHERE name = '" + preflightBranch + "'")[0]
-			}
-			out, err := tested.compact()
-			if err != nil {
-				t.Fatalf("flatten failed: %v\n%s", err, out)
-			}
-			if got := city.query("SHOW TABLES AS OF HEAD LIKE 'wisps'"); len(got) != 0 {
-				t.Fatalf("wisps should be working-set only after flatten: %v\n%s", got, out)
-			}
-			if tc.change != "" {
-				if pinCount() != "1" || !strings.Contains(out, "keeping the preflight branch") {
-					t.Fatalf("unproven state did not retain the pin: %s", out)
+				out, err := tested.compact()
+				if err != nil {
+					t.Fatalf("flatten failed: %v\n%s", err, out)
 				}
-				if out, err = city.compact(); err != nil || pinCount() != "1" {
-					t.Fatalf("retry forgot original working-set snapshot: %v\n%s", err, out)
+				if got := city.query("SHOW TABLES AS OF HEAD LIKE 'wisps'"); (len(got) == 0) != leaves {
+					t.Fatalf("fixture: wisps in HEAD = %v\n%s", got, out)
+				}
+				if tc.undo != "" {
+					if city.pins() != "1" || !strings.Contains(out, "keeping the preflight branch") {
+						t.Fatalf("unproven state did not retain the pin: %s", out)
+					}
+					if out, err = city.compact(); err != nil || city.pins() != "1" {
+						t.Fatalf("retry forgot original working-set snapshot: %v\n%s", err, out)
+					}
+					city.query(tc.undo)
+					if out, err = city.compact(); err != nil {
+						t.Fatalf("retry after proof failed: %v\n%s", err, out)
+					}
+				}
+				if city.pins() != "0" {
+					t.Fatalf("proof did not release history:\n%s", out)
+				}
+			})
+		}
+	}
+}
+
+// The run is killed after the flatten and before any comparison: the recovery
+// path compares the served table before it drops the branch.
+func TestCompactRealDoltRecoveryProvesIgnoredWorkingTables(t *testing.T) {
+	for _, tc := range []struct {
+		name, change, undo string
+	}{
+		{name: "client writes", change: "INSERT INTO wisps VALUES (3, 0)"},
+		{name: "lost row", change: "DELETE FROM wisps WHERE id = 2", undo: "INSERT INTO wisps VALUES (2, 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := ignoredWispsCity(t)
+			killed := city.withFlattenHook(fmt.Sprintf(`case "$query" in
+  *DOLT_RESET*"compaction: flatten history"*)
+    "$real" "$@" || exit $?
+    writer %q || exit $?
+%s ;;
+esac`, tc.change, killCompactor))
+			if out, err := killed.compact(); err == nil || city.pins() != "1" {
+				t.Fatalf("fixture: want the run killed with the branch in place: %v\n%s", err, out)
+			}
+			out, err := city.compact()
+			if err != nil {
+				t.Fatalf("recovery failed: %v\n%s", err, out)
+			}
+			if tc.undo != "" {
+				if city.pins() != "1" || !strings.Contains(out, "row(s) missing") {
+					t.Fatalf("lost row did not retain the pin: %s", out)
 				}
 				city.query(tc.undo)
 				if out, err = city.compact(); err != nil {
 					t.Fatalf("retry after proof failed: %v\n%s", err, out)
 				}
 			}
-			if pinCount() != "0" || city.query("SELECT DOLT_HASHOF_TABLE('wisps')")[0] != working {
-				t.Fatalf("proof did not release history while preserving working rows/schema:\n%s", out)
+			if city.pins() != "0" {
+				t.Fatalf("proof did not release history:\n%s", out)
 			}
 		})
 	}

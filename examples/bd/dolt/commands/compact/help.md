@@ -263,6 +263,27 @@ so nothing moves or drops it.
   state, or a commit that landed after the check). A deferral that only infers a
   writer race keeps the branch for the next run's comparison.
 
+### Ignored tables that started committed
+
+A table that `dolt_ignore` covers but HEAD still holds (`wisps` after a forced
+`DOLT_ADD`) gets no history check: what counts is the table the database serves.
+Before the flatten compact saves its hash, schema and primary keys. Right after
+the flatten, and again before anything drops the branch or runs the full GC,
+each such table must still be served, with the same schema and every saved row.
+Clients write these tables at any time, so added and changed rows are not a
+loss.
+
+**How it knows no row vanished without a client's delete:** it only accepts a
+comparison in which no row vanished at all. Dolt records no author for an
+uncommitted delete, so a client's delete that lands between the saved keys and
+the comparison after the flatten (the soft reset and one commit) cannot be told
+from a lost row. It is treated as unproven: the log names the table and the
+first missing primary keys (hex), the branch stays, only compaction of that
+database stops, and every later run compares again. Deletes after the first
+successful comparison do not matter. To accept a named delete yourself, check
+those keys with the client that owns the table, then delete the branch and
+`compact-ignored-proof/<database>` under the dolt pack's runtime state.
+
 ## Live-database gate
 
 A flatten or GC can leave the server answering SQL while the database it

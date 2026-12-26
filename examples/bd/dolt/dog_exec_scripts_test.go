@@ -1326,6 +1326,18 @@ case "$query" in
     print_cell 'wisps=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,'
     exit 0
     ;;
+  *"SHOW CREATE TABLE"*"wisps"*)
+    print_cell 'wisps-schema'
+    exit 0
+    ;;
+  *"column_key = 'PRI'"*)
+    print_cell id
+    exit 0
+    ;;
+  *"SELECT CONCAT('k', CONCAT_WS"*"wisps"*)
+    print_cell k31
+    exit 0
+    ;;
   *"DOLT_HASHOF_TABLE('wisps')"*)
     if { [ "$mode" = "ignored_table_drift" ] || [ "$mode" = "ignored_committed_table_drift" ]; } && [ "$(current_head)" = "compactcommit" ]; then
       print_cell hash-wisps-after-churn
@@ -3564,8 +3576,8 @@ func TestCompactScriptExcludesDoltIgnoredCommittedTableFromVerification(t *testi
 		t.Fatalf("read fake dolt log: %v", readErr)
 	}
 	if strings.Contains(string(data), "SELECT DOLT_HASHOF_TABLE('wisps')") ||
-		strings.Count(string(data), "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 1 {
-		t.Fatalf("dolt_ignore'd committed table must be snapshotted but excluded from the normal hash verification:\n%s", string(data))
+		strings.Count(string(data), "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 2 {
+		t.Fatalf("dolt_ignore'd committed table must be compared before and after the flatten but excluded from the normal hash verification:\n%s", string(data))
 	}
 	if !strings.Contains(string(data), "SELECT pattern FROM dolt_ignore WHERE ignored") {
 		t.Fatalf("compact must query dolt_ignore to detect ignored committed tables:\n%s", string(data))
