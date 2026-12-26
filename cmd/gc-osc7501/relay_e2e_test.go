@@ -112,7 +112,7 @@ func TestRelayUnderTmuxMakesProbeGatedProgramReport(t *testing.T) {
 		if !strings.Contains(screen, marker) {
 			t.Fatalf("pane %s screen %q lacks the program's marker", pane, screen)
 		}
-		if strings.Contains(screen, "7501") || strings.Contains(screen, "state=") {
+		if screenLeaksOSC7501(screen, marker) {
 			t.Fatalf("pane %s screen leaks the protocol: %q", pane, screen)
 		}
 	}
@@ -120,6 +120,32 @@ func TestRelayUnderTmuxMakesProbeGatedProgramReport(t *testing.T) {
 	s.kill()
 	if runtime.GOOS == "linux" { // processesNaming reads /proc
 		await(t, "every relay and program process to exit", func() bool { return len(processesNaming(t, marker)) == 0 })
+	}
+}
+
+func screenLeaksOSC7501(screen, marker string) bool {
+	// The random marker can itself contain 7501. Mask only that occurrence,
+	// not the rest of the line or any protocol text elsewhere on screen.
+	screen = strings.Replace(screen, marker, " ", 1)
+	return strings.Contains(screen, "7501") || strings.Contains(screen, "state=")
+}
+
+func TestScreenLeaksOSC7501(t *testing.T) {
+	const marker = "DONE-a7501b"
+	for _, tc := range []struct {
+		name   string
+		screen string
+		leaks  bool
+	}{
+		{"marker only", marker + "\n", false},
+		{"visible probe", "]7501;?\n" + marker + "\n", true},
+		{"visible report on marker line", marker + "state=working\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := screenLeaksOSC7501(tc.screen, marker); got != tc.leaks {
+				t.Errorf("screenLeaksOSC7501(%q, %q) = %t, want %t", tc.screen, marker, got, tc.leaks)
+			}
+		})
 	}
 }
 
