@@ -7,6 +7,7 @@ package main
 // and the refusal under test is 'do not signal my own group'.
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,9 +60,13 @@ func startWorkspaceServiceSentinel(t *testing.T, gcHome, cityPath, serviceName s
 			t.Logf("workspace-service sentinel pgid %d did not exit before cleanup timeout", pgid)
 		}
 	})
-	if !processGroupAlive(pgid) {
-		t.Fatalf("workspace-service sentinel pgid %d is not alive", pgid)
-	}
+	// Start can return before Linux publishes the exec'd environment in
+	// /proc. Wait for the fixture, then let discovery run without retries.
+	environPath := filepath.Join("/proc", fmt.Sprint(cmd.Process.Pid), "environ")
+	awaitCond(t, func() bool {
+		env, err := os.ReadFile(environPath)
+		return err == nil && supervisorProcessEnvMap(env)["GC_SERVICE_NAME"] == serviceName
+	}, "workspace-service sentinel environment at "+environPath)
 	return workspaceServiceSentinel{pgid: pgid}
 }
 
@@ -99,43 +104,7 @@ func TestInstallSupervisorSystemdWarmRefreshStopsWorkspaceServicesBeforeStart(t 
 	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityPath, "bright-lights"); err != nil {
 		t.Fatalf("Register(%q): %v", cityPath, err)
 	}
-	stateRoot := filepath.Join(cityPath, ".gc", "services", "bridge")
-	socketPath := filepath.Join(t.TempDir(), "bridge.sock")
-	cmd := exec.Command("sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done")
-	cmd.Env = append(os.Environ(),
-		"GC_HOME="+gcHome,
-		"GC_CITY_PATH="+cityPath,
-		"GC_SERVICE_NAME=bridge",
-		"GC_SERVICE_STATE_ROOT="+stateRoot,
-		"GC_SERVICE_SOCKET="+socketPath,
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start workspace-service sentinel: %v", err)
-	}
-	pgid, err := syscall.Getpgid(cmd.Process.Pid)
-	if err != nil {
-		t.Fatalf("Getpgid(%d): %v", cmd.Process.Pid, err)
-	}
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
-	t.Cleanup(func() {
-		if processGroupAlive(pgid) {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		}
-		select {
-		case <-waitCh:
-		case <-time.After(hangBudget):
-			// Best-effort: log and let cleanup continue rather than fail the
-			// test; awaitClose would fail here instead of just logging.
-			t.Logf("workspace-service sentinel pgid %d did not exit before cleanup timeout", pgid)
-		}
-	})
-	if !processGroupAlive(pgid) {
-		t.Fatalf("workspace-service sentinel pgid %d is not alive before warm refresh", pgid)
-	}
+	pgid := startWorkspaceServiceSentinel(t, gcHome, cityPath, "bridge").pgid
 	scope, err := supervisorWorkspaceServiceCleanupScopeFromRegistry(gcHome)
 	if err != nil {
 		t.Fatalf("supervisorWorkspaceServiceCleanupScopeFromRegistry: %v", err)
