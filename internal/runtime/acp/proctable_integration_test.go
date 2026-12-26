@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // childPIDs returns pid's direct children from procfs.
@@ -45,8 +47,12 @@ func TestACPOrphanReapedAfterProviderRestart(t *testing.T) {
 	name := testName()
 	sessionID := "sid-" + name
 	city := t.TempDir()
+	// Keep the shell as the group leader, with fakeacp as its child. Whether
+	// `sh -c <one command>` execs the command or forks it depends on the shell
+	// (bash execs; the CI runner's sh left a child), so pin the shape that has a
+	// group member besides the leader. The handshake proves fakeacp is running.
 	if err := seamBack(raw).Start(context.Background(), name, runtime.Config{
-		Command: fixture.command,
+		Command: runtime.ShellQuote(fixture.command) + "; exit $?",
 		WorkDir: t.TempDir(),
 		Env:     map[string]string{"GC_SESSION_ID": sessionID, "GC_CITY_PATH": city},
 	}); err != nil {
@@ -55,27 +61,42 @@ func TestACPOrphanReapedAfterProviderRestart(t *testing.T) {
 	t.Cleanup(func() { _ = raw.Stop(name) })
 
 	raw.mu.Lock()
-	agentPID := raw.conns[name].cmd.Process.Pid
+	leaderPID := raw.conns[name].cmd.Process.Pid
 	raw.mu.Unlock()
-	pids := append([]int{agentPID}, childPIDs(t, agentPID)...)
+	children := childPIDs(t, leaderPID)
+	if len(children) == 0 {
+		t.Fatalf("shell pid %d has no fakeacp child to check", leaderPID)
+	}
+	pids := append([]int{leaderPID}, children...)
 
 	var found []runtime.LiveRuntime
 	scanSnapshot(t, func() { found = findOnly(t, seamBack(raw), sessionID) }, pids...)
-	if len(found) != 1 || found[0].PID != agentPID || !found[0].IsTracked || found[0].City != city {
-		t.Fatalf("live session found = %+v, want tracked root pid %d in city %s", found, agentPID, city)
+	if len(found) != 1 || found[0].PID != leaderPID || !found[0].IsTracked || found[0].City != city {
+		t.Fatalf("live session found = %+v, want tracked root pid %d in city %s", found, leaderPID, city)
 	}
 
 	simulateOwnerDeath(t, raw, name)
 	restarted := NewSeamBackedWithDir(fixture.dir, Config{}).(runtime.ProcessTableScanner)
 	scanSnapshot(t, func() { found = findOnly(t, restarted, sessionID) }, pids...)
-	if len(found) != 1 || found[0].PID != agentPID || found[0].IsTracked {
-		t.Fatalf("after restart found = %+v, want untracked root pid %d", found, agentPID)
+	if len(found) != 1 || found[0].PID != leaderPID || found[0].IsTracked {
+		t.Fatalf("after restart found = %+v, want untracked root pid %d", found, leaderPID)
 	}
 	if err := restarted.TerminateRuntime(found[0]); err != nil {
 		t.Fatalf("TerminateRuntime: %v", err)
 	}
-	scanSnapshot(t, func() { found = findOnly(t, restarted, sessionID) }, pids...)
-	if len(found) != 0 {
-		t.Fatalf("after terminate found = %+v, want the whole process group gone", found)
+	// TerminateRuntime signals the whole group but confirms only the leader's
+	// exit. The shell dies on SIGTERM at once, so the call can return while
+	// fakeacp is still exiting; reparented, it then reads as an untracked root
+	// of the same session. Wait, bounded, for the group to empty.
+	deadline := time.Now().Add(testutil.ExecRaceTimeout)
+	for {
+		scanSnapshot(t, func() { found = findOnly(t, restarted, sessionID) }, pids...)
+		if len(found) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after terminate found = %+v after %s, want the whole process group gone", found, testutil.ExecRaceTimeout)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
