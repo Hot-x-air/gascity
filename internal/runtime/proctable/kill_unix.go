@@ -25,7 +25,8 @@ func KillRuntime(live runtime.LiveRuntime) error {
 // terminating the roots a scan found surfaces no new ones.
 const RescanAfterTermination = false
 
-// KillByPID terminates pid with SIGTERM, then SIGKILL after
+// KillByPID terminates pid and the process group it leads with SIGTERM, then
+// SIGKILL if pid or any group member is left after
 // runtime.ManagedProcessStopGrace, then waits (bounded by
 // runtime.ManagedProcessReapGrace) for the process to be confirmed dead — gone
 // or a zombie — before returning. Already-gone processes are success. A process
@@ -95,6 +96,8 @@ func killByPIDIdentity(pid int, identity string, readIdentity func(int) (string,
 
 // killLivenessFuncsForPID builds the two liveness probes KillByPID signals
 // against, both bound to the target's start-time identity captured up front.
+// termLive also covers the group pid leads, so a member that outlives its
+// leader's SIGTERM still gets the SIGKILL wave.
 //
 // Extracted so the IDENTITY BINDING itself is testable: both probes must report
 // false for a different live PID, which is what stops a recycled PID from
@@ -102,7 +105,7 @@ func killByPIDIdentity(pid int, identity string, readIdentity func(int) (string,
 // checks passes every process-level test and still ships the bug.
 func killLivenessFuncsForPID(pid int) (termLive, runLive func(int) bool) {
 	startTime, _ := pidutil.StartTime(pid)
-	return func(p int) bool { return pidAliveWithIdentity(p, startTime) },
+	return func(p int) bool { return pidAliveWithIdentity(p, startTime) || groupOutlivesLeader(p) },
 		func(p int) bool { return pidutil.AliveWithStartTime(p, startTime) }
 }
 
@@ -135,6 +138,14 @@ func pidAliveWithIdentity(pid int, startTime string) bool {
 		return true
 	}
 	return current == startTime
+}
+
+// groupOutlivesLeader reports whether the process group pgid still has members
+// after its leader was reaped. The kernel does not reissue a PID while a group
+// carries it, so those members are the target's. A process that holds the PID
+// again is left to the identity check: its group is not the target's.
+func groupOutlivesLeader(pgid int) bool {
+	return !pidAlive(pgid) && syscall.Kill(-pgid, 0) == nil
 }
 
 // killByPID is the signal/confirm core with its syscalls injected so the

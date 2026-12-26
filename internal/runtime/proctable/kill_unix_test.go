@@ -37,6 +37,45 @@ func TestKillByPIDAlreadyGoneIsSuccess(t *testing.T) {
 	}
 }
 
+// The leader dies of SIGTERM and is reaped, while a member of its group ignores
+// SIGTERM. The group still has to get SIGKILL.
+func TestKillByPIDKillsGroupMemberThatIgnoresSIGTERM(t *testing.T) {
+	cmd := exec.Command("sh", "-c", `sh -c 'trap "" TERM; echo $$; exec sleep 60' & exec sleep 60`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting process group: %v", err)
+	}
+	// The member prints its PID once SIGTERM is ignored.
+	var member int
+	if _, err := fmt.Fscan(stdout, &member); err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		t.Fatalf("reading member PID: %v", err)
+	}
+	t.Cleanup(func() {
+		if pidutil.Alive(member) {
+			_ = syscall.Kill(member, syscall.SIGKILL)
+		}
+	})
+	// Reap the leader as soon as it exits, so only the member is left.
+	reaped := make(chan struct{})
+	go func() {
+		defer close(reaped)
+		_ = cmd.Wait()
+	}()
+
+	if err := KillByPID(cmd.Process.Pid); err != nil {
+		t.Fatalf("KillByPID(%d): %v", cmd.Process.Pid, err)
+	}
+	if !waitUntil(func() bool { return !pidutil.Alive(member) }, 5*time.Second) {
+		t.Fatalf("group member %d still running after KillByPID", member)
+	}
+	<-reaped
+}
+
 func TestSignalPIDGroupThenFallback(t *testing.T) {
 	var got []int
 	err := signalPIDWith(12345, syscall.SIGTERM, func(pid int, sig syscall.Signal) error {
