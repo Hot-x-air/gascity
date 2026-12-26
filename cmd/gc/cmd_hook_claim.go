@@ -118,7 +118,7 @@ var hookClaimClock = time.Now
 // GC_HOOK_CLAIM_WINDOW (resolveHookClaimWindow) still overrides this default.
 //
 // The window fences when a claim may START. A claim that starts inside it gets
-// its own reserved hookClaimMutationTimeout budget (claimMutationContext) rather
+// its own reserved hookClaimMutationTimeout budget (timedClaim) rather
 // than whatever sliver of the window the read left, so a found bead is always
 // claimable; the straddle unwind fires only past window + that reserve.
 //
@@ -279,11 +279,6 @@ type hookClaimOps struct {
 	// purged (proven absent by the prover it is handed). RetireWorkflow retires
 	// a root it reports complete or purged.
 	InputVerdict hookInputVerdictFunc
-	// InputVerdicts is InputVerdict for many candidates in one pass, with its
-	// store reads batched (gc-snsf.238). The default is set only beside the
-	// default InputVerdict: ops that override InputVerdict (a class route, a
-	// test) keep their per-candidate check unless they set this too.
-	InputVerdicts hookInputVerdictsFunc
 	// RetireWorkflow closes a workflow root and its open steps as the
 	// verdict's state says: gc.outcome=skipped for complete input, a hard
 	// failure with gc.failure_reason=input_purged for purged input.
@@ -375,6 +370,14 @@ type hookClaimOps struct {
 	// rather than getting a fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
+	// timings collects where this invocation spent its time, for the JSON
+	// answer. Shared by every federated leg, like InvokedAt.
+	timings *hookClaimTimings
+	// inputSettled holds, for one store's candidates, each workflow root whose
+	// input was checked and whether it is settled or gone. settledWorkflows
+	// collects those that are, to retire after the claim.
+	inputSettled     map[string]bool
+	settledWorkflows *[]hookSettledWorkflow
 	// AbandonReads stops the reads this invocation started under its read
 	// context: it cancels that context, which kills a running work query's
 	// whole process group (prepareProviderOpCommand). readBeforeDeadline calls
@@ -495,6 +498,41 @@ type hookClaimJSONResult struct {
 	WorkDir              string   `json:"work_dir,omitempty"`
 	WorkBranch           string   `json:"work_branch,omitempty"`
 	DrainAcknowledged    bool     `json:"drain_acknowledged,omitempty"`
+	// TimingsMS says where the claim spent its time (gc-snsf.212).
+	TimingsMS *hookClaimTimings `json:"timings_ms,omitempty"`
+}
+
+// hookClaimTimings is timings_ms in the claim's JSON answer, in milliseconds.
+// The stages do not cover the whole run, so they add up to at most Total.
+type hookClaimTimings struct {
+	DrainProbe int64 `json:"drain_probe"`
+	WorkQuery  int64 `json:"work_query"`
+	InputCheck int64 `json:"input_check"`
+	ClaimWrite int64 `json:"claim_write"`
+	Total      int64 `json:"total"`
+}
+
+func hookClaimTimeDrainProbe(t *hookClaimTimings) *int64 { return &t.DrainProbe }
+func hookClaimTimeWorkQuery(t *hookClaimTimings) *int64  { return &t.WorkQuery }
+func hookClaimTimeInputCheck(t *hookClaimTimings) *int64 { return &t.InputCheck }
+func hookClaimTimeClaimWrite(t *hookClaimTimings) *int64 { return &t.ClaimWrite }
+
+// add adds the time since start to one stage. A nil receiver records nothing.
+func (t *hookClaimTimings) add(stage func(*hookClaimTimings) *int64, start time.Time) {
+	if t != nil {
+		*stage(t) += time.Since(start).Milliseconds()
+	}
+}
+
+// answerTimings returns the timings for the JSON answer, with the total up to
+// now, or nil when the invocation has no start time.
+func (ops *hookClaimOps) answerTimings() *hookClaimTimings {
+	if ops.timings == nil || ops.InvokedAt.IsZero() {
+		return nil
+	}
+	t := *ops.timings
+	t.Total = max(ops.invocationAge().Milliseconds(), t.DrainProbe+t.WorkQuery+t.InputCheck+t.ClaimWrite)
+	return &t
 }
 
 type hookProvisionedWorktree struct {
@@ -608,7 +646,10 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		var pending bool
 		var err error
 		drainPending := ops.DrainPending
-		if !ops.readBeforeDeadline(func() { pending, err = drainPending(sessionID) }, nil) {
+		probeStart := time.Now()
+		inTime := ops.readBeforeDeadline(func() { pending, err = drainPending(sessionID) }, nil)
+		ops.timings.add(hookClaimTimeDrainProbe, probeStart)
+		if !inTime {
 			return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the drain-pending probe", *opts, *ops, stdout, stderr)}
 		}
 		switch {
@@ -639,7 +680,10 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	var output string
 	var err error
 	runner := ops.Runner
-	if !ops.readBeforeDeadline(func() { output, err = runner(workQuery, dir) }, nil) {
+	queryStart := time.Now()
+	inTime := ops.readBeforeDeadline(func() { output, err = runner(workQuery, dir) }, nil)
+	ops.timings.add(hookClaimTimeWorkQuery, queryStart)
+	if !inTime {
 		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the work query", *opts, *ops, stdout, stderr)}
 	}
 	if err != nil {
@@ -663,13 +707,13 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		return hookClaimResult{}
 	}
 
-	// Retire, before any tier looks at them, the candidates whose workflow has
-	// nothing left to do because its input convoy work is already settled or no
-	// longer exists anywhere.
-	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
-	if len(candidates) == 0 {
-		return hookClaimResult{}
-	}
+	// The input check (hookInputSettled) runs on the one candidate a tier is
+	// about to serve. Its answers are kept for this store's candidates only: a
+	// root one store cannot resolve may be in the next. The deferred call
+	// retires the workflows it found finished once the claim has run.
+	var settled []hookSettledWorkflow
+	ops.inputSettled, ops.settledWorkflows = map[string]bool{}, &settled
+	defer func() { retireSettledHookWorkflows(settled, *opts, *ops, dir, stderr) }()
 	// Every tier below writes (a claim CAS, an adoption's re-stamp), and a
 	// write starts only before the read deadline, so its result prints inside
 	// the answer budget.
@@ -677,7 +721,16 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the claim", *opts, *ops, stdout, stderr)}
 	}
 
-	if result, bead, ok := hookClaimExistingAssignment(candidates, *opts); ok {
+	result, bead, held := hookClaimExistingAssignment(candidates, *opts, func(held beads.Bead) bool {
+		return hookInputSettled(held, *opts, *ops, dir, stderr)
+	})
+	// The checks there end before the read deadline, but one that was slow to
+	// stop may have crossed it. A held step served after that has too little time
+	// left for its ownership readback, and a failed readback serves it unverified.
+	if ops.readDeadlinePassed() {
+		return hookClaimResult{terminal: true, code: writeHookClaimDeadline("the claim", *opts, *ops, stdout, stderr)}
+	}
+	if held {
 		// Adoption mints no CAS, so until now it minted its receipt on the word
 		// of the work query alone — and a stale caching-store row survives long
 		// enough to re-serve a bead the dispatcher already gave to a fresher
@@ -725,6 +778,9 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 // callers (and tests) only override the seams they care about. Runner has no
 // default — a missing work-query runner is a caller error handled in doHookClaim.
 func (ops *hookClaimOps) applyDefaults() {
+	if ops.timings == nil {
+		ops.timings = &hookClaimTimings{}
+	}
 	if ops.Claim == nil {
 		ops.Claim = hookClaimWithBdStore
 	}
@@ -742,9 +798,6 @@ func (ops *hookClaimOps) applyDefaults() {
 	}
 	if ops.InputVerdict == nil {
 		ops.InputVerdict = hookInputDoneWithBdStore
-		if ops.InputVerdicts == nil {
-			ops.InputVerdicts = hookInputVerdictsWithBdStore
-		}
 	}
 	if ops.RetireWorkflow == nil {
 		ops.RetireWorkflow = hookRetireWorkflowWithBdStore
@@ -917,7 +970,7 @@ func (ops *hookClaimOps) claimWindowOrDefault() time.Duration {
 // claimLandingWindowSpent reports whether a claim CAS landed too late to hand to
 // the invoking turn: past the claim window PLUS the reserved claim budget. The
 // window fences when a claim may START (claimWindowSpent); a claim started
-// inside it owns a separate, full mutation budget (claimMutationContext), so
+// inside it owns a separate, full mutation budget (timedClaim), so
 // only a CAS that overran that reserved budget is a straddle.
 //
 // landedAt is the instant the claim CAS returned, stamped by the tier that ran
@@ -945,28 +998,33 @@ func (ops *hookClaimOps) claimLandingAge(landedAt time.Time) time.Duration {
 	return landedAt.Sub(ops.InvokedAt)
 }
 
-// claimMutationContext bounds a claim tier's writes by claimWriteContext,
-// measured from when the claim tier starts.
+// timedClaim runs the claim CAS of one candidate inside a write context of its
+// own (claimWriteContext) and adds the time to timings_ms.claim_write.
 //
-// The claim budget is deliberately SEPARATE from the read budget. It used to be
-// min(mutation timeout, what remains of the claim window), which let a slow
-// federated work query spend the claim's time: a read that returned a found
-// bead a few milliseconds before the window closed passed the start fence and
-// then ran the CAS on an already-expired context, so bd failed it with
-// `claiming bead "<id>": timed out after 0s (caller deadline)` and the seat
-// drained claims_errored with its routed work unclaimed (maintainer-city,
-// 2026-09-22/23). A claim tier starts only before the read deadline
-// (hookClaimReadBudget), so it always gets the whole hookClaimWriteCap, and
-// F-B still holds: the CAS runs in a bd child with its own 120s ceiling, so
-// this bound is what keeps a claim from writing long past the fence, and the
-// straddle unwind (claimLandingWindowSpent) releases one that lands after
-// window + reserve.
-func (ops *hookClaimOps) claimMutationContext() (context.Context, context.CancelFunc) {
-	return ops.claimWriteContext()
+// Each CAS gets its own context, made immediately before it. One context used
+// to serve a whole claim tier: the workflow-stop read of the first candidate
+// could spend all of it, bd then failed the CAS with `claiming bead "<id>":
+// timed out after 0s (caller deadline)`, every later candidate was lost with
+// it, and the seat drained claims_errored with its routed work unclaimed
+// (cachyos, 2026-12-24, gc-snsf.212). F-B still holds: the CAS runs in a bd
+// child with its own 120s ceiling, so this bound is what keeps a claim from
+// writing long past the fence, and the straddle unwind
+// (claimLandingWindowSpent) releases one that lands after window + reserve.
+//
+// timedOut reports that the write failed because its own time ran out rather
+// than being refused. It may have landed all the same, so the caller stops
+// there and has the claim run again (retryClaimWrite) instead of taking a
+// second bead.
+func (ops *hookClaimOps) timedClaim(dir string, env []string, beadID, assignee string) (claimed beads.Bead, ok, timedOut bool, err error) {
+	defer ops.timings.add(hookClaimTimeClaimWrite, time.Now())
+	ctx, cancel := ops.claimWriteContext()
+	defer cancel()
+	claimed, ok, err = ops.Claim(ctx, dir, env, beadID, assignee)
+	return claimed, ok, err != nil && !ok && ctx.Err() != nil, err
 }
 
 // hookClaimReadBudget is how long after it starts `gc hook --claim` may read:
-// the drain probe, the work query and the done-workflow scan all stop by
+// the drain probe, the work query and the checks of a candidate all stop by
 // InvokedAt + hookClaimReadBudget. It is also the last moment a write (a
 // claim, an adoption, a retirement) may start. A read still running then is
 // abandoned (a work query is stopped, gc-snsf.267) and the claim answers
@@ -1090,6 +1148,29 @@ func (ops *hookClaimOps) answerBoundContext(limit time.Duration) (context.Contex
 	return context.WithTimeout(context.Background(), limit)
 }
 
+// claimReadContext bounds a read a tier makes about one candidate before it
+// claims it: at most limit, and it ends hookClaimCheckReserve before the
+// invocation's read deadline. A check that is cut off fails open, and the
+// claim it was made for can then still start: past the deadline it would be
+// refused, and the seat would leave the work it found, time after time.
+func (ops *hookClaimOps) claimReadContext(limit time.Duration) (context.Context, context.CancelFunc) {
+	if left, bounded := ops.readTimeLeft(); bounded {
+		limit = max(0, min(limit, left-hookClaimCheckReserve()))
+	}
+	return context.WithTimeout(context.Background(), limit)
+}
+
+// hookClaimCheckReserveMax is the most hookClaimCheckReserve keeps. A bd child
+// killed when its context ends returns inside it (hookClaimAbandonGrace).
+const hookClaimCheckReserveMax = 3 * time.Second
+
+// hookClaimCheckReserve is the end of the read budget that the checks of a
+// candidate leave to the start of its claim: 3 s, or three tenths of a read
+// budget under 10 s. A claim that gets to its checks later than that skips them.
+func hookClaimCheckReserve() time.Duration {
+	return min(hookClaimCheckReserveMax, hookClaimReadBudget*3/10)
+}
+
 // readBeforeDeadline runs read and waits for it until the invocation's read
 // deadline. It reports false when the deadline came first, or had already
 // passed so read never started; nothing read sets may then be used. A caller
@@ -1166,7 +1247,7 @@ func (ops *hookClaimOps) stopAbandonedRead(done <-chan struct{}) {
 func writeHookClaimDeadline(stage string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "gc hook --claim: %s did not finish inside the %s read budget (invocation age %s); claimed nothing, run the claim again\n", //nolint:errcheck
 		stage, hookClaimReadBudget, ops.invocationAge().Round(time.Millisecond))
-	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonDeadline, opts.JSON, false, nil, stdout, stderr)
+	return writeHookClaimDrainTimed(hookClaimLabel, hookClaimReasonDeadline, opts.JSON, false, nil, ops.answerTimings(), stdout, stderr)
 }
 
 // hookClaimWriteTimeoutRetries is how many claim writes in a row may run out of
@@ -1251,9 +1332,9 @@ func countClaimWriteTimeout(sp runtime.Provider, name, instanceToken string, now
 // slow to take the write says nothing about there being no work, so the seat
 // must not acknowledge a drain. The write may have landed all the same; the next
 // claim then finds the bead assigned to this session and continues it.
-func writeHookClaimWriteDeadline(beadID string, opts hookClaimOptions, stdout, stderr io.Writer) int {
+func writeHookClaimWriteDeadline(beadID string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "gc hook --claim: the claim write of %s did not finish in time (write cap %s); run the claim again\n", beadID, hookClaimWriteCap) //nolint:errcheck
-	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonDeadline, opts.JSON, false, nil, stdout, stderr)
+	return writeHookClaimDrainTimed(hookClaimLabel, hookClaimReasonDeadline, opts.JSON, false, nil, ops.answerTimings(), stdout, stderr)
 }
 
 // refuseHookClaimStart is the start fence every claim CAS passes first: the
@@ -1310,8 +1391,6 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 // bead this session already owns, and claiming unrelated fresh work would
 // strand it.
 func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
@@ -1330,22 +1409,19 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if refused, ok := refuseHookClaimStart(candidate.ID, opts, ops, stdout, stderr); ok {
 			return refused
 		}
-		if ctx.Err() != nil {
-			fmt.Fprintf(stderr, "gc hook --claim: ready assignment %s claim deadline exhausted: %v\n", candidate.ID, ctx.Err()) //nolint:errcheck
-			if ops.retryClaimWrite(opts, stderr) {
-				return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
-			}
-			return hookClaimResult{terminal: true, code: 1}
-		}
 		// Use the bead's current own-identity assignee as the claim actor.
 		// BEADS_ACTOR may be represented by the runtime name, session bead id,
 		// or alias; bd's idempotent --claim path requires the actor to match the
 		// existing assignee exactly.
 		claimActor := strings.TrimSpace(candidate.Assignee)
-		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
+		if hookInputSettled(candidate, opts, ops, dir, stderr) ||
+			hookClaimStoppedBeforeClaim(candidate, claimActor, opts, ops, dir, stderr) {
 			continue
 		}
-		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
+		if refused, ok := refuseHookClaimStart(candidate.ID, opts, ops, stdout, stderr); ok {
+			return refused
+		}
+		claimed, ok, timedOut, err := ops.timedClaim(dir, opts.Env, candidate.ID, claimActor)
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// re-stamp and the workflow re-check below spend any more store time.
 		landedAt := ops.nowOrWallClock()
@@ -1379,8 +1455,8 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
 			} else {
 				fmt.Fprintf(stderr, "gc hook --claim: promoting ready assignment %s: %v\n", candidate.ID, err) //nolint:errcheck
-				if ctx.Err() != nil && ops.retryClaimWrite(opts, stderr) {
-					return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+				if timedOut && ops.retryClaimWrite(opts, stderr) {
+					return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, ops, stdout, stderr)}
 				}
 			}
 			// This session already owns the bead. Do not skip it and claim
@@ -1431,7 +1507,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// The race window: the workflow can stop between the pre-claim check
 		// and the CAS landing. Re-check the claim just won rather than hand the
 		// worker a step under a root that settled in between.
-		if hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr) {
+		if hookClaimStoppedAdoption(claimed, claimed.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
 		result := hookClaimJSONResult{
@@ -1481,8 +1557,6 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // store before the shared no-work drain; the result's claimsErrored flag records
 // whether any skip was an error so that drain stays distinguishable from idle.
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
@@ -1521,10 +1595,9 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			if refused, ok := refuseHookClaimStart(candidate.ID, opts, ops, stdout, stderr); ok {
 				return refused
 			}
-			if ctx.Err() != nil {
-				break
-			}
+			ctx, cancel := ops.claimWriteContext()
 			reclaimed, previousOwner, err := ops.ReclaimStale(ctx, dir, opts.Env, candidate.ID)
+			cancel()
 			if err != nil || !reclaimed {
 				// Best-effort optimization, not a claim path of its own: any
 				// non-reclaim outcome leaves the candidate untouched (FR4) and
@@ -1538,25 +1611,22 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if refused, ok := refuseHookClaimStart(candidate.ID, opts, ops, stdout, stderr); ok {
 			return refused
 		}
-		if ctx.Err() != nil {
-			// The shared claim budget is spent on earlier candidates. Stop rather
-			// than attempting the remaining ones with an already-expired context,
-			// which would only manufacture deadline-exceeded skips on ids never
-			// really tried. They are still claimable, so this is no idle drain.
-			claimsErrored = true
-			if ops.retryClaimWrite(opts, stderr) {
-				return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
-			}
-			break
+		if hookInputSettled(candidate, opts, ops, dir, stderr) {
+			continue
 		}
 		// Neither the work query nor bd ready knows a workflow stopped: a step's
 		// only link to its root is a non-blocking tracks edge, so a step under a
 		// failed or canceled root stays ready. This gate is what keeps it from
 		// minting a new obligation.
-		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
+		if hookClaimStoppedBeforeClaim(candidate, opts.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
-		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
+		// The two checks above end before the read deadline, but one that was
+		// slow to stop may have crossed it.
+		if refused, ok := refuseHookClaimStart(candidate.ID, opts, ops, stdout, stderr); ok {
+			return refused
+		}
+		claimed, ok, timedOut, err := ops.timedClaim(dir, opts.Env, candidate.ID, opts.Assignee)
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// workflow re-check below spends any more store time.
 		landedAt := ops.nowOrWallClock()
@@ -1579,12 +1649,12 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			// are the routed demand a seat was spawned for, the one count the
 			// guard can withhold a bead from (claim_loop_guard.go).
 			claimsErrored = true
-			if ctx.Err() != nil {
-				// The write ran out of time rather than being refused. The later
-				// candidates share the spent context, so none is tried.
+			if timedOut {
+				// The write ran out of time rather than being refused, and may
+				// have landed, so no later candidate is tried.
 				ops.emitClaimFailed(candidate.ID, opts, errHookClaimWriteTimeout)
 				if ops.retryClaimWrite(opts, stderr) {
-					return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, stdout, stderr)}
+					return hookClaimResult{terminal: true, code: writeHookClaimWriteDeadline(candidate.ID, opts, ops, stdout, stderr)}
 				}
 				break
 			}
@@ -1632,7 +1702,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		}
 		claimed = mergeHookClaimCandidateMetadata(candidate, claimed)
 		// Re-check across the CAS, as the ready tier does.
-		if hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr) {
+		if hookClaimStoppedAdoption(claimed, claimed.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
 		result := hookClaimJSONResult{
@@ -1748,6 +1818,10 @@ func hookClaimWorkflowLinked(candidate beads.Bead) bool {
 // probe makes: one store hiccup must not idle every seat, and the claim CAS
 // that follows runs against the same store. A failed close still withholds the
 // bead; it stays visible to the next poll, which re-runs this gate.
+//
+// ctx bounds the ancestry read only. The close is two writes (the outcome, then
+// the status), so it runs in a write context of its own: cut off between the
+// two by a read's deadline, the step would stay open with an outcome on it.
 func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
 	if !hookClaimWorkflowLinked(candidate) || ops.WorkflowStore == nil {
 		return false
@@ -1766,7 +1840,9 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 	if stop.Canceled {
 		reason = fmt.Sprintf("workflow root %s was canceled before this step started", stop.RootID)
 	}
-	if _, err := store.CloseAll([]string{candidate.ID}, map[string]string{
+	writeCtx, cancel := ops.claimWriteContext()
+	defer cancel()
+	if _, err := ops.WorkflowStore(writeCtx, dir, opts.Env, candidate.ID, actor).CloseAll([]string{candidate.ID}, map[string]string{
 		beadmeta.OutcomeMetadataKey: stop.Outcome(),
 		"close_reason":              reason,
 	}); err != nil {
@@ -1787,6 +1863,16 @@ func hookClaimStoppedAdoption(bead beads.Bead, canonicalAssignee string, opts ho
 	ctx, cancel := ops.claimWriteContext()
 	defer cancel()
 	return hookClaimWorkflowStop(ctx, bead, actor, opts, ops, dir, stderr)
+}
+
+// hookClaimStoppedBeforeClaim runs the stop gate over a candidate about to be
+// claimed. It reads the workflow's ancestry on read time, never on the claim
+// write's; closing a stopped candidate is a write of its own.
+func hookClaimStoppedBeforeClaim(candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+	defer ops.timings.add(hookClaimTimeInputCheck, time.Now())
+	ctx, cancel := ops.claimReadContext(hookClaimWriteCap)
+	defer cancel()
+	return hookClaimWorkflowStop(ctx, candidate, actor, opts, ops, dir, stderr)
 }
 
 // reportHookClaimRejected publishes a bead.claim_rejected event (ADR-0009) when a
@@ -1946,14 +2032,14 @@ func adoptAfterFailedRestamp(beadID, current, target string, verdict hookAdoptio
 	}
 }
 
-func hookClaimExistingAssignment(candidates []beads.Bead, opts hookClaimOptions) (hookClaimJSONResult, beads.Bead, bool) {
+func hookClaimExistingAssignment(candidates []beads.Bead, opts hookClaimOptions, settled func(beads.Bead) bool) (hookClaimJSONResult, beads.Bead, bool) {
 	for _, candidate := range candidates {
 		if hookClaimCandidateIsMessage(candidate) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(candidate.Status), "in_progress") &&
 			hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) &&
-			!hookClaimExcludesSession(candidate, opts) {
+			!hookClaimExcludesSession(candidate, opts) && !settled(candidate) {
 			result := hookClaimJSONResult{
 				SchemaVersion: "1",
 				OK:            true,
@@ -2060,7 +2146,7 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		if minted {
 			unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, fmt.Sprintf("refusing to hand %s to a closed session; giving it back", bead.ID), bead, opts, ops, dir, started, stderr)
 		}
-		return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
+		return writeHookClaimDrainTimed(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), ops.answerTimings(), stdout, stderr)
 	case hookStartedStale:
 		// As for a closed row: no turn of another incarnation runs the claim.
 		// A generation-only mismatch passes the pre-claim identity fence, so
@@ -2071,7 +2157,7 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		} else {
 			fmt.Fprintf(stderr, "gc hook --claim: %s\n", cause) //nolint:errcheck
 		}
-		return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
+		return writeHookClaimDrainTimed(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), ops.answerTimings(), stdout, stderr)
 	}
 	if stamped && hookClaimLifecycleCandidate(durable, opts) {
 		ops.EmitExecutionStepStarted(durable, dir, opts.Env, opts.Assignee)
@@ -2084,6 +2170,7 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		return 1
 	}
 	result.ContinuationAssigned = assigned
+	result.TimingsMS = ops.answerTimings()
 	// The claim is kept (the landing check above is behind it) and stamped:
 	// put it in the city event log now, before the worker can read the result
 	// and close the step, so the run views never see the close first. Its
@@ -2197,6 +2284,7 @@ func refuseHookClaimBeingReleased(bead beads.Bead, opts hookClaimOptions, ops ho
 			Command:       hookClaimCommandName,
 			Action:        "drain",
 			Reason:        hookClaimReasonNoWork,
+			TimingsMS:     ops.answerTimings(),
 		}); err != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: writing JSON: %v\n", err) //nolint:errcheck
 			return 1
@@ -2355,7 +2443,7 @@ func writeHookClaimNoWork(opts hookClaimOptions, ops hookClaimOps, claimsErrored
 	if code, fenced := fenceHookDrainAck(hookClaimLabel, reason, opts, ops, dir, stdout, stderr); fenced {
 		return code
 	}
-	code := writeHookClaimDrain(hookClaimLabel, reason, opts.JSON, opts.DrainAck, ops.DrainAck, stdout, stderr)
+	code := writeHookClaimDrainTimed(hookClaimLabel, reason, opts.JSON, opts.DrainAck, ops.DrainAck, ops.answerTimings(), stdout, stderr)
 	// Strictly after the result: the drain is already written and its exit code
 	// is already decided, so nothing below can influence either.
 	if reason == hookClaimReasonNoWork {
@@ -2427,7 +2515,7 @@ func writeHookClaimDrainPending(label, sessionID string, opts hookClaimOptions, 
 		"%s: drain pending for this session; run: gc runtime drain-ack %s — then exit%s\n",
 		label, sessionID, operatorHint)
 
-	return writeHookClaimDrain(label, hookClaimReasonDrainPending, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
+	return writeHookClaimDrainTimed(label, hookClaimReasonDrainPending, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), ops.answerTimings(), stdout, stderr)
 }
 
 // fenceHookDrainAck is the hook's drain-ack fence (OD9, PHASE1-2 §6.5), run
@@ -2465,6 +2553,7 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 			// continuation-group protocol keys off these two fields.
 			RootBeadID:        strings.TrimSpace(held.Metadata[beadmeta.RootBeadIDMetadataKey]),
 			ContinuationGroup: strings.TrimSpace(held.Metadata[beadmeta.ContinuationGroupMetadataKey]),
+			TimingsMS:         ops.answerTimings(),
 		}
 		if err := writeHookClaimResultLine(result, opts.JSON, stdout); err != nil {
 			fmt.Fprintf(stderr, "%s: writing result for %s: %v\n", label, held.ID, err) //nolint:errcheck
@@ -2473,7 +2562,7 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 		return 0, true
 	case err != nil:
 		fmt.Fprintf(stderr, "%s: drain not acknowledged: cannot prove this session holds no started claim: %v\n", label, err) //nolint:errcheck
-		return writeHookClaimDrain(label, reason, opts.JSON, false, nil, stdout, stderr), true
+		return writeHookClaimDrainTimed(label, reason, opts.JSON, false, nil, ops.answerTimings(), stdout, stderr), true
 	}
 	return 0, false
 }
@@ -2539,7 +2628,7 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 // acknowledges drain and exits cleanly rather than seeing a bare exit 1 and
 // retrying the refusal forever.
 func writeHookClaimStaleSessionDrain(opts hookCommandOptions, stdout, stderr io.Writer) int {
-	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
+	return writeHookClaimDrain(hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
 }
 
 // drainAckFn returns the injected drain-ack, or the runtime one.
@@ -2551,7 +2640,7 @@ func (opts hookCommandOptions) drainAckFn() hookDrainAckFunc {
 }
 
 func writeHookClaimSuspensionDrain(reason string, opts hookCommandOptions, stdout, stderr io.Writer) int {
-	return writeHookClaimDrain(hookClaimLabel, reason, opts.JSON, opts.DrainAck, opts.drainAckFn(), stdout, stderr)
+	return writeHookClaimDrain(reason, opts.JSON, opts.DrainAck, opts.drainAckFn(), stdout, stderr)
 }
 
 // writeHookClaimMissingSessionRegistrationDrain emits the terminal result for a
@@ -2562,7 +2651,7 @@ func writeHookClaimSuspensionDrain(reason string, opts hookCommandOptions, stdou
 // distinct reason so a wrapper or dashboard can tell "never registered" apart
 // from "registered, then went stale."
 func writeHookClaimMissingSessionRegistrationDrain(opts hookCommandOptions, stdout, stderr io.Writer) int {
-	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonMissingSessionRegistration, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
+	return writeHookClaimDrain(hookClaimReasonMissingSessionRegistration, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
 }
 
 // writeHookClaimDrain writes the single structured drain result shared by every
@@ -2573,17 +2662,26 @@ func writeHookClaimMissingSessionRegistrationDrain(opts hookCommandOptions, stdo
 // acknowledged, else 1 — so a non-drain-ack caller still reports action=drain
 // (a completed drain) rather than a bare failure.
 //
+// It is for the refusals before the claim's first read. Every later answer
+// says where its time went (writeHookClaimDrainTimed).
+func writeHookClaimDrain(reason string, jsonOut, drainAck bool, drainAckFn hookDrainAckFunc, stdout, stderr io.Writer) int {
+	return writeHookClaimDrainTimed(hookClaimLabel, reason, jsonOut, drainAck, drainAckFn, nil, stdout, stderr)
+}
+
+// writeHookClaimDrainTimed is writeHookClaimDrain with timings_ms.
+//
 // label names the door that answered ("gc hook --claim" or "gc hook"). Every
 // caller but the drain-pending fence is claim-only, but that fence is reachable
 // through the DISCOVERY door too, and a hardcoded prefix would report the wrong
 // command to the operator reading the pane.
-func writeHookClaimDrain(label, reason string, jsonOut, drainAck bool, drainAckFn hookDrainAckFunc, stdout, stderr io.Writer) int {
+func writeHookClaimDrainTimed(label, reason string, jsonOut, drainAck bool, drainAckFn hookDrainAckFunc, timings *hookClaimTimings, stdout, stderr io.Writer) int {
 	result := hookClaimJSONResult{
 		SchemaVersion: "1",
 		OK:            true,
 		Command:       hookClaimCommandName,
 		Action:        "drain",
 		Reason:        reason,
+		TimingsMS:     timings,
 	}
 	// A FAILED ack no longer swallows the drain record.
 	//
@@ -2689,166 +2787,114 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 	return assigned, nil
 }
 
-// retireDoneWorkflowCandidates drops every candidate this session would serve
-// (an adoptable/ready assignment of its own, or a claimable routed row) whose
-// workflow's input convoy work is already settled (terminal, handed off, or
-// settled in place by a configured settled stage), closing that workflow so the pool stops
-// re-dispatching it. A workflow poured for a bead that is
-// already closed — merged and closed by a refinery after the pour, or slung
-// twice — otherwise loops forever: the worker finds nothing to do, drain-acks
-// while still holding its step, the reconciler wakes the same seat (holding
-// in_progress work is a wake anchor) and the hook hands the same molecule out
-// again as existing_assignment; once the seat bead closes, dead-assignee
-// release reopens the step for the next seat. Neither the worker (roots are
-// never-closable by contract) nor the reconciler (drain-ack leaves work
-// untouched, #2293) has a path to end it, so the claim path is where the
-// done-check belongs.
+// hookInputSettled checks the one candidate a claim is about to serve and
+// reports whether its workflow has nothing left to do: its input convoy work is
+// already settled (terminal, handed off, or settled in place by a configured
+// settled stage) or exists in no store. Such a candidate is never claimed or
+// adopted, whether or not its retirement then succeeds; the workflow is noted
+// for retireSettledHookWorkflows, which closes it after the claim, so a slow
+// retirement cannot starve the claim (gc-snsf.268). A workflow poured for a bead
+// that is already closed — merged and closed by a refinery after the pour, or
+// slung twice — otherwise loops forever: the worker finds nothing to do,
+// drain-acks while still holding its step, the reconciler wakes the same seat
+// (holding in_progress work is a wake anchor) and the hook hands the same
+// molecule out again as existing_assignment; once the seat bead closes,
+// dead-assignee release reopens the step for the next seat. The worker cannot
+// end it (roots are never-closable by contract).
 //
-// The scan is housekeeping that runs BEFORE any claim, so its reads share one
-// budget across every candidate (gc-snsf.95), bounded by the invocation's read
-// deadline (hookRetireScanContext), and the checks read the store in batches
-// (hookInputChecks). Once the budget is spent the rest of the candidates are
-// kept unchecked, the same fail-open a lookup error already takes, and a later
-// invocation retires them. Each settled workflow is retired as soon as its
-// check lands, before the next check starts, so a scan that runs out of time
-// still retires what it checked and every claim makes progress under load.
-// Candidates that share a workflow root are checked once: the root's verdict
-// is the same for every step. A candidate outside any workflow is not checked
-// at all: there is no root to retire.
-func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) []beads.Bead {
-	if (ops.InputVerdict == nil && ops.InputVerdicts == nil) || ops.RetireWorkflow == nil {
-		return candidates
-	}
-	// toCheck holds the first served candidate of each workflow root, the one
-	// whose check answers for the root.
-	var toCheck []beads.Bead
-	queued := map[string]bool{}
-	for _, candidate := range candidates {
-		if !hookRetireScanServes(candidate, opts, ops) {
-			continue
-		}
-		rootID := workflowRootIDForInputCheck(candidate)
-		if rootID == "" || queued[rootID] {
-			continue
-		}
-		queued[rootID] = true
-		toCheck = append(toCheck, candidate)
-	}
-	if len(toCheck) == 0 {
-		return candidates
-	}
-
-	scan, cancel, budget := hookRetireScanContext(ops)
-	defer cancel()
-	// retiredRoot records each workflow root that was retired: every candidate
-	// under it is dropped. A root kept (pending, its check failed, or the
-	// budget did not reach it) has no entry.
-	retiredRoot := map[string]bool{}
-	checked := 0
-	settle := func(i int, check hookInputCheck) {
-		checked++
-		if hookRetireCheckedWorkflow(toCheck[i], check, opts, ops, dir, stderr) {
-			retiredRoot[workflowRootIDForInputCheck(toCheck[i])] = true
-		}
-	}
-	hookInputChecks(scan, toCheck, opts, ops, dir, settle, stderr)
-	unchecked := len(toCheck) - checked
-
-	kept := candidates[:0:0]
-	for _, candidate := range candidates {
-		if hookRetireScanServes(candidate, opts, ops) && retiredRoot[workflowRootIDForInputCheck(candidate)] {
-			continue
-		}
-		kept = append(kept, candidate)
-	}
-	if unchecked > 0 {
-		fmt.Fprintf(stderr, "gc hook --claim: input-convoy check budget %s spent after %d candidate(s); %d left unchecked for a later claim\n", budget.Round(time.Millisecond), checked, unchecked) //nolint:errcheck
-	}
-	return kept
-}
-
-// hookRetireScanServes reports whether the done-workflow scan considers
-// candidate: work this session would serve (its own assignment or a claimable
-// routed row), and not a message.
-func hookRetireScanServes(candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps) bool {
-	if hookClaimCandidateIsMessage(candidate) {
+// Only the candidate about to be served is checked. Settled workflows that
+// nobody claims are retired by the controller's own sweep
+// (workflow_input_sweep.go). Checking every candidate first cost each claim up
+// to 10 s on a loaded store and retired nothing (gc-snsf.212).
+//
+// The check fails open: a lookup error, an absence proof that could not finish,
+// or a check that outlives hookInputCheckCap keeps the candidate with one
+// warning, so a store hiccup can never suppress real work. Candidates that
+// share a workflow root are checked once per store. A candidate outside any
+// workflow has no root to retire and is not checked.
+func hookInputSettled(candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+	rootID := workflowRootIDForInputCheck(candidate)
+	if rootID == "" || ops.InputVerdict == nil || ops.RetireWorkflow == nil {
 		return false
 	}
-	return hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) ||
-		hookCandidateClaimable(candidate, opts.RouteTargets, ops.nowOrWallClock())
-}
-
-// hookRetireScanBudget bounds the reads of the whole done-workflow retirement
-// scan (retireDoneWorkflowCandidates), not each candidate in it.
-var hookRetireScanBudget = hookClaimMutationTimeout
-
-// hookRetireScanReserve is how long before the invocation's read deadline the
-// done-workflow scan stops reading. It leaves the retirements the scan settled
-// at its end, and the claim after them, time to start before the deadline.
-// Under the loaded store that measured about 0.4 to 0.7 s a read
-// (gc-snsf.238), a retirement is a few reads.
-var hookRetireScanReserve = 3 * time.Second
-
-// hookRetireScanContext bounds the done-workflow scan's reads by
-// hookRetireScanBudget from now and by the invocation's read deadline less
-// hookRetireScanReserve, whichever ends first. The scan is housekeeping: what
-// it cannot reach in time is deferred to a later claim, never paid for with
-// the caller's patience. An invocation with no InvokedAt has only the scan
-// budget. It also returns the budget the scan got, zero when the scan's time
-// has already passed.
-func hookRetireScanContext(ops hookClaimOps) (context.Context, context.CancelFunc, time.Duration) {
-	budget := hookRetireScanBudget
-	if left, bounded := ops.readTimeLeft(); bounded {
-		budget = max(0, min(budget, left-hookRetireScanReserve))
+	if settled, checked := ops.inputSettled[rootID]; checked {
+		return settled
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
-	return ctx, cancel, budget
-}
-
-// hookRetireCheckedWorkflow acts on one root's input check and reports whether
-// it retired the workflow: when the input convoy work is already settled, or
-// proven to exist in no store, the root and its open steps are closed (as
-// skipped, or as a hard failure for purged input). Lookup and close failures,
-// and an absence proof that could not finish (a store that could hold the
-// input left unread), are logged and keep the candidate so a store hiccup can
-// never suppress real work.
-//
-// A retirement is a write on the claim path: it starts only before the
-// invocation's read deadline, and runs inside claimWriteContext, the write cap
-// cut to the answer deadline, so a verdict that lands as the scan's reads end
-// is still retired whole and the result still prints in time. Once the read
-// deadline has passed the workflow is left for a later claim.
-func hookRetireCheckedWorkflow(candidate beads.Bead, check hookInputCheck, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
-	verdict, err := check.Verdict, check.Err
+	defer ops.timings.add(hookClaimTimeInputCheck, time.Now())
+	ctx, cancel := ops.claimReadContext(hookInputCheckCap)
+	defer cancel()
+	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, opts.IdentityCandidates, ops.ProveInputAbsent)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", candidate.ID, err) //nolint:errcheck
-		return false
 	}
-	if verdict.State != workflowInputComplete && verdict.State != workflowInputPurged {
-		return false
+	settled := err == nil && (verdict.State == workflowInputComplete || verdict.State == workflowInputPurged)
+	if ops.inputSettled != nil {
+		ops.inputSettled[rootID] = settled
+		if settled {
+			*ops.settledWorkflows = append(*ops.settledWorkflows, hookSettledWorkflow{candidateID: candidate.ID, verdict: verdict})
+		}
 	}
-	if ops.readDeadlinePassed() {
-		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the %s read deadline has passed\n", verdict.RootID, hookClaimReadBudget) //nolint:errcheck
-		return false
+	return settled
+}
+
+// hookInputCheckCap bounds the input check of one candidate (hookInputSettled).
+var hookInputCheckCap = 3 * time.Second
+
+// hookSettledWorkflow is a workflow the input check found finished: the
+// candidate that named it and the check's verdict.
+type hookSettledWorkflow struct {
+	candidateID string
+	verdict     workflowInputVerdict
+}
+
+// retireSettledHookWorkflows closes the workflows the claim passed over (as
+// skipped, or as a hard failure for purged input). It runs after the claim with
+// a budget of its own, so neither the checks nor the claim use up its time and a
+// later claim finds less to retire. The budget is one total for all of them; no
+// retirement starts once it is spent or once the read deadline has passed, so
+// every one ends inside the answer budget. A workflow left over, or whose close
+// failed, is found again by a later claim.
+//
+// The budget stops the next close from starting. It cannot interrupt a call
+// already running on a store that takes no context, such as a separate graph
+// store (claim_class_route.go).
+func retireSettledHookWorkflows(due []hookSettledWorkflow, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) {
+	if len(due) == 0 {
+		return
 	}
 	ctx, cancel := ops.claimWriteContext()
 	defer cancel()
+	for _, workflow := range due {
+		hookRetireSettledWorkflow(ctx, workflow, opts, ops, dir, stderr)
+	}
+}
+
+// hookRetireSettledWorkflow retires one finished workflow, unless the read
+// deadline has passed or the retirement budget is spent.
+func hookRetireSettledWorkflow(ctx context.Context, workflow hookSettledWorkflow, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) {
+	verdict := workflow.verdict
+	if ops.readDeadlinePassed() {
+		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the %s read deadline has passed\n", verdict.RootID, hookClaimReadBudget) //nolint:errcheck
+		return
+	}
+	if ctx.Err() != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: workflow %s is ready to retire; left for a later claim, the %s retirement budget is spent\n", verdict.RootID, hookClaimWriteCap) //nolint:errcheck
+		return
+	}
 	switch verdict.State {
 	case workflowInputComplete:
 		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already settled: %v\n", verdict.RootID, err) //nolint:errcheck
-			return false
+			return
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured settled stage, or handed off); root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
-		return true
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already settled (terminal, configured settled stage, or handed off); root and open steps closed as skipped\n", workflow.candidateID, verdict.RootID) //nolint:errcheck
 	default:
 		missing := strings.Join(verdict.MissingIDs, ", ")
 		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input %s no longer exists in any store: %v\n", verdict.RootID, missing, err) //nolint:errcheck
-			return false
+			return
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input %s no longer exists in any store; root and open steps closed as failed (%s)\n", candidate.ID, verdict.RootID, missing, workflowInputPurgedFailureReason) //nolint:errcheck
-		return true
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input %s no longer exists in any store; root and open steps closed as failed (%s)\n", workflow.candidateID, verdict.RootID, missing, workflowInputPurgedFailureReason) //nolint:errcheck
 	}
 }
 
@@ -2916,10 +2962,8 @@ type workflowInputGraphReader interface {
 // workflowInputDoneOver is workflowInputDoneAcross over plain reads: the root
 // and step seats from graph, the input convoy from work and its members from
 // members, with graphLeg the stores besides work an absence proof reads first.
-// workflowInputDoneAcross and the batched claim-time check
-// (workflowInputVerdictsBatch) both answer through it, and the batch's cache
-// holds only what the one-id reads would answer (workflowInputPrefetch), so
-// the two agree about what a workflow's input state is.
+// workflowInputDoneAcross and the controller's workflow input sweep both answer
+// through it, so the two agree about what a workflow's input state is.
 func workflowInputDoneOver(ctx context.Context, graph workflowInputGraphReader, work workflowInputReader, graphLeg []workflowInputReader, members func(convoyID string) ([]beads.Bead, error), candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver, allowHandoff bool) (workflowInputVerdict, error) {
 	rootID := workflowRootIDForInputCheck(candidate)
 	if rootID == "" {
@@ -3110,9 +3154,10 @@ func workflowStepSeatQuery(rootID string) beads.ListQuery {
 }
 
 // skipDoneWorkflow closes rootID and every open/in_progress step under it
-// with gc.outcome=skipped so pool demand and continuation claims drop.
-func skipDoneWorkflow(store beads.Store, rootID string) error {
-	return retireWorkflowSubtree(context.Background(), store, rootID, skipDoneWorkflowMetadata())
+// with gc.outcome=skipped so pool demand and continuation claims drop. Nothing
+// is written once ctx is done.
+func skipDoneWorkflow(ctx context.Context, store beads.Store, rootID string) error {
+	return retireWorkflowSubtree(ctx, store, rootID, skipDoneWorkflowMetadata())
 }
 
 // skipDoneWorkflowMetadata is the close metadata a settled input's workflow

@@ -21,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
@@ -2870,6 +2871,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// The runtime cannot tell which launch runs: that proves
 			// nothing, so the turn is handed back unsent and uncharged
 			// after the retry delay, for the next claim to judge.
+			noteHeldNudges(target, sp, items, events.NudgeQueueHeldSendRefused, err, time.Now())
 			relErr := releaseQueuedNudgeClaimsUntil(target.cityPath, queuedNudgeIDs(items), time.Now().Add(defaultQueuedNudgeRetryDelay))
 			return false, errors.Join(bookkeepErr, relErr)
 		}
@@ -2880,6 +2882,11 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if err != nil {
 		telemetry.RecordNudge(context.Background(), target.agentKey(), err)
 		if retryAt, released := queuedNudgeReleaseAfter(err, time.Now()); released {
+			if !errors.Is(err, runtime.ErrSessionNotFound) {
+				// Handed back uncharged, so a send that keeps being refused
+				// ends in no dead letter: the hold's report is its only trace.
+				noteHeldNudges(target, sp, items, events.NudgeQueueHeldSendRefused, err, time.Now())
+			}
 			if errors.Is(err, runtime.ErrSessionBusy) && nudgeWarningWriter != nil {
 				// Charged no attempt, so nothing else records that this
 				// delivery keeps waiting on a turn the runtime will not interrupt.
@@ -3036,7 +3043,11 @@ func (g queuedNudgeGate) admit(target nudgeTarget, sp runtime.Provider, delivery
 	if !queuedNudgeDeliveryStarved(delivery, g.starvedAsOf) {
 		return "", false, nil
 	}
-	how, hold, err := starvedQueuedNudgeBypass(target, sp, time.Now())
+	now := time.Now()
+	how, hold, err := starvedQueuedNudgeBypass(target, sp, delivery, now)
+	if hold {
+		noteHeldNudges(target, sp, delivery, nudgeQueueHeldReason(err), err, now)
+	}
 	if err != nil {
 		return "", false, fmt.Errorf("holding the claimed starved delivery for %s: %w", target.agentKey(), err)
 	}
@@ -3053,10 +3064,10 @@ func (g queuedNudgeGate) admit(target nudgeTarget, sp runtime.Provider, delivery
 // (starvedQueuedNudgeBypass): a turn running, on the screen or, for a
 // provider declaring hold_mid_turn under the switch on, in the program's
 // own record, holds the pass before it claims, and admit asks again before
-// it sends. A claim that would deliver nothing and only dead-letter a stale
-// startup turn types nothing, so the gate opens for it (dropOnly): left
-// undone, that turn would read as due work on every tick until the session
-// idled.
+// it sends. A hold that lasts is reported (noteHeldNudges). A claim
+// that would deliver nothing and only dead-letter a stale startup turn types
+// nothing, so the gate opens for it (dropOnly): left undone, that turn would
+// read as due work on every tick until the session idled.
 func queuedNudgeGateFor(target nudgeTarget, sp runtime.Provider, quiescence time.Duration, obs worker.LiveObservation, now time.Time) (queuedNudgeGate, error) {
 	if pollerSessionIdleEnough(target, sp, quiescence, obs) {
 		return queuedNudgeGate{open: true}, nil
@@ -3077,10 +3088,14 @@ func queuedNudgeGateFor(target nudgeTarget, sp runtime.Provider, quiescence time
 		}
 		return queuedNudgeGate{open: dropOnly, dropOnly: dropOnly}, nil
 	}
-	if delivery, _ := nextQueuedDeliveryGroup(batch); !queuedNudgeDeliveryStarved(delivery, now) {
+	delivery, _ := nextQueuedDeliveryGroup(batch)
+	if !queuedNudgeDeliveryStarved(delivery, now) {
 		return queuedNudgeGate{}, nil
 	}
-	_, hold, err := starvedQueuedNudgeBypass(target, sp, now)
+	_, hold, err := starvedQueuedNudgeBypass(target, sp, delivery, now)
+	if hold {
+		noteHeldNudges(target, sp, delivery, nudgeQueueHeldReason(err), err, now)
+	}
 	if err != nil {
 		return queuedNudgeGate{}, fmt.Errorf("holding the starved queue for %s: %w", target.agentKey(), err)
 	}

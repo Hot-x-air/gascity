@@ -251,6 +251,11 @@ const (
 	// completes and again every 15 minutes (D6's cadence) while they stay, at
 	// once when the set of claims changes.
 	SessionStrandedClaims = "session.stranded_claims"
+	// SessionNudgeQueueStarved fires when a running session's queued nudges
+	// have been held for 10 minutes because its agent's turn runs on or cannot
+	// be read, or because every send is refused, at most once an hour per
+	// session (SessionNudgeQueueStarvedPayload).
+	SessionNudgeQueueStarved = "session.nudge_queue_starved"
 	// SessionUnknownState fires when the reconciler observes a session bead
 	// whose metadata state it does not recognize. The reconciler skips such
 	// beads (forward-compatible rollback: an older reconciler ignores a newer
@@ -747,6 +752,7 @@ var KnownEventTypes = []string{
 	SessionStranded,
 	SessionPoolSlotRetiredAtDrainDeadline,
 	SessionStrandedClaims,
+	SessionNudgeQueueStarved,
 	SessionUnknownState,
 	SessionConfigDriftDeferred,
 	SessionWakeRefused,

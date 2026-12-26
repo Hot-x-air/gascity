@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -155,7 +156,7 @@ type CityRuntime struct {
 	publishedRev            string // the config revision published with cfg and sp (serviceEnvSnapshot)
 	publication             supervisor.PublicationConfig
 	buildFn                 func(*config.City, runtime.Provider, beads.Store) DesiredStateResult
-	buildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult
+	buildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult
 
 	processScanState
 
@@ -470,7 +471,7 @@ type CityRuntimeParams struct {
 	SP                      runtime.Provider
 	Publication             supervisor.PublicationConfig
 	BuildFn                 func(*config.City, runtime.Provider, beads.Store) DesiredStateResult
-	BuildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult
+	BuildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult
 	Dops                    drainOps
 
 	Rec events.Recorder
@@ -939,6 +940,9 @@ func (cr *CityRuntime) run(ctx context.Context) {
 		stopWorkGCLane()
 		<-workGCLaneDone
 	}()
+	// The completions delta pass reads the graph store and writes the journal;
+	// shutdown closes both, so run() waits for a pass in flight.
+	defer cr.runCompletionsDeltaLane(ctx)()
 
 	// Recover ready work whose canonical pool route was lost or never written
 	// (gc.run_target set, gc.routed_to empty) before session reconciliation, so a
@@ -1447,12 +1451,14 @@ var legacyTickPhases = []tickPhase{
 	{name: "reap_stale_session_beads", session: true, run: (*CityRuntime).tickReapStaleSessionBeads},
 	{name: "reap_closed_bead_worktrees", run: (*CityRuntime).tickReapClosedBeadWorktrees},
 	{name: "finalize_drain_ack_stop_pending", session: true, run: (*CityRuntime).tickFinalizeDrainAckStopPending},
+	{name: "honor_drain_acks.before_demand", session: true, run: (*CityRuntime).tickHonorDrainAcks},
 	{name: "demand_desired_state_and_sync", session: true, run: (*CityRuntime).tickDemandDesiredStateAndSync},
 	{name: "reap_stale_extmsg_bindings", run: (*CityRuntime).tickReapStaleExtmsgBindings},
 	{name: "reap_stale_extmsg_participants", run: (*CityRuntime).tickReapStaleExtmsgParticipants},
 	{name: "refresh_desired_state", session: true, run: (*CityRuntime).tickRefreshDesiredState},
 	{name: "apply_soft_reload_acceptance", session: true, run: (*CityRuntime).tickApplySoftReloadAcceptance},
 	{name: "bead_reconcile_tick", session: true, maintenance: beadReconcileMaintenancePhases, run: (*CityRuntime).tickBeadReconcile},
+	{name: "honor_drain_acks.after_reconcile", session: true, run: (*CityRuntime).tickHonorDrainAcks},
 	{name: "retire_suspended_rig_scopes", run: (*CityRuntime).tickRetireSuspendedRigScopes},
 	{name: "reconcile_execution_completions", run: (*CityRuntime).tickReconcileExecutionCompletions},
 	{name: "wisp_gc", run: (*CityRuntime).tickWispGC},
@@ -1935,12 +1941,13 @@ func (cr *CityRuntime) tickBeadReconcile(p *tickPass) bool {
 	return false
 }
 
-// tickReconcileExecutionCompletions repairs step-close lifecycle gaps. A step
+// tickReconcileExecutionCompletions wakes the lane that repairs step-close
+// lifecycle gaps, and records what that lane last did. It reads no store. A step
 // close and its journal row are two writes, and the row is best-effort: a
 // crash between them, or a close that emitted nothing (a Tx-shaped write),
-// leaves a lifecycle gap no event names. The tick repairs only the roots the
-// journal named since the last pass; the whole-corpus convergence sweep runs
-// off-tick in the background lane.
+// leaves a lifecycle gap no event names. The delta lane repairs the roots the
+// journal named since its last pass (runCompletionsDeltaPass); the whole-corpus
+// convergence sweep runs on a goroutine of its own (runCompletionsSweepLoop).
 //
 // The old gate here was `trigger == "patrol"`, which is not a cadence: under
 // overload every surviving ticker fire IS a patrol trigger, so the full pass
@@ -1949,13 +1956,8 @@ func (cr *CityRuntime) tickReconcileExecutionCompletions(p *tickPass) bool {
 	if cr.cs != nil {
 		phaseStart := time.Now()
 		completionsLane := cr.completionsLaneOf()
-		namedRoots := completionsLane.takePending()
-		emitted := cr.cs.reconcileExecutionCompletionsDelta(namedRoots)
-		completionFields := map[string]any{
-			"lane":        "delta",
-			"named_roots": len(namedRoots),
-			"emitted":     emitted,
-		}
+		completionFields := completionsLane.deltaFields(phaseStart)
+		completionsLane.wakeDelta()
 		sweptAt, sweptReason, swept := completionsLane.lastSweep()
 		addBackstopAgeFields(completionFields, sweptAt, sweptReason, swept)
 		p.recordPhase(TraceSiteControllerTickPhase, "reconcile_execution_completions", phaseStart, completionFields)
@@ -2120,7 +2122,7 @@ func (cr *CityRuntime) startupReapStaleSessionBeads(p *tickPass) bool {
 }
 
 func (cr *CityRuntime) startupBuildDesiredStateAndSync(p *tickPass) bool {
-	p.result = cr.buildDesiredState(p.sessionBeads, p.trace)
+	p.result = cr.buildDesiredState(p.sessionBeads, p.trace, nil)
 	p.sessionBeads = cr.loadSessionBeadSnapshot()
 	p.result = cr.refreshDesiredState(p.result, p.sessionBeads)
 	p.sessionBeads = cr.syncBeadsAndUpdateIndex(p.seatWork, p.result.State, p.sessionBeads, nil)
@@ -3157,8 +3159,8 @@ func (cr *CityRuntime) reloadConfigTraced(
 	// reloadOrderDrainTimeout and derives from ctx (the tick ctx), so a
 	// wedged exec order cannot stall the tick loop and a shutdown racing
 	// with reload short-circuits it; timed-out dispatchers are retained and
-	// drained again during shutdown. A lane mid-pass installs it at the
-	// start of its next pass instead — the reload never waits on dispatch.
+	// drained again during shutdown. A lane mid-dispatch installs it at
+	// an order boundary instead — the reload never waits on dispatch.
 	nextOD, orderSnapshot := buildOrderDispatcherWithSnapshot(cr.storageRoutes, cityRoot, nextCfg, cr.rec, cr.stderr, "gc reload: order scan")
 	orderSummary := cr.stageOrderDispatcher(nextOD, orderSnapshot.Orders, orderSnapshot.Signature, time.Now())
 	cr.tryInstallPendingOrderDispatcher(ctx)
@@ -3728,6 +3730,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// observe→nudge→backoff state on the session bead, and never spams a tick.
 	// See nudgeStalledPoolClaims for the full invariant.
 	phaseStart = time.Now()
+	nudgeFields := map[string]any{}
 	// The idle-claim nudge lane reads idle-claim marker keys that session.Info
 	// does not project, so it needs raw beads. Now that the snapshot no longer
 	// holds a raw half, this lane does its own loadSessionBeads edge read every
@@ -3743,8 +3746,25 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		claimWorkStoreRefs := make([]string, len(claimWork))
 		copy(claimWorkStoreRefs, assignedWorkStoreRefs)
 		copy(claimWorkStoreRefs[len(assignedWorkBeads):], result.ReadyUnassignedRoutedWorkStoreRefs)
-		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
-		nudgeStalledPoolContinuations(
+		loaded := time.Now()
+		drain := poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain)
+		readTrigger, triggerReads, triggerReadTime := drain.readTrigger, 0, time.Duration(0)
+		drain.readTrigger = func(id string) (beads.Bead, bool, error) {
+			start := time.Now()
+			defer func() { triggerReads++; triggerReadTime += time.Since(start) }()
+			return readTrigger(id)
+		}
+		claimCounts := nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), drain, cr.stdout)
+		claimsDone := time.Now()
+		// The phase runs three backstops over one session read. These say what
+		// each looked at and sent, and which part took the time.
+		nudgeFields["sessions"] = len(stalledPoolBeads)
+		claimCounts.record(nudgeFields, "claims")
+		nudgeFields["trigger_reads"] = triggerReads
+		nudgeFields["trigger_read_ms"] = triggerReadTime.Milliseconds()
+		nudgeFields["session_load_ms"] = loaded.Sub(phaseStart).Milliseconds()
+		nudgeFields["claims_ms"] = claimsDone.Sub(loaded).Milliseconds()
+		continuationCounts := nudgeStalledPoolContinuations(
 			cr.sp,
 			cr.cfg,
 			sessStore,
@@ -3756,6 +3776,9 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			time.Now(),
 			cr.stdout,
 		)
+		continuationsDone := time.Now()
+		continuationCounts.record(nudgeFields, "continuations")
+		nudgeFields["continuations_ms"] = continuationsDone.Sub(claimsDone).Milliseconds()
 		// The claim-without-execution lane. Both backstops above end at the
 		// claim; this one starts there. It reads the UNFILTERED assigned-work
 		// triple — the pre-release snapshot — and re-checks ownership against
@@ -3765,7 +3788,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		// ga-b0o6a, filterReleasedAssignedWorkSnapshot projects the stores in
 		// lockstep with the beads and refs, so the filtered triple is equally
 		// index-aligned.
-		nudgeStalledPoolExecution(
+		executionCounts := nudgeStalledPoolExecution(
 			cr.sp,
 			cr.cfg,
 			sessStore,
@@ -3779,8 +3802,11 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			cr.requestExecutionStalledDrain,
 			cr.stdout,
 		)
+		nudgeFields["execution_ms"] = time.Since(continuationsDone).Milliseconds()
+		executionCounts.record(nudgeFields, "execution")
+		nudgeFields["nudges_sent"] = claimCounts.sent + continuationCounts.sent + executionCounts.sent
 	}
-	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_stalled_pool_claims", phaseStart, nil)
+	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_stalled_pool_claims", phaseStart, nudgeFields)
 }
 
 // runDetachedHandoffOrphansDelta runs and records the detached handoff
@@ -4825,7 +4851,8 @@ func filterReconcileRowsByName(snapshot *sessionBeadSnapshot, names map[string]b
 	return filtered
 }
 
-func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
+// buildDesiredState takes the ready lists the pass has already read, if any.
+func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle, readyReads *passReadyReads) DesiredStateResult {
 	// The desired-state build threads two store roles: the session-bead store the
 	// build-fn's leading store param flows into (sessions — it becomes
 	// agentBuildParams.beadStore, which creates and updates session beads, and the
@@ -4835,7 +4862,7 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	sessionsStore := cr.sessionsBeadStore()
 	var result DesiredStateResult
 	if cr.buildFnWithSessionBeads != nil {
-		result = cr.buildFnWithSessionBeads(cr.cfg, cr.sp, sessionsStore.Store, cr.rigBeadStores(), sessionBeads, trace) // residency:allow — the open rig frame the demand build and session reconciler plan their census and demand legs over; resolves no bead
+		result = cr.buildFnWithSessionBeads(cr.cfg, cr.sp, sessionsStore.Store, cr.rigBeadStores(), sessionBeads, trace, readyReads) // residency:allow — the open rig frame the demand build and session reconciler plan their census and demand legs over; resolves no bead
 	} else {
 		result = cr.buildFn(cr.cfg, cr.sp, sessionsStore.Store)
 	}
@@ -4879,20 +4906,23 @@ func (cr *CityRuntime) loadDemandSnapshot(
 ) runtimeDemandSnapshot {
 	sessionFingerprint := sessionBeadSnapshotFingerprint(sessionBeads)
 	readyDemandFingerprint := ""
+	// The fingerprint and the build below read each store's ready list once
+	// between them.
+	readyReads := &passReadyReads{}
 	refresh := cr.shouldRefreshDemandSnapshot(trigger, configChanged, sessionFingerprint)
 	if !refresh && trigger == "patrol" && cr.demandSnapshotsEnabled() {
-		readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace)
+		readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace, readyReads)
 		refresh = cr.demandSnapshot.readyDemandFingerprint != readyDemandFingerprint
 	}
 	if refresh {
 		if trigger == "patrol" && cr.demandSnapshotsEnabled() {
 			if readyDemandFingerprint == "" {
-				readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace)
+				readyDemandFingerprint = cr.readyDemandSnapshotFingerprint(trace, readyReads)
 			}
 		} else if cr.demandSnapshot != nil {
 			readyDemandFingerprint = cr.demandSnapshot.readyDemandFingerprint
 		}
-		result := cr.buildDesiredState(sessionBeads, trace)
+		result := cr.buildDesiredState(sessionBeads, trace, readyReads)
 		var openSessionInfos []sessionpkg.Info
 		if sessionBeads != nil {
 			openSessionInfos = sessionBeads.OpenInfos()
@@ -5006,7 +5036,10 @@ func (cr *CityRuntime) demandSnapshotPatrolMaxAge() time.Duration {
 // exactly as a stable read does, or a dark store rebuilds the snapshot every
 // tick forever), so the visit never returns an error and the plan's per-leg
 // policy has nothing to escalate.
-func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTraceCycle) string {
+//
+// The rows come from readyReads, the pass's shared ready lists, which leave out
+// nudge records: a queued nudge changes no demand, so it must not change this.
+func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTraceCycle, readyReads *passReadyReads) string {
 	h := fnv.New64a()
 	cfg := cr.serviceConfigSnapshot()
 	// The rig map is a constructor INPUT to the topology, not a residency answer
@@ -5037,10 +5070,14 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			return false, nil
 		}
 		start := trace.demandNow()
-		ready, err := beads.ReadyLive(leg.Store, beads.ReadyQuery{TierMode: beads.TierBoth})
+		shared, fetched, err := readyReads.ready(leg.Store, func() ([]beads.Bead, error) {
+			return legacyDemandReads{}.ReadyAll(leg.Store)
+		})
 		// The record takes the leg's canonical label, not the spelling the hash
 		// and log line use: the hash input must not change.
-		recordDemandStoreRead(trace, demandStoreRead{point: demandReadPointFingerprint, leg: censusRef(cfg, leg.Ref, censusRefScoped), op: "ready", tier: demandReadTierLive}, start, len(ready), err)
+		if fetched {
+			recordDemandStoreRead(trace, demandStoreRead{point: demandReadPointFingerprint, leg: censusRef(cfg, leg.Ref, censusRefScoped), op: "ready", tier: demandReadTierLive}, start, len(shared), err)
+		}
 		if err != nil {
 			log.Printf("readyDemandSnapshotFingerprint: store %s: %v", ref, err)
 			_, _ = io.WriteString(h, "error:")
@@ -5048,6 +5085,7 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			_, _ = io.WriteString(h, "\x00")
 			return false, nil
 		}
+		ready := slices.Clone(shared) // the build reads these rows in the store's order
 		sort.Slice(ready, func(i, j int) bool {
 			return ready[i].ID < ready[j].ID
 		})

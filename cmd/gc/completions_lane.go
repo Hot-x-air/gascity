@@ -20,10 +20,16 @@ package main
 //
 // # The split
 //
-//   - The tick runs the DELTA pass: the roots the journal named since the last
-//     pass, and nothing else. Roots are named by an execution.step_* fact's RunID
-//     and by a bead.closed step snapshot's gc.root_bead_id. A steady tick names
-//     none and reads neither the stores nor the journal.
+//   - The DELTA pass visits the roots the journal named since the last pass, and
+//     nothing else. Roots are named by an execution.step_* fact's RunID and by a
+//     bead.closed step snapshot's gc.root_bead_id. The tick only wakes it; the
+//     pass runs on its own goroutine (gc-snsf.438.1). Each root costs one read of
+//     its steps, by metadata and with the closed ones, straight from the store:
+//     about 3 s on a loaded city, with 12 to 32 roots named per tick. It almost
+//     always emits nothing, because a root is named by the very facts a close
+//     already recorded; the read only proves that no other step's fact is missing.
+//     On the tick that was 60 s of every pass, and nothing later in the tick
+//     depends on the answer.
 //   - The full pass becomes a background sweep, chunked and resumable so a corpus
 //     bigger than one chunk cannot starve its own convergence, plus the startup
 //     pass that was already there.
@@ -34,16 +40,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // Cadences are consts, not config. Every one of them is an operational knob
@@ -73,6 +85,11 @@ const (
 	// and no tick time at all, which is the trade this lane exists to make.
 	completionsBackstopChunkInterval = 30 * time.Second
 
+	// completionsDeltaBackstop runs a delta pass when no tick has asked for one
+	// for this long. It also bounds how long a wake can wait for the lane's duty
+	// cycle (startPacedLane).
+	completionsDeltaBackstop = 10 * time.Minute
+
 	// completionsCandidateCap bounds the pending root set. Overflow is a gap:
 	// the feed can no longer claim to name every changed root, so the sweep
 	// answers instead of candidates being dropped.
@@ -84,6 +101,11 @@ type completionsLane struct {
 	mu sync.Mutex
 
 	pending map[string]struct{}
+
+	// deltaWake asks the delta goroutine for a pass. deltaLast is what its last
+	// finished pass did, kept for the tick's trace record.
+	deltaWake chan struct{}
+	deltaLast completionsDeltaPass
 
 	forced          bool
 	sweepRan        bool
@@ -111,9 +133,10 @@ type completionsLane struct {
 
 func newCompletionsLane() *completionsLane {
 	return &completionsLane{
-		pending:  map[string]struct{}{},
-		interval: completionsBackstopInterval,
-		poll:     clock.Backstop(completionsBackstopChunkInterval),
+		pending:   map[string]struct{}{},
+		deltaWake: make(chan struct{}, 1),
+		interval:  completionsBackstopInterval,
+		poll:      clock.Backstop(completionsBackstopChunkInterval),
 		// Nothing has converged yet, so the first thing this lane does is sweep —
 		// expressed by sweepRan being false rather than by pre-setting the forced
 		// latch. Both make the first pass due; only this one lets it report itself
@@ -146,14 +169,22 @@ func (l *completionsLane) observe(evt events.Event) {
 	if rootID == "" {
 		return
 	}
+	l.namePending(rootID)
+}
+
+// namePending adds roots to the pending set. Past the cap the sweep answers for
+// all of them instead.
+func (l *completionsLane) namePending(rootIDs ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.pending) >= completionsCandidateCap {
-		l.pending = map[string]struct{}{}
-		l.forced = true
-		return
+	for _, rootID := range rootIDs {
+		if len(l.pending) >= completionsCandidateCap {
+			l.pending = map[string]struct{}{}
+			l.forced = true
+			return
+		}
+		l.pending[rootID] = struct{}{}
 	}
-	l.pending[rootID] = struct{}{}
 }
 
 // completionRootFromEvent extracts the execution run a journal event names.
@@ -192,22 +223,61 @@ func (l *completionsLane) takePending() []string {
 	return out
 }
 
+// completionsDeltaPass is what one delta pass did.
+type completionsDeltaPass struct {
+	At      time.Time // when it finished; zero means none has
+	Took    time.Duration
+	Roots   int
+	Unread  int // of Roots, those it could not check and named again
+	Emitted int
+}
+
+// wakeDelta asks for a delta pass over the pending roots. Non-blocking: a wake
+// that lands during a pass joins the one that follows.
+func (l *completionsLane) wakeDelta() {
+	select {
+	case l.deltaWake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *completionsLane) noteDeltaPass(pass completionsDeltaPass) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.deltaLast = pass
+}
+
+// deltaFields is the delta lane as the tick's trace record shows it: the roots
+// waiting now, and the last finished pass. The tick is the only place a lane on
+// its own goroutine can be seen from the trace.
+func (l *completionsLane) deltaFields(now time.Time) map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fields := map[string]any{
+		"lane":        "delta",
+		"named_roots": len(l.pending),
+		"delta_ran":   !l.deltaLast.At.IsZero(),
+	}
+	if !l.deltaLast.At.IsZero() {
+		fields["delta_age_seconds"] = int(now.Sub(l.deltaLast.At).Round(time.Second) / time.Second)
+		fields["delta_last_ms"] = l.deltaLast.Took.Milliseconds()
+		fields["delta_last_roots"] = l.deltaLast.Roots
+		fields["delta_last_unread"] = l.deltaLast.Unread
+		fields["delta_last_emitted"] = l.deltaLast.Emitted
+	}
+	return fields
+}
+
 // sweepDue reports whether the full convergence sweep should run now, and WHY.
 //
 // The reason is not decoration. A sweep running because the event feed declared
 // a gap and a sweep running on its hourly cadence are different events with
 // different follow-ups, and the trace field they both land in cannot tell them
-// apart unless the lane says which. The reason also selects VisitStamped (only
-// a startup sweep re-examines converged-stamped roots), so the ORDER of these
-// cases is load-bearing.
+// apart unless the lane says which.
 //
-// Startup is checked BEFORE forced, and must be: a startup sweep visits stamped
-// AND unstamped roots, a strict superset of the cursor-gap sweep's unstamped
-// walk, so answering "startup" for a boot that was also forced loses no
-// coverage. The reverse order does lose: the delta-feed gap callback can
-// force() the lane before its first sweep, and if forced won that race the boot
-// sweep would be cursor-gap-labeled with VisitStamped=false — skipping stamped
-// roots so the per-boot stale-stamp heal never runs on the one sweep that could.
+// Startup is checked BEFORE forced, so the first sweep of a boot that was also
+// forced (the delta-feed gap callback can force() the lane before it) reports
+// itself as what it is. Every sweep covers the same roots, whatever its reason.
 // Once the first full traversal completes, noteSweepChunk sets sweepRan and
 // clears forced together, so this case stops firing and a later force is
 // correctly reported as a cursor gap.
@@ -331,6 +401,56 @@ func (cr *CityRuntime) invalidateCompletionFacts() {
 	cr.cs.completionsDeltaIndex.Invalidate()
 }
 
+// startCompletionsDeltaLane starts the delta goroutine and returns a channel
+// closed when it exits. The tick wakes it; startPacedLane keeps it idle at least
+// as long as its last pass ran, so a slow store is not read back to back.
+func (cr *CityRuntime) startCompletionsDeltaLane(ctx context.Context, lane *completionsLane) <-chan struct{} {
+	return startPacedLane(ctx, completionsDeltaBackstop, 0, lane.deltaWake, func(bool) {
+		cr.safeTick(func() { cr.runCompletionsDeltaPass(ctx, lane) }, "completions-delta")
+	})
+}
+
+// runCompletionsDeltaLane starts the delta goroutine under a child of ctx and
+// returns its stop: cancel the lane, then wait for the pass it is in.
+func (cr *CityRuntime) runCompletionsDeltaLane(ctx context.Context) (stop func()) {
+	laneCtx, cancel := context.WithCancel(ctx)
+	done := cr.startCompletionsDeltaLane(laneCtx, cr.completionsLaneOf())
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// runCompletionsDeltaPass repairs the completion facts of the roots the journal
+// named since the last pass. With none named it reads nothing. Roots it could
+// not check, because a read failed (a config reload can close the store under a
+// pass) or ctx was canceled, wait for the next pass.
+//
+// The pass is store work (beginStoreWork) from before the quiescence check, so a
+// city that goes quiescent during it keeps its stores up until it ends.
+func (cr *CityRuntime) runCompletionsDeltaPass(ctx context.Context, lane *completionsLane) {
+	if cr.cs == nil || ctx.Err() != nil {
+		return
+	}
+	defer cr.cs.beginStoreWork()()
+	if cr.beadsQuiescent.Load() {
+		// Suspended with nothing running: no store is read until resume, and
+		// the named roots wait for it.
+		return
+	}
+	roots := lane.takePending()
+	if len(roots) == 0 {
+		return
+	}
+	start := time.Now()
+	result := cr.cs.reconcileExecutionCompletionsDelta(ctx, roots)
+	lane.namePending(result.Unread...)
+	lane.noteDeltaPass(completionsDeltaPass{At: time.Now(), Took: time.Since(start), Roots: len(roots), Unread: len(result.Unread), Emitted: result.Emitted})
+	if len(result.Unread) > 0 && ctx.Err() == nil {
+		fmt.Fprintf(cr.stderr, "%s: completions delta: %d of %d named root(s) not checked, retrying on the next pass: %v\n", cr.logPrefix, len(result.Unread), len(roots), result.Err) //nolint:errcheck // best-effort stderr
+	}
+}
+
 // runCompletionsSweepLoop drives the whole-corpus convergence sweep off-tick,
 // one bounded chunk at a time.
 //
@@ -343,7 +463,7 @@ func (cr *CityRuntime) runCompletionsSweepLoop(ctx context.Context, lane *comple
 	if cr.cs == nil {
 		return
 	}
-	backstop := &executionevent.CompletionBackstop{ChunkSize: completionsBackstopChunk}
+	backstop := &executionevent.CompletionBackstop{ChunkSize: completionsBackstopChunk, Windows: cr.loadCompletionSweepWindows()}
 	ticker := time.NewTicker(lane.pollEvery())
 	defer ticker.Stop()
 	for {
@@ -373,15 +493,15 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 		// touched until it resumes.
 		return executionevent.CompletionBackstopResult{}
 	}
-	ep, graphStores := cr.cs.completionReconcileInputs(reconcilePlane)
+	ep, graphStores, storeNames := cr.cs.completionReconcileInputs(reconcilePlane)
 	if ep == nil {
 		return executionevent.CompletionBackstopResult{}
 	}
-	// Startup sweeps re-examine stamped roots; the converged stamp is a
-	// cadence optimization whose stale entries (hand-reopened steps, vacuous
-	// stamps from a past wedge) are healed by the per-boot full traversal.
-	backstop.VisitStamped = reason == backstopReasonStartup
+	backstop.StoreNames = storeNames
 	result := backstop.Pass(ep, graphStores, "execution-reconcile")
+	if result.WindowsMoved {
+		cr.saveCompletionSweepWindows(backstop.Windows)
+	}
 	if result.WarmFailed {
 		// The chunk read nothing: its idempotency record could not be loaded.
 		// Back the retry off instead of re-issuing the journal read at the
@@ -403,6 +523,55 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 		fmt.Fprintf(cr.stderr, "%s: completions sweep: %s\n", cr.logPrefix, summary) //nolint:errcheck // best-effort stderr
 	}
 	return result
+}
+
+// completionSweepWindowsPath is where the sweep keeps, per store, how far it
+// has checked for changed steps. Empty when the runtime has no city directory.
+func (cr *CityRuntime) completionSweepWindowsPath() string {
+	if cr.cityPath == "" {
+		return ""
+	}
+	return filepath.Join(citylayout.RuntimeDataDir(cr.cityPath), "completion-sweep-windows.json")
+}
+
+// loadCompletionSweepWindows reads the saved windows. With none, or with a file
+// that cannot be read, the next sweep visits every finished workflow once.
+func (cr *CityRuntime) loadCompletionSweepWindows() map[string]time.Time {
+	path := cr.completionSweepWindowsPath()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	var windows map[string]time.Time
+	if err == nil {
+		err = json.Unmarshal(data, &windows)
+	}
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(cr.stderr, "%s: completions sweep: reading %s: %v\n", cr.logPrefix, path, err) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	}
+	return windows
+}
+
+// saveCompletionSweepWindows keeps the windows across a restart. A failed write
+// only widens the next controller's first window.
+func (cr *CityRuntime) saveCompletionSweepWindows(windows map[string]time.Time) {
+	path := cr.completionSweepWindowsPath()
+	if path == "" {
+		return
+	}
+	data, err := json.Marshal(windows)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(path), 0o755)
+	}
+	if err == nil {
+		err = fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644)
+	}
+	if err != nil {
+		fmt.Fprintf(cr.stderr, "%s: completions sweep: saving %s: %v\n", cr.logPrefix, path, err) //nolint:errcheck // best-effort stderr
+	}
 }
 
 // addBackstopAgeFields records a convergence lane's age on the tick record that

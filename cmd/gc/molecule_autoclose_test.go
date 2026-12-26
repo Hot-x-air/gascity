@@ -309,6 +309,59 @@ func TestMoleculeAutocloseClosesWorkflowRootOnSourceBeadClose(t *testing.T) {
 	}
 }
 
+// sourceLookupStore counts the reverse lookups by gc.source_bead_id.
+type sourceLookupStore struct {
+	beads.Store
+	lookups int
+}
+
+func (s *sourceLookupStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if _, ok := query.Metadata["gc.source_bead_id"]; ok {
+		s.lookups++
+	}
+	return s.Store.List(query)
+}
+
+// TestMoleculeAutocloseLooksForWorkflowsOnlyFromPossibleSources: the close of a
+// row the city writes for its own bookkeeping makes no reverse lookup, unless
+// workflow_id says a workflow was launched from it.
+func TestMoleculeAutocloseLooksForWorkflowsOnlyFromPossibleSources(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		bead beads.Bead
+		want int
+	}{
+		{"task", beads.Bead{Type: "task"}, 1},
+		{"bug", beads.Bead{Type: "bug"}, 1},
+		{"workflow step", beads.Bead{Type: "task", Metadata: map[string]string{"gc.root_bead_id": "gc-root"}}, 1},
+		{"session", beads.Bead{Type: "session", Labels: []string{"gc:session"}}, 0},
+		{"message", beads.Bead{Type: "message"}, 0},
+		{"convoy", beads.Bead{Type: "convoy"}, 0},
+		{"nudge", beads.Bead{Type: "chore", Labels: []string{"gc:nudge"}}, 0},
+		{"order run", beads.Bead{Type: "task", Labels: []string{"order-tracking"}}, 0},
+		{"workflow root", beads.Bead{Type: "task", Metadata: map[string]string{"gc.kind": "workflow"}}, 0},
+		{"finalize step", beads.Bead{Type: "task", Metadata: map[string]string{"gc.kind": "workflow-finalize"}}, 0},
+		{"message a workflow was launched from", beads.Bead{Type: "message", Metadata: map[string]string{"workflow_id": "gc-root"}}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &sourceLookupStore{Store: beads.NewMemStore()}
+			tt.bead.Title = tt.name
+			b, err := store.Create(tt.bead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(b.ID); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			doMoleculeAutocloseWith(store, "", events.Discard, b.ID, &out, testStores(store, store))
+			if store.lookups != tt.want {
+				t.Fatalf("%d reverse lookup(s), want %d", store.lookups, tt.want)
+			}
+		})
+	}
+}
+
 func TestMoleculeAutocloseClosesSpecSidecarsOnSourceBeadClose(t *testing.T) {
 	store := beads.NewMemStore()
 	work, _ := store.Create(beads.Bead{Title: "fix the bug", Type: "task"})

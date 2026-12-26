@@ -828,6 +828,27 @@ func (e RunStepStatus) Valid() bool {
 	}
 }
 
+// Defines values for SessionNudgeQueueStarvedPayloadReason.
+const (
+	SendRefused    SessionNudgeQueueStarvedPayloadReason = "send_refused"
+	TurnRunning    SessionNudgeQueueStarvedPayloadReason = "turn_running"
+	TurnUnreadable SessionNudgeQueueStarvedPayloadReason = "turn_unreadable"
+)
+
+// Valid indicates whether the value is a known member of the SessionNudgeQueueStarvedPayloadReason enum.
+func (e SessionNudgeQueueStarvedPayloadReason) Valid() bool {
+	switch e {
+	case SendRefused:
+		return true
+	case TurnRunning:
+		return true
+	case TurnUnreadable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SessionPendingClearedPayloadReason.
 const (
 	Replaced    SessionPendingClearedPayloadReason = "replaced"
@@ -4983,6 +5004,7 @@ type ReadyBead struct {
 	Parent       *string             `json:"parent,omitempty"`
 	Priority     *int64              `json:"priority,omitempty"`
 	Ref          *string             `json:"ref,omitempty"`
+	SourceStatus *string             `json:"source_status,omitempty"`
 	Status       string              `json:"status"`
 	Title        string              `json:"title"`
 	UpdatedAt    *time.Time          `json:"updated_at,omitempty"`
@@ -5655,6 +5677,27 @@ type SessionMessageSucceededPayload struct {
 	// WillStart Present when the message was queued because the session is not running or is held: whether the controller will start it to deliver the message. False means it will not; will_not_start_reason says why, with the remedy. When the conversation lane delivers messages it is read as the request's settle window ends, and resume: true does not start a session the controller will not start.
 	WillStart *bool `json:"will_start,omitempty"`
 }
+
+// SessionNudgeQueueStarvedPayload defines model for SessionNudgeQueueStarvedPayload.
+type SessionNudgeQueueStarvedPayload struct {
+	// Detail The error of the failed look or the refused send.
+	Detail *string `json:"detail,omitempty"`
+
+	// OldestAgeSeconds Seconds since the oldest of them was queued.
+	OldestAgeSeconds int64 `json:"oldest_age_seconds"`
+
+	// QueueLength Queued nudges due for the session.
+	QueueLength int64 `json:"queue_length"`
+
+	// Reason Why the queue is held.
+	Reason SessionNudgeQueueStarvedPayloadReason `json:"reason"`
+
+	// SessionName Runtime name of the session whose queue is held.
+	SessionName string `json:"session_name"`
+}
+
+// SessionNudgeQueueStarvedPayloadReason Why the queue is held.
+type SessionNudgeQueueStarvedPayloadReason string
 
 // SessionPatchBody defines model for SessionPatchBody.
 type SessionPatchBody struct {
@@ -9384,6 +9427,22 @@ type TypedEventStreamEnvelopeSessionMaxAgeKilled struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeSessionNudgeQueueStarved defines model for TypedEventStreamEnvelopeSessionNudgeQueueStarved.
+type TypedEventStreamEnvelopeSessionNudgeQueueStarved struct {
+	Actor            string                          `json:"actor"`
+	DependsOnStepIds *[]string                       `json:"depends_on_step_ids,omitempty"`
+	Message          *string                         `json:"message,omitempty"`
+	Payload          SessionNudgeQueueStarvedPayload `json:"payload"`
+	RunId            *string                         `json:"run_id,omitempty"`
+	Seq              int64                           `json:"seq"`
+	SessionId        *string                         `json:"session_id,omitempty"`
+	StepId           *string                         `json:"step_id,omitempty"`
+	Subject          *string                         `json:"subject,omitempty"`
+	Ts               time.Time                       `json:"ts"`
+	Type             string                          `json:"type"`
+	Workflow         *WorkflowEventProjection        `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeSessionPending defines model for TypedEventStreamEnvelopeSessionPending.
 type TypedEventStreamEnvelopeSessionPending struct {
 	Actor            string                   `json:"actor"`
@@ -11691,6 +11750,23 @@ type TypedTaggedEventStreamEnvelopeSessionMaxAgeKilled struct {
 	Ts               time.Time                `json:"ts"`
 	Type             string                   `json:"type"`
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved defines model for TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved.
+type TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved struct {
+	Actor            string                          `json:"actor"`
+	City             string                          `json:"city"`
+	DependsOnStepIds *[]string                       `json:"depends_on_step_ids,omitempty"`
+	Message          *string                         `json:"message,omitempty"`
+	Payload          SessionNudgeQueueStarvedPayload `json:"payload"`
+	RunId            *string                         `json:"run_id,omitempty"`
+	Seq              int64                           `json:"seq"`
+	SessionId        *string                         `json:"session_id,omitempty"`
+	StepId           *string                         `json:"step_id,omitempty"`
+	Subject          *string                         `json:"subject,omitempty"`
+	Ts               time.Time                       `json:"ts"`
+	Type             string                          `json:"type"`
+	Workflow         *WorkflowEventProjection        `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeSessionPending defines model for TypedTaggedEventStreamEnvelopeSessionPending.
@@ -15665,6 +15741,32 @@ func (t *EventPayload) FromSessionMessageSucceededPayload(v SessionMessageSuccee
 
 // MergeSessionMessageSucceededPayload performs a merge with any union data inside the EventPayload, using the provided SessionMessageSucceededPayload
 func (t *EventPayload) MergeSessionMessageSucceededPayload(v SessionMessageSucceededPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsSessionNudgeQueueStarvedPayload returns the union data inside the EventPayload as a SessionNudgeQueueStarvedPayload
+func (t EventPayload) AsSessionNudgeQueueStarvedPayload() (SessionNudgeQueueStarvedPayload, error) {
+	var body SessionNudgeQueueStarvedPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromSessionNudgeQueueStarvedPayload overwrites any union data inside the EventPayload as the provided SessionNudgeQueueStarvedPayload
+func (t *EventPayload) FromSessionNudgeQueueStarvedPayload(v SessionNudgeQueueStarvedPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeSessionNudgeQueueStarvedPayload performs a merge with any union data inside the EventPayload, using the provided SessionNudgeQueueStarvedPayload
+func (t *EventPayload) MergeSessionNudgeQueueStarvedPayload(v SessionNudgeQueueStarvedPayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -20790,6 +20892,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionMaxAgeKil
 	return err
 }
 
+// AsTypedEventStreamEnvelopeSessionNudgeQueueStarved returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionNudgeQueueStarved
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionNudgeQueueStarved() (TypedEventStreamEnvelopeSessionNudgeQueueStarved, error) {
+	var body TypedEventStreamEnvelopeSessionNudgeQueueStarved
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeSessionNudgeQueueStarved overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeSessionNudgeQueueStarved
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeSessionNudgeQueueStarved(v TypedEventStreamEnvelopeSessionNudgeQueueStarved) error {
+	v.Type = "session.nudge_queue_starved"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeSessionNudgeQueueStarved performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeSessionNudgeQueueStarved
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionNudgeQueueStarved(v TypedEventStreamEnvelopeSessionNudgeQueueStarved) error {
+	v.Type = "session.nudge_queue_starved"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeSessionPending returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionPending
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionPending() (TypedEventStreamEnvelopeSessionPending, error) {
 	var body TypedEventStreamEnvelopeSessionPending
@@ -22200,6 +22330,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeSessionIdleKilled()
 	case "session.max_age_killed":
 		return t.AsTypedEventStreamEnvelopeSessionMaxAgeKilled()
+	case "session.nudge_queue_starved":
+		return t.AsTypedEventStreamEnvelopeSessionNudgeQueueStarved()
 	case "session.pending":
 		return t.AsTypedEventStreamEnvelopeSessionPending()
 	case "session.pending_cleared":
@@ -24959,6 +25091,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSess
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved() (TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved, error) {
+	var body TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved(v TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved) error {
+	v.Type = "session.nudge_queue_starved"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved(v TypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved) error {
+	v.Type = "session.nudge_queue_starved"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeSessionPending returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionPending
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionPending() (TypedTaggedEventStreamEnvelopeSessionPending, error) {
 	var body TypedTaggedEventStreamEnvelopeSessionPending
@@ -26369,6 +26529,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeSessionIdleKilled()
 	case "session.max_age_killed":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionMaxAgeKilled()
+	case "session.nudge_queue_starved":
+		return t.AsTypedTaggedEventStreamEnvelopeSessionNudgeQueueStarved()
 	case "session.pending":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionPending()
 	case "session.pending_cleared":

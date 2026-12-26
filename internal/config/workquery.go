@@ -533,7 +533,10 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`fi; ` +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		readyReadBehindOpenRowsScript("legacy_candidates",
+			` --metadata-field "`+beadmeta.RunTargetMetadataKey+`=$target" --metadata-field "`+beadmeta.KindMetadataKey+`=`+beadmeta.KindWorkflow+`"`,
+			`legacy_candidates=$(`+bdReadyPoolDemandMigrationShell("--limit=20", topo)+`)`+workQueryReadFailure(reader)+`; `,
+			topo) +
 		excludeClaimantsFilterScript("legacy_candidates") +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
@@ -999,11 +1002,35 @@ func inProgressBlockedByEnrichmentScriptWithServeAction(federated bool, checkHol
 // way.
 func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 	reader := readyReaderCommand(topo.FederatedReady)
-	return `r=$(` + reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
-		` --assignee="$` + shellVar + `"` + excludeLabelArgs(beadmeta.DispatchHoldLabels) +
+	assignee := ` --assignee="$` + shellVar + `"`
+	read := `r=$(` + reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
+		assignee + excludeLabelArgs(beadmeta.DispatchHoldLabels) +
 		` --json --limit=1)` +
-		workQueryReadFailure(reader) + `; ` +
+		workQueryReadFailure(reader) + `; `
+	// Mail is left out of the gate as it is out of the ready read.
+	gate := assignee + ` --exclude-type ` + mailMessageBeadType + excludeLabelArgs(beadmeta.DispatchHoldLabels)
+	return readyReadBehindOpenRowsScript("r", gate, read, topo) +
 		excludeClaimantsFilterScript("r")
+}
+
+// readyReadBehindOpenRowsScript runs read, a ready read assigning shellVar, only
+// when `bd list` shows an open or deferred row matching listArgs, and leaves
+// shellVar "[]" otherwise. A ready read is the dear part of a claim and most of these have
+// nothing to find: a fresh seat owns no open bead, and a city has no legacy
+// run_target workflow. The gate must list every row the read could return, so it
+// admits the wisp table (--include-infra), where no-history rows live and which
+// a plain `bd list` skips. It admits deferred rows because `bd ready` first
+// reopens those whose date has passed, and `bd list` does not. A gate that fails
+// lets the read run: the read is the
+// authority and reports its own failure. A federated city reads more stores than
+// `bd list` does, so it keeps the bare read.
+func readyReadBehindOpenRowsScript(shellVar, listArgs, read string, topo QueryTopology) string {
+	if topo.FederatedReady {
+		return read
+	}
+	return `gc_open=$(bd list --status open,deferred` + listArgs +
+		` --include-infra --include-gates --include-templates --json --limit=1) || gc_open=""; ` +
+		shellVar + `="[]"; if [ "$gc_open" != "[]" ]; then ` + read + `fi; `
 }
 
 func standardAssignedReadyWorkQueryScript(topo QueryTopology) string {

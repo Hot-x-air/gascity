@@ -1435,14 +1435,12 @@ func TestBeadsProxiedDefaultLegacyManagedCityUnchanged(t *testing.T) {
 //
 // The command is a passthrough exec (cmd/gc/cmd_bd.go) that opens no store, so
 // exactly one bd fork is its cost by construction and no store split can move
-// it. Its wall clock is therefore bd's time plus gc's, with bd's part varying
-// by machine, by database size and by whether the proxy was warm — which is
-// why the total is recorded as an artifact and never gated. What PR2 owes is
-// the other term: the config load, the scope resolution and the environment
-// build gc performs before it hands over. Subtracting the traced child time
-// leaves gc's side; subtracting a process floor measured in the same run
-// leaves the part that is about this command rather than about starting a Go
-// binary on a loaded box. 0.1s is the budget that part is held to.
+// it. What PR2 owes is the other term: the config load, the scope resolution and
+// the environment build gc performs before it hands over. The row runs the
+// command against a stub bd, so gc's CPU time is gc's side, and subtracts a
+// process floor measured in the same run, which leaves the part that is about
+// this command rather than about starting a Go binary. 0.1s of CPU is the
+// budget that part is held to.
 const proxiedNativeGCSideBudget = 100 * time.Millisecond
 
 // proxiedNativeStatusPerfTarget is the wall-clock figure the native lane is
@@ -1668,27 +1666,17 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 
 	t.Run("bd-list-gc-side-budget", func(t *testing.T) {
 		// The floor beside the command: what one gc process costs on THIS box
-		// before it has done anything at all.
+		// before it has done anything at all. The floor (test/processfloor.Args,
+		// `gc ready --help`) starts gc exactly as `gc bd` starts it, loads no
+		// city, opens no store and forks no bd. What PR2 owes is the MARGINAL
+		// cost over it: the config load, the scope resolution and the environment
+		// build gc performs for this command.
 		//
-		// Without it this row is not a gate, it is a thermometer. The floor
-		// (test/processfloor.Args, `gc ready --help`) starts gc exactly as
-		// `gc bd` starts it, loads no city, opens no store and forks no bd, and
-		// starting a gc process can already take the whole budget of wall clock
-		// on a loaded box. A raw "wall minus child <= 0.1s" assertion would
-		// therefore fail for a gc that did literally nothing, and pass on a
-		// faster box for a gc that had bolted a store open onto the passthrough.
-		// What PR2 owes is the MARGINAL cost: the config load, the scope
-		// resolution and the environment build gc performs for this command,
-		// over and above starting at all.
-		//
-		// Both numbers are reported. The raw one is the artifact the plan asks
-		// for; the marginal one is the gate. That is a deliberate departure from
-		// plan 3.2, whose line is the raw `wall - sum(traced bd-child dur_ms) <=
-		// 0.1s`, for the reason above, and it has a cost the raw line does not:
-		// two subtractions, each of which can go vacuous. Neither is allowed to
-		// (round3 review, completeness): a sample whose children cannot be
-		// attributed fails, and a floor that stopped being one never passes —
-		// see helpers.PassthroughGCSide and helpers.MarginalOverFloor.
+		// CPU time, not wall clock (gc-snsf.382): on a runner shared by several
+		// acceptance tests the wall clock of a descheduled gc grew past the
+		// budget with no change in what gc did. And a stub for bd: a process's
+		// CPU time includes the children it waited for, so with the real bd the
+		// number would be bd's work plus gc's. The row above pins the one fork.
 		//
 		// The two are sampled in interleaved pairs, by a floor that starts like
 		// `gc bd`. A floor that runs the eager pack-command discovery `gc bd`
@@ -1699,50 +1687,28 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 		// fails it under GC_REQUIRE_ACCEPTANCE_TOOLING, so this host's failure to
 		// produce a floor is never counted as a pass, nor as a verdict on gc's
 		// side.
-		trace := helpers.NewBDTrace(t)
-		traced := lane.Clone().With(helpers.BDTraceEnv, trace.Path)
-		var (
-			lastChild   time.Duration
-			lastRecords int
-			describe    string
-		)
+		const stubOutput = `["stub-bd"]`
+		stubBD := filepath.Join(helpers.TempDir(t), "bd")
+		if err := os.WriteFile(stubBD, []byte("#!/bin/sh\necho '"+stubOutput+"'\n"), 0o755); err != nil {
+			t.Fatalf("write stub bd: %v", err)
+		}
+		stubbed := lane.Clone().With("BD_BIN", stubBD)
 		floorSample := func() time.Duration {
-			start := time.Now()
-			out, err := helpers.RunGC(lane, cityRoot, processfloor.Args()...)
-			elapsed := time.Since(start)
+			out, cpu, err := helpers.RunGCWithCPUUsage(lane, cityRoot, processfloor.Args()...)
 			if err != nil {
 				t.Fatalf("process floor gc %q failed, so its time is not a bare gc start: %v\n%s", processfloor.Args(), err, out)
 			}
-			return elapsed
+			return cpu
 		}
-		// Each gc-side sample returns its time already attributed. It used to
-		// return (wall, child) and clamp a negative difference to zero, and
-		// under an upper bound zero passes: over-reported child time made the
-		// gate pass whatever gc did (round3 review, completeness). A sample that
-		// cannot be attributed fails the row where it is measured
-		// (helpers.PassthroughGCSide).
 		gcSideSample := func() time.Duration {
-			trace.Reset()
-			bdCalls.Reset()
-			start := time.Now()
-			out, err := helpers.RunGC(traced, cityRoot, "bd", "list", "--json")
-			wall := time.Since(start)
+			out, cpu, err := helpers.RunGCWithCPUUsage(stubbed, cityRoot, "bd", "list", "--json")
 			if err != nil {
-				t.Fatalf("gc bd list --json (traced): %v\n%s", err, out)
+				t.Fatalf("gc bd list --json (stub bd): %v\n%s", err, out)
 			}
-			records := trace.Records()
-			if len(records) == 0 {
-				t.Fatalf("GC_BD_TRACE_JSON recorded nothing for a command that forked %d bd; without the child time there is no gc-side number to bound:\n%s",
-					bdCalls.Count(), bdCalls.Describe())
+			if !strings.Contains(out, stubOutput) {
+				t.Fatalf("gc bd list --json did not run the stub bd, so its CPU time holds a real bd's work:\n%s", out)
 			}
-			lastChild = time.Duration(trace.ChildMillis()) * time.Millisecond
-			lastRecords = len(records)
-			describe = trace.Describe()
-			sampleGCSide, err := helpers.PassthroughGCSide(records, wall)
-			if err != nil {
-				t.Fatalf("gc bd list --json: %v\n%s", err, describe)
-			}
-			return sampleGCSide
+			return cpu
 		}
 
 		m := helpers.MeasureMarginalOverFloor(proxiedNativeGCSideBudget, floorSample, gcSideSample)
@@ -1751,14 +1717,10 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 			helpers.MissingPrecondition(t, "INCONCLUSIVE, no verdict on gc's side of `gc bd list --json`: after %d interleaved pairs of gc %q and the traced command, %v",
 				m.Pairs, processfloor.Args(), err)
 		}
-		// The artifact: bd-bound and machine-bound, recorded so the delta is
-		// reproducible, never asserted. The 0.4s figure in the bead is a
-		// stretch target for a future in-process arm and is NOT a PR2 gate.
-		t.Logf("gc bd list --json, flag ON (best of %d): gc-side %s = process floor %s + marginal %s; last sample had %d traced call(s) totalling %s\n%s",
-			m.Pairs, m.GCSide.Round(time.Millisecond), m.Floor.Round(time.Millisecond), m.Marginal.Round(time.Millisecond),
-			lastRecords, lastChild.Round(time.Millisecond), describe)
+		t.Logf("gc bd list --json, flag ON (best of %d): gc-side CPU %s = process floor %s + marginal %s",
+			m.Pairs, m.GCSide.Round(time.Millisecond), m.Floor.Round(time.Millisecond), m.Marginal.Round(time.Millisecond))
 		if m.Marginal > proxiedNativeGCSideBudget {
-			t.Errorf("marginal gc-side time for `gc bd list --json` = %s, want <= %s (best-of-%d gc-side %s minus this box's %s process floor)",
+			t.Errorf("marginal gc-side CPU time for `gc bd list --json` = %s, want <= %s (best-of-%d gc-side %s minus this box's %s process floor)",
 				m.Marginal.Round(time.Millisecond), proxiedNativeGCSideBudget, m.Pairs,
 				m.GCSide.Round(time.Millisecond), m.Floor.Round(time.Millisecond))
 		}

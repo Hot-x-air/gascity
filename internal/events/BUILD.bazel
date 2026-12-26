@@ -16,6 +16,7 @@ go_library(
         "mirror_unix.go",
         "mirror_windows.go",
         "multiplexer.go",
+        "nudge_payloads.go",
         "order_payloads.go",
         "payload.go",
         "payloads.go",

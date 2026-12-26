@@ -86,8 +86,90 @@ func newReadyDemandCacheWithReads(reads demandReads) *readyDemandCache {
 	return c
 }
 
+// controllerReadyQuery is the controller's unfiltered ready read: both tiers,
+// without the nudge records. No pool can claim a nudge, and they were two
+// thirds of the ready rows on a loaded city (gc-snsf.438.3).
+func controllerReadyQuery() beads.ReadyQuery {
+	return beads.ReadyQuery{TierMode: beads.TierBoth, ExcludeLabels: []string{nudgeBeadLabel}}
+}
+
+// passReadyReads holds one controller pass's live ready lists: each store's
+// list is read once and shared by the pass's readers, the demand fingerprint,
+// the assigned-work probe and the demand probes. The probes reach it through a
+// legacyDemandReads that carries it.
+//
+// It must not outlive the pass, nor span a write the pass makes to an open
+// bead: a reader after such a write takes a cache without it
+// (buildDesiredStateWithSessionBeadsAtOpts). Another process's write landing
+// between two of the readers is seen by the next pass. A failed or partial
+// read is not kept, so the next reader asks the store again. The rows are
+// shared: readers must not reorder or change them.
+type passReadyReads struct {
+	mu   sync.Mutex
+	legs []*passReadyLeg
+}
+
+type passReadyLeg struct {
+	store beads.StoreReader // names the leg (beads.SameStore); the read is the caller's
+	mu    sync.Mutex        // held over the read, so concurrent readers of one store share it
+	read  bool
+	rows  []beads.Bead
+}
+
+// ready returns store's live ready list, and whether this call read the store.
+// read is that store's live ready read: it runs only when the pass has not
+// kept the list yet, and it must not come back here. A nil p keeps nothing, so
+// every call reads. Nudge records are dropped here too, from a partial read
+// included: the query's label exclusion is advisory, and a store that ignores
+// it returns them.
+func (p *passReadyReads) ready(store beads.StoreReader, read func() ([]beads.Bead, error)) (rows []beads.Bead, fetched bool, err error) {
+	if p == nil {
+		rows, err = read()
+		return withoutNudgeRecords(rows), true, err
+	}
+	leg := p.leg(store)
+	leg.mu.Lock()
+	defer leg.mu.Unlock()
+	if leg.read {
+		return leg.rows, false, nil
+	}
+	rows, err = read()
+	rows = withoutNudgeRecords(rows)
+	if err == nil {
+		leg.rows, leg.read = rows, true
+	}
+	return rows, true, err
+}
+
+func (p *passReadyReads) leg(store beads.StoreReader) *passReadyLeg {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, leg := range p.legs {
+		if beads.SameStore(leg.store, store) {
+			return leg
+		}
+	}
+	leg := &passReadyLeg{store: store}
+	p.legs = append(p.legs, leg)
+	return leg
+}
+
+// withoutNudgeRecords returns rows without the nudge records, leaving rows
+// itself unchanged: it may be the store's own slice.
+func withoutNudgeRecords(rows []beads.Bead) []beads.Bead {
+	isNudge := func(b beads.Bead) bool { return hasBeadLabel(b.Labels, nudgeBeadLabel) }
+	if !slices.ContainsFunc(rows, isNudge) {
+		return rows
+	}
+	return slices.DeleteFunc(slices.Clone(rows), isNudge)
+}
+
 // legacyDemandReads is the legacy reconciler's demand reads, call for call.
-type legacyDemandReads struct{}
+// With pass set, ReadyAll reads each store once in the pass and shares the
+// list (passReadyReads); the other reads are the same either way.
+type legacyDemandReads struct {
+	pass *passReadyReads
+}
 
 func (legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 	return listOpenForControllerDemandLive(store)
@@ -97,12 +179,15 @@ func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]bea
 	return listBothTiersForControllerDemand(store, query)
 }
 
-func (legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+func (l legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
+	rows, _, err := l.pass.ready(store, func() ([]beads.Bead, error) {
+		return beads.HandlesFor(store).Live.Ready(controllerReadyQuery())
+	})
+	return rows, err
 }
 
 func (legacyDemandReads) CachedReady(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	return beads.HandlesFor(store).Cached.Ready(controllerReadyQuery())
 }
 
 func (legacyDemandReads) ReadyLimit(cfg *config.City) int {

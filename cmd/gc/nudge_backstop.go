@@ -233,6 +233,22 @@ func decideBackstopAction(attempts int, last, now time.Time) backstopAction {
 	return backstopActionNudge
 }
 
+// backstopCounts is what one runNudgeBackstop run looked at and did.
+type backstopCounts struct {
+	seats   int // sessions pred governs
+	claims  int // of those, running with outstanding work
+	sent    int // nudges the runtime took
+	notices int // attempts handled as a planner notice instead
+}
+
+// record adds c to a trace record's fields, each named for its backstop.
+func (c backstopCounts) record(fields map[string]any, backstop string) {
+	fields[backstop+"_seats"] = c.seats
+	fields[backstop+"_examined"] = c.claims
+	fields[backstop+"_nudges_sent"] = c.sent
+	fields[backstop+"_notices_proposed"] = c.notices
+}
+
 // runNudgeBackstop drives pred over sessionBeads: for each session it governs
 // that is running and has outstanding work, it paces re-delivery of pred's
 // nudge content through the shared grace → nudge → backoff → give-up engine,
@@ -258,9 +274,9 @@ func runNudgeBackstop(
 	stdout io.Writer,
 	label string,
 	pred backstopPredicate,
-) {
+) (counts backstopCounts) {
 	if sp == nil || store == nil {
-		return // hot reconcile path: never panic on a half-built dependency
+		return counts // hot reconcile path: never panic on a half-built dependency
 	}
 	workByID := make(map[string]beads.Bead, len(work))
 	for _, w := range work {
@@ -272,6 +288,7 @@ func runNudgeBackstop(
 		if !pred.governs(*s) {
 			continue
 		}
+		counts.seats++
 		sessName := strings.TrimSpace(s.Metadata["session_name"])
 		if sessName == "" || !sp.IsRunning(sessName) {
 			observeBackstopHold(pred, store, s, backstopHoldRuntimeNotRunning, stdout)
@@ -290,6 +307,7 @@ func runNudgeBackstop(
 			// actually advances, not here: clearing on every outstanding tick
 			// would flap it against a standing revalidate hold, costing two
 			// writes per tick for as long as that hold lasts.
+			counts.claims++
 		default:
 			continue
 		}
@@ -372,6 +390,7 @@ func runNudgeBackstop(
 			}
 			if lane := plannerNoticeLaneFor(store); lane != nil &&
 				proposeBackstopNotice(lane, pred, store, s, target, attempts, last, content, now, stdout, label) {
+				counts.notices++
 				continue
 			}
 			// Write ahead of the external delivery. If the process crashes
@@ -408,9 +427,11 @@ func runNudgeBackstop(
 				fmt.Fprintf(stdout, "%s: %s failed: %v\n", label, sessName, err) //nolint:errcheck // best-effort
 				continue
 			}
+			counts.sent++
 			fmt.Fprintf(stdout, "%s: nudged %s for %s (attempt %d/%d)\n", label, sessName, target.ID, attempts+1, idleClaimNudgeMaxAttempts) //nolint:errcheck // best-effort
 		}
 	}
+	return counts
 }
 
 // proposeBackstopNotice is the backstop's delivery through the conversation
