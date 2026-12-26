@@ -540,3 +540,205 @@ func installFailingDoltRecorder(t *testing.T) func() string {
 		return strings.TrimSpace(string(data))
 	}
 }
+
+func TestManagedDoltReadOnlyStateUsesReadOnlyVariableWithoutWriteProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "writable", raw: "0", want: "false"},
+		{name: "read-only", raw: "1", want: "true"},
+		{name: "writable-word", raw: "OFF", want: "false"},
+		{name: "read-only-word", raw: "ON", want: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			invocationFile := filepath.Join(t.TempDir(), "dolt-invocation.txt")
+			writeFakeDoltSQLBinary(t, binDir, invocationFile, `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$INVOCATION_FILE"
+case "$*" in
+  *"sql -r csv -q SELECT @@read_only AS ro"*)
+    printf 'ro\n`+tc.raw+`\n'
+    exit 0
+    ;;
+  *)
+    echo "unexpected command: $*" >&2
+    exit 2
+    ;;
+esac
+`)
+			t.Setenv("INVOCATION_FILE", invocationFile)
+			t.Setenv("GC_DOLT_PASSWORD", "")
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			stubManagedDoltWriteProbeStamp(t)
+
+			state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "hq", false)
+			if err != nil {
+				t.Fatalf("managedDoltReadOnlyStateForWithProbe() error = %v", err)
+			}
+			if state != tc.want || wroteProbe {
+				t.Fatalf("state=%q wroteProbe=%v, want %q false", state, wroteProbe, tc.want)
+			}
+			text := readInvocations(t, invocationFile)
+			if strings.Contains(text, "CREATE TABLE") || strings.Contains(text, "REPLACE INTO") {
+				t.Fatalf("read-only variable answer must not run the write probe:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestManagedDoltReadOnlyStateFallsBackToWriteProbeWhenVariableUnavailable(t *testing.T) {
+	binDir := t.TempDir()
+	invocationFile := filepath.Join(t.TempDir(), "dolt-invocation.txt")
+	writeFakeDoltSQLBinary(t, binDir, invocationFile, `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$INVOCATION_FILE"
+case "$*" in
+  *"SELECT @@read_only AS ro"*)
+    echo "Unknown system variable 'read_only'" >&2
+    exit 1
+    ;;
+  *"SHOW DATABASES"*)
+    printf 'Database\nhq\ninformation_schema\n'
+    exit 0
+    ;;
+  *"CREATE TABLE IF NOT EXISTS"*)
+    exit 0
+    ;;
+  *)
+    echo "unexpected command: $*" >&2
+    exit 2
+    ;;
+esac
+`)
+	t.Setenv("INVOCATION_FILE", invocationFile)
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	state, wroteProbe, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "", false)
+	if err != nil {
+		t.Fatalf("managedDoltReadOnlyStateForWithProbe() error = %v", err)
+	}
+	if state != "false" || !wroteProbe {
+		t.Fatalf("state=%q wroteProbe=%v, want false true", state, wroteProbe)
+	}
+}
+
+func TestManagedDoltHealthCheckVariableAnswerSkipsSampleWriteAndReadBack(t *testing.T) {
+	binDir := t.TempDir()
+	invocationFile := filepath.Join(t.TempDir(), "dolt-invocation.txt")
+	writeFakeDoltSQLBinary(t, binDir, invocationFile, `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$INVOCATION_FILE"
+case "$*" in
+  *"information_schema.SCHEMATA"*)
+    printf 'cnt\n1\n'
+    exit 0
+    ;;
+  *"DOLT_HASHOF"*)
+    printf 'head\nlm41v2vo0p5s281qk22bmmqdun6coqlh\n'
+    exit 0
+    ;;
+  *"SELECT @@read_only AS ro"*)
+    printf 'ro\n0\n'
+    exit 0
+    ;;
+  *"information_schema.PROCESSLIST"*)
+    printf 'cnt\n2\n'
+    exit 0
+    ;;
+  *"information_schema.tables"*)
+    printf 'table_schema,table_name\n'
+    exit 0
+    ;;
+  *)
+    echo "unexpected command: $*" >&2
+    exit 2
+    ;;
+esac
+`)
+	t.Setenv("INVOCATION_FILE", invocationFile)
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	stubManagedDoltWriteProbeStamp(t)
+
+	report, err := managedDoltHealthCheckFor("127.0.0.1", "3311", "root", true, managedDoltHealthTarget{Database: "hq"})
+	if err != nil {
+		t.Fatalf("managedDoltHealthCheckFor() error = %v", err)
+	}
+	if !report.QueryReady || !report.DatabaseReady || report.ReadOnly != "false" {
+		t.Fatalf("report = %+v, want query-ready writable hq", report)
+	}
+	text := readInvocations(t, invocationFile)
+	if strings.Contains(text, "CREATE TABLE") || strings.Contains(text, "REPLACE INTO") || strings.Contains(text, "WHERE k = 1") {
+		t.Fatalf("health check wrote or read back the probe row despite the read-only variable answer:\n%s", text)
+	}
+}
+
+// stubManagedDoltWriteProbeStamp gives the test its own stamp dir holding a
+// fresh write probe record for the test server's port and database.
+func stubManagedDoltWriteProbeStamp(t *testing.T) string {
+	t.Helper()
+	const port, database = "3311", "hq"
+	dir := t.TempDir()
+	previous := managedDoltWriteProbeStampDir
+	managedDoltWriteProbeStampDir = func() string { return dir }
+	t.Cleanup(func() { managedDoltWriteProbeStampDir = previous })
+	stamp := managedDoltWriteProbeStamp("127.0.0.1", port, database)
+	identity, _ := managedDoltWriteProbeDue(stamp, port)
+	recordManagedDoltWriteProbe(stamp, identity)
+	return stamp
+}
+
+// @@read_only can be 0 while storage refuses writes. The write probe must say
+// so at the first check, when the last probe is old, after a server restart and
+// whenever recovery asks, and must keep saying so.
+func TestManagedDoltReadOnlyStateWriteProbeCatchesStorageReadOnly(t *testing.T) {
+	binDir := t.TempDir()
+	invocationFile := filepath.Join(t.TempDir(), "dolt-invocation.txt")
+	writeFakeDoltSQLBinary(t, binDir, invocationFile, `#!/bin/sh
+case "$*" in
+  *"SELECT @@read_only AS ro"*)
+    printf 'ro\n0\n'
+    ;;
+  *"CREATE TABLE IF NOT EXISTS"*)
+    echo "cannot update manifest: database is read only" >&2
+    exit 1
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`)
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	check := func(name string, force bool, wantState string, wantWrite bool) {
+		t.Helper()
+		state, wrote, err := managedDoltReadOnlyStateForWithProbe("127.0.0.1", "3311", "root", "hq", force)
+		if err != nil || state != wantState || wrote != wantWrite {
+			t.Fatalf("%s: state=%q wrote=%v err=%v, want %q %v", name, state, wrote, err, wantState, wantWrite)
+		}
+	}
+
+	stamp := stubManagedDoltWriteProbeStamp(t)
+	check("recent probe", false, "false", false)
+
+	old := time.Now().Add(-managedDoltWriteProbeInterval - time.Minute)
+	if err := os.Chtimes(stamp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	check("old probe", false, "true", true)
+	check("after a failed probe", false, "true", true)
+
+	stubManagedDoltWriteProbeStamp(t)
+	check("recovery", true, "true", true)
+
+	stamp = stubManagedDoltWriteProbeStamp(t)
+	recordManagedDoltWriteProbe(stamp, "1 earlier-server")
+	check("restarted server", false, "true", true)
+}

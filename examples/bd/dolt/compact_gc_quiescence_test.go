@@ -10,14 +10,15 @@ import (
 
 // Fake-Dolt coverage for ga-skyxjl.3: every CALL DOLT_GC the compactor issues
 // (bare, --full after a flatten, pending-GC retry, --gc-only) first probes the
-// server for live sessions on that database and skips, fail-closed, when any
-// are connected. The probe connects without --use-db so its own connection is
+// server for active writer sessions on that database and waits for a short
+// quiet window. Idle connections are tolerated; active writers skip
+// fail-closed. The probe connects without --use-db so its own connection is
 // not counted in the processlist. --force overrides the gate.
 
 const (
-	// quiescenceProbeLogLine is the dolt.log line of the beads probe: empty
-	// db= because the probe selects no database.
-	quiescenceProbeLogLine = "db= query=SELECT COUNT(*) FROM information_schema.processlist WHERE db = 'beads'"
+	// quiescenceProbeLogLine is the dolt.log line of the beads active-writer
+	// probe: empty db= because the probe selects no database.
+	quiescenceProbeLogLine = "db= query=SELECT COUNT(*) FROM information_schema.processlist WHERE db = 'beads' AND command <> 'Sleep'"
 	quiescenceBareGC       = "CALL DOLT_GC('--archive-level=0')"
 	quiescenceFullGC       = "CALL DOLT_GC('--full', '--archive-level=0')"
 )
@@ -43,6 +44,19 @@ func TestCompactScriptBareGCSkipsDatabaseWithLiveSessions(t *testing.T) {
 		t.Fatalf("a skipped bare GC is routine, not a failure: %v\n%s", err, out)
 	}
 	assertQuiescenceSkipped(t, out, readCompactDoltLog(t, fixture))
+}
+
+func TestCompactScriptBareGCToleratesIdleSessions(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "success",
+		"GC_DOLT_COMPACT_BARE_GC=1", "GC_FAKE_DOLT_IDLE_SESSIONS=beads=2")
+	if err != nil {
+		t.Fatalf("idle connections must not block GC: %v\n%s", err, out)
+	}
+	log := readCompactDoltLog(t, fixture)
+	if !strings.Contains(log, quiescenceBareGC) {
+		t.Fatalf("GC did not run with only idle sessions connected:\n%s", log)
+	}
 }
 
 func TestCompactScriptBareGCProbesBeforeGCWhenQuiescent(t *testing.T) {

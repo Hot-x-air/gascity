@@ -558,7 +558,7 @@ func TestCompactScriptLiveGateKeepsOrdinaryRewriteFailures(t *testing.T) {
 			name:       "flatten commit fails and HEAD is restored",
 			mode:       "commit_failure_after_reset",
 			wantOut:    []string{"commit rejected after reset", "restored pre-flatten HEAD=headcommit"},
-			probeAfter: "DOLT_RESET('--hard', 'headcommit')",
+			probeAfter: "DOLT_RESET('--soft', 'headcommit')",
 			wantTally:  "compact: 2 database(s) failed compaction",
 		},
 		{

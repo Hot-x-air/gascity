@@ -62,12 +62,14 @@ author: every commit after the watermark is squashed, whichever city wrote it.
   `mol-dog-compactor` order, or disable the order. See "Shared and non-local
   databases" in `docs/troubleshooting/dolt-bloat-recovery.md` (#7896).
 
-- **Databases with a remote are never flattened.** Any configured Dolt remote
-  (a team remote, bd's `refs/dolt/data`, a federated city) means other clones
-  may share the history, and a flatten would have to be force-pushed over it.
-  Compact skips the flatten and the push, and runs a bare
-  `CALL DOLT_GC('--archive-level=0')` instead. `.no-sync`, `--skip-fetch`, and
-  `--dry-run` do not bypass this.
+- **Databases with a remote are never flattened** unless every configured
+  remote is a git-backed Dolt remote with no `refs/dolt/data` ref and no custom
+  data ref (`dolt remote add --ref`), and no deferred GC or push marker exists.
+  Such a remote carries no Dolt history to share, so compact flattens locally
+  and skips the remote fetch and push. One remote that holds data, or whose
+  emptiness cannot be verified, keeps the guard: the database gets a bare
+  `CALL DOLT_GC('--archive-level=0')` instead of flatten. `.no-sync`,
+  `--skip-fetch`, and `--dry-run` do not bypass this.
   - A pending-GC marker left by an earlier flatten still gets its local
     `DOLT_GC('--full', '--archive-level=0')`. The deferred push is dropped, and
     the log says so.
@@ -101,6 +103,13 @@ author: every commit after the watermark is squashed, whichever city wrote it.
     `.compact-full-history` exists. Create that marker before deleting the tag
     only if no other city, clone, or client outside this city has ever written
     to this database, including before this city started using it.
+  - `.compact-full-history` is read only the first time compact sees a
+    database. After that the tag decides: commits after it are squashed when
+    the threshold is reached, and deleting the file later does not keep them.
+    That is intended: new commits since the first run may be flattened at the
+    limit without the file. To keep a commit, put the tag on it, or on the one
+    before it: `CALL DOLT_TAG('-d', 'gc-compact-base')` then
+    `CALL DOLT_TAG('-m', '<message>', 'gc-compact-base', '<commit>')`.
 
 ## Flags
 
@@ -191,28 +200,68 @@ longer belongs offline: follow the Recovery Procedure in
 `DOLT_GC` also collects `dolt_ignore`d tables (mail, wisps) that no retention
 policy protects, so a GC that runs while a session is writing can lose that
 data. Before every `CALL DOLT_GC`, the full GC after a flatten, `--gc-only`,
-pending-GC retries, and bare GC, compact asks the server how many sessions are
-connected to the database
-(`SELECT COUNT(*) FROM information_schema.processlist WHERE db = '<db>'`; the
-probe's own connection is not counted) and acts on the answer:
+pending-GC retries, and bare GC, compact asks the server how many sessions
+connected to the database are actively executing a write or other non-read
+statement
+(`SELECT COUNT(*) FROM information_schema.processlist WHERE db = '<db>' AND command <> 'Sleep' AND NOT (LOWER(COALESCE(info, '')) REGEXP '^[[:space:]]*(select|show|describe|desc|explain)([[:space:]]|$)')`;
+the probe's own connection is not counted) and acts on the answer:
 
-- No sessions: the GC runs.
-- One or more sessions: the GC is skipped and the log says so. A bare GC skip
-  is routine and exits 0. A skipped full GC counts as a failed database (exit
-  non-zero), and after a flatten it leaves the pending-GC marker, so the next
-  run retries. The pending-GC marker it leaves keeps its usual reason
-  (`flatten succeeded but full GC failed`); the compactor log line naming the
-  live sessions says the GC was skipped, not failed.
+- No active writers: the GC runs. Idle connections and read-only
+  SELECT/SHOW/DESCRIBE/EXPLAIN queries are tolerated, so a server with the
+  controller's persistent sessions can still compact.
+- One or more active writers: compact retries the probe
+  `GC_DOLT_COMPACT_QUIESCE_ATTEMPTS` times (default `5`), waiting
+  `GC_DOLT_COMPACT_QUIESCE_DELAY_SECS` seconds (default `1`) between tries for
+  a short quiet window. If writers stay active, the GC is skipped and the log
+  says so. A bare GC skip is routine and exits 0. A skipped full GC counts as
+  a failed database (exit non-zero), and after a flatten it leaves the
+  pending-GC marker, so the next run retries. The pending-GC marker it leaves
+  keeps its usual reason (`flatten succeeded but full GC failed`); the
+  compactor log line naming the live sessions says the GC was skipped, not
+  failed.
 - The probe fails, times out, or returns a non-number: the GC is skipped,
-  because a database that cannot be confirmed quiescent is treated as busy.
+  because a database that cannot be confirmed quiet is treated as busy.
 
-Any connected session blocks the GC, not only one with a write in flight.
-`--force` overrides both skips.
+`--force` overrides both skips. Empty `GC_DOLT_COMPACT_QUIESCE_*` values mean
+their defaults; an invalid value exits 2 before compact takes its lock.
 
-The check is a point in time, not a lock: a session can connect between the
-probe and the GC that follows. Nothing closes that window. The 2-hour retry
-cadence only gives a busy database another chance to be seen idle; it does not
-shorten the gap between the probe and the GC.
+The check is a point in time, not a lock: a session can start writing between
+the probe and the GC that follows. Nothing closes that window. The retry poll
+lowers the odds; it does not eliminate the gap.
+
+A session inside an open transaction shows `Sleep` between statements, so it
+counts as idle. That is safe under Dolt's default session-aware GC, which this
+gate depends on; do not run the server in the `kill_connections` GC mode. One
+quiet sample is enough to proceed: the check does not wait for a quiet period.
+
+## Restore on failure
+
+Compact takes no backup and does not ask for one. Before it moves HEAD it puts
+the branch `__gc_compact_preflight_<database>` on the old HEAD; if that fails,
+the database is not flattened. Until the run proves that HEAD still has the
+old state, that branch may be the only copy of the history a flatten squashes,
+so nothing moves or drops it.
+
+- A flatten commit that fails or is interrupted moves HEAD back to where it was
+  with `DOLT_RESET('--soft', ...)`, which leaves the working set alone. A commit
+  that landed between the check and that reset goes back onto the branch too,
+  from the reflog, so a restore never drops a commit; when it cannot be put
+  back, the run fails and names it.
+- A flatten that does not pass verification leaves HEAD where it is, so nothing
+  a writer committed on top of the flatten commit falls off the branch. It
+  quarantines the database for review and keeps the branch.
+- At the start of every run, while the branch exists, compact compares it with
+  HEAD before anything else can clear a marker or flatten: HEAD must contain the
+  branch's commit, or have the same database value (`DOLT_HASHOF_DB`, data and
+  schema) as that commit or as the later commit the flatten squashed. Anything
+  else quarantines the database as `preflight branch not proven equal to HEAD`
+  and keeps the branch. To accept HEAD, compare the two with
+  `DOLT_DIFF_STAT('<branch>', HEAD)` and `DOLT_DIFF`, then delete the branch and
+  the marker.
+- A flatten that passes its check drops the branch just before its full GC. So
+  does a deferral that follows a passed per-table check (absorbed working-set
+  state, or a commit that landed after the check). A deferral that only infers a
+  writer race keeps the branch for the next run's comparison.
 
 ## Live-database gate
 

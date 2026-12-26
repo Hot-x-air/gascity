@@ -103,7 +103,7 @@ the underlying reason (see **Compact Quarantine Reasons** below) before
 reclaiming. Like the offline `dolt gc --archive-level=0` procedure above,
 it writes classic table files. Unlike that procedure,
 `--gc-only` runs against the live managed server and does not require stopping
-the city, but it skips any database with a connected session (see the live-session
+the city, but it waits for a short quiet window and skips a database with an active writer session (see the live-session
 gate in `gc dolt compact --help`), so quiesce writers first; `--force` overrides
 the skip.
 
@@ -231,8 +231,10 @@ cities write to needs extra care. See
 
 ### Databases with remotes
 
-A database with **any** configured Dolt remote is never flattened by the
-scheduled compactor. The remote can be a team remote you cloned from, bd's
+A database with a configured Dolt remote that may hold history is never
+flattened by the scheduled compactor. The one exception is a database whose
+every remote is a git remote with no `refs/dolt/data` and no custom data ref,
+with no deferred marker left over. A remote that may hold history can be a team remote you cloned from, bd's
 `refs/dolt/data` sync remote, a federated city, or a DoltHub mirror.
 Flattening rewrites history, so the result would have to be force-pushed over
 every other clone. Instead, compact logs:
@@ -315,6 +317,12 @@ it. Where the tag goes:
 - **Root commit**: when the operator created
   `<cityPath>/.beads/dolt/<database>/.compact-full-history` before compact
   first saw the database.
+- The file is read only on that first sight. Afterwards the tag alone decides
+  what is compactable: commits after it are squashed at the threshold even if
+  the file has since been deleted. That is intended — new commits since the
+  first run may be flattened at the limit without the file. To keep a commit,
+  move the tag: `CALL DOLT_TAG('-d', 'gc-compact-base')`, then
+  `CALL DOLT_TAG('-m', '<message>', 'gc-compact-base', '<commit>')`.
 - **HEAD**: in every other case, such as `gc rig add --adopt` of an existing
   `.beads/`, a `bd bootstrap` or `dolt clone`, or a database that was never
   compacted before the upgrade. Everything up to that point is kept as it is.
@@ -380,7 +388,7 @@ connects.
 | Its own Gas City–managed server, written only by this city | Flattens commits after the watermark, then runs a full GC |
 | Its own managed server or a loopback external endpoint, and other cities write to the same database (shared host, SSH tunnel, port forward) | Flattens **every** city's commits after the watermark into one commit |
 | An external endpoint on a non-loopback host (a remote or cloud-hosted Dolt server) | Nothing: no flatten, no GC, no watermark |
-| Either flattening row above, when the database has any Dolt remote | Bare `CALL DOLT_GC('--archive-level=0')` only, unless `GC_DOLT_COMPACT_ALLOW_FEDERATED=1`. A `compact-pending-gc/<database>` marker left by an earlier run still gets its local full GC (see [Databases with remotes](#databases-with-remotes)) |
+| Either flattening row above, when the database has a Dolt remote that may share history | Bare `CALL DOLT_GC('--archive-level=0')` only, unless `GC_DOLT_COMPACT_ALLOW_FEDERATED=1`. A git-backed remote with no `refs/dolt/data` carries no Dolt history, so compact flattens locally without fetching or pushing to it. A `compact-pending-gc/<database>` marker left by an earlier run still gets its local full GC (see [Databases with remotes](#databases-with-remotes)) |
 
 Both flattening rows wait for the commit-count threshold. A run flattens only
 once at least `GC_DOLT_COMPACT_THRESHOLD_COMMITS` (default 2000) commits
@@ -539,7 +547,7 @@ If GC finishes but the size barely moves, the chunks are nearly all live
   It ships embedded in the dolt pack and runs `gc dolt compact` every two
   hours. A database without remotes is flattened once the commits after its
   `gc-compact-base` watermark cross the threshold, and then gets
-  `CALL DOLT_GC('--full', '--archive-level=0')`. A database with remotes gets a
+  `CALL DOLT_GC('--full', '--archive-level=0')`. A database with shared remotes gets a
   bare `CALL DOLT_GC('--archive-level=0')` and is never flattened (see **History protection** above).
   Under the `GC_DOLT_COMPACT_ALLOW_FEDERATED=1` opt-in, compaction fetches the
   remote, flattens, and force-pushes the rewritten branch. Dolt does not
@@ -583,6 +591,7 @@ should treat these strings as the current vocabulary:
 | `post-flatten value hash probe returned empty value` | The database hash query returned an empty value after flatten. |
 | `post-flatten value hash changed with row-count increase` | The database hash changed after at least one stable-table row-count gain. *(auto-clearable — see below)* |
 | `post-flatten value hash changed without row-count increase` | The database hash changed without a row-count gain. *(auto-clearable — see below)* |
+| `preflight branch not proven equal to HEAD` | A run found the `flatten_preflight_ref` branch holding history that HEAD does not contain and whose database value HEAD does not have. HEAD was not moved, the branch was kept. *(never auto-cleared)* |
 | `live database unavailable after compaction` | After a flatten or GC, the database's data-dir entry was gone or the server no longer served it with a resolvable HEAD. *(never auto-cleared — see below)* |
 
 Four of these reasons are known writer-race false positives and are
@@ -623,6 +632,24 @@ row preservation cannot be proven — **leave the marker in place**. The
 race-class auto-clear proves preservation from the same branch, and compact
 drops the branch itself once preservation is proven (auto-clear, or the next
 flatten whose integrity check passes), so full GC can reclaim the old history.
+
+While the branch exists, that proof is not taken on trust. At the start of each
+run, before anything can clear a marker or flatten, compact compares the branch
+with HEAD: HEAD must contain the branch's commit, or have the same database
+value (`DOLT_HASHOF_DB`, data and schema) as that commit or as the later commit
+the flatten squashed, which it reads from the reflog. Otherwise it quarantines
+the database with `preflight branch not proven equal to HEAD`, leaves HEAD and
+the branch alone, and the branch keeps the only copy of that history until you
+compare the two with `DOLT_DIFF_STAT('<branch>', HEAD)` / `DOLT_DIFF` and
+decide. A run that dies between the flatten commit and its check, or defers on a
+writer race, therefore cannot lead to a later flatten deleting history that was
+never proven equal.
+
+Two more rules make a restore safe. A flatten that fails its verification
+leaves HEAD where it is, so nothing a writer committed on top of the flatten
+commit falls off the branch. A restore that moves HEAD back (`--soft`) also puts
+back a commit that landed between its check and its reset, reading the reflog;
+when it cannot, it fails and names the commit instead of dropping it.
 
 Alert-cadence bookkeeping is deliberately separate from that evidence. The
 compactor stores `seen_count`, `notify_count`, and last-notified fields under
@@ -682,9 +709,10 @@ may clear on its own after proving content preservation. The refusal output
 repeats the marker path, reason, key evidence fields, and the clear/retry
 command so operators have the next action without opening this runbook first.
 
-Separately, `gc dolt compact` skips `CALL DOLT_GC` on a database that has live
-sessions connected, or whose session probe fails. The log names the database and
-the next run retries; `--force` runs the GC anyway.
+Separately, `gc dolt compact` waits for a short quiet window and skips
+`CALL DOLT_GC` on a database that has active writer sessions connected, or whose
+session probe fails. Idle connections and read-only queries do not block. The
+log names the database and the next run retries; `--force` runs the GC anyway.
 
 ## When to Escalate
 

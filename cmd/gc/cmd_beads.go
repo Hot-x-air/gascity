@@ -466,7 +466,9 @@ and recovery internally. For the file provider, always succeeds (no-op).
 For bd (dolt), a server that answers SQL is not enough: the city's
 database must be in the server catalog (and, for a gc-managed server,
 on disk), its default branch head must resolve, and a sample write and
-read against it must succeed. Any failure reports unhealthy.
+read against it must succeed. The write and read run at the first check of a
+server, after recovery and every 10 minutes; checks in between ask the server
+whether it is read-only. Any failure reports unhealthy.
 
 Also used by the beads-health system order for periodic monitoring.`,
 		Example: `  gc beads health

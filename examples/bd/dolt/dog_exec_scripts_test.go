@@ -271,6 +271,12 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		"GC_FAKE_DOLT_LIVE_FAULT_DIR",
 		"GC_FAKE_PENDING_GC_MARKER",
 		"GC_FAKE_DOLT_LIVE_SESSIONS",
+		"GC_FAKE_DOLT_IDLE_SESSIONS",
+		"GC_FAKE_DOLT_BUSY_SESSIONS",
+		"GC_FAKE_DOLT_REMOTE_URL",
+		"GC_FAKE_GIT_LS_REMOTE_MODE",
+		"GC_DOLT_COMPACT_QUIESCE_ATTEMPTS",
+		"GC_DOLT_COMPACT_QUIESCE_DELAY_SECS",
 		"GC_FAKE_DOLT_PROBE_FAIL",
 		"GC_PACK_STATE_DIR",
 		"GC_CITY_RUNTIME_DIR",
@@ -290,6 +296,7 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		fmt.Sprintf("GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS=%d", compactScriptPushTimeoutSecs),
 		// The fake dolt answers instantly, so live-probe retries need no delay.
 		"GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS=0",
+		"GC_DOLT_COMPACT_QUIESCE_DELAY_SECS=0",
 		"GC_FAKE_DOLT_COMPACT_MODE="+mode,
 		"GC_FAKE_DOLT_COUNT_FILE="+filepath.Join(f.binDir, "row-count-calls"),
 		"GC_FAKE_DOLT_STATE_FILE="+f.stateFile,
@@ -611,6 +618,28 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf 'db=%%s query=%%s\n' "$db" "$query" >> "$log"
+# The interrupted-flatten probe and the guard's custom data ref probe.
+case "$query" in
+  *"SELECT hash FROM dolt_branches WHERE name = '__gc_compact_preflight_"*)
+    exit 0
+    ;;
+  *"FROM dolt_remotes WHERE LOWER(CAST(params"*)
+    printf '+---+\n| c |\n+---+\n| %%s |\n+---+\n' "${GC_FAKE_DOLT_CUSTOM_DATA_REFS:-0}"
+    exit 0
+    ;;
+esac
+if [ -n "${GC_FAKE_DOLT_REMOTE2_URL:-}" ]; then
+  case "$query" in
+    *"SELECT COUNT(*) FROM dolt_remotes"*)
+      printf '+---+\n| c |\n+---+\n| 2 |\n+---+\n'
+      exit 0
+      ;;
+    *"SELECT name, url FROM dolt_remotes ORDER BY name"*)
+      printf '+--+--+\n| name | url |\n+--+--+\n| origin | %%s |\n| second | %%s |\n+--+--+\n' "$GC_FAKE_DOLT_REMOTE_URL" "$GC_FAKE_DOLT_REMOTE2_URL"
+      exit 0
+      ;;
+  esac
+fi
 # Live-database faults. A file <live_fault_dir>/after-<gc|flatten>-<db> holding
 # vanish, unserved, or transient:<n> fires once, after the next DOLT_GC or
 # flatten DOLT_RESET on <db> finishes, whatever its exit status: vanish removes
@@ -754,16 +783,39 @@ case "$query" in
     exit 0
     ;;
   *"information_schema.processlist"*)
-    # Live-session quiescence probe issued before every CALL DOLT_GC. The
-    # GC_FAKE_DOLT_LIVE_SESSIONS value is a space-separated db=count list (empty
-    # by default: the server is quiescent); GC_FAKE_DOLT_PROBE_FAIL makes the
-    # probe itself fail.
+    # Session-activity probe issued before every CALL DOLT_GC. The active-writer
+    # query counts sessions with command <> 'Sleep' and a non-read statement;
+    # GC_FAKE_DOLT_IDLE_SESSIONS names idle sessions that query tolerates while
+    # an older/simple count-all query would see them. GC_FAKE_DOLT_BUSY_SESSIONS
+    # (or the legacy GC_FAKE_DOLT_LIVE_SESSIONS list) are active writers.
+    # GC_FAKE_DOLT_PROBE_FAIL makes the probe itself fail.
     if [ -n "${GC_FAKE_DOLT_PROBE_FAIL:-}" ]; then
       printf 'processlist unavailable\n' >&2
       exit 59
     fi
+    # GC_FAKE_DOLT_BUSY_PROBES: one writer is active for that many probes,
+    # then goes quiet.
+    if [ -n "${GC_FAKE_DOLT_BUSY_PROBES:-}" ]; then
+      probes_file="$state_file.busy-probes"
+      probes=$(($(cat "$probes_file" 2>/dev/null || echo 0) + 1))
+      echo "$probes" > "$probes_file"
+      if [ "$probes" -le "$GC_FAKE_DOLT_BUSY_PROBES" ]; then
+        printf '+---+\n| c |\n+---+\n| 1 |\n+---+\n'
+      else
+        printf '+---+\n| c |\n+---+\n| 0 |\n+---+\n'
+      fi
+      exit 0
+    fi
     live_count=0
-    for entry in ${GC_FAKE_DOLT_LIVE_SESSIONS:-}; do
+    case "$query" in
+      *"command <> 'Sleep'"*)
+        session_list="${GC_FAKE_DOLT_BUSY_SESSIONS:-${GC_FAKE_DOLT_LIVE_SESSIONS:-}}"
+        ;;
+      *)
+        session_list="${GC_FAKE_DOLT_IDLE_SESSIONS:-} ${GC_FAKE_DOLT_LIVE_SESSIONS:-}"
+        ;;
+    esac
+    for entry in $session_list; do
       case "$query" in
         *"db = '${entry%%=*}'"*) live_count="${entry#*=}" ;;
       esac
@@ -942,6 +994,12 @@ case "$query" in
     esac
     exit 0
     ;;
+  *"SELECT url FROM dolt_remotes WHERE name = 'origin'"*)
+    if [ -n "${GC_FAKE_DOLT_REMOTE_URL:-}" ]; then
+      print_cell "$GC_FAKE_DOLT_REMOTE_URL"
+    fi
+    exit 0
+    ;;
   *"SELECT name, url FROM dolt_remotes ORDER BY name"*)
     case "$mode" in
       backup_remote_reconcile|backup_remote_push_failure)
@@ -951,7 +1009,11 @@ case "$query" in
         print_remote_rows backup "file:///data/backup/beads" mirror "https://mirror.test/beads" origin "https://example.test/beads"
         ;;
       *)
-        print_remote_rows
+        if [ -n "${GC_FAKE_DOLT_REMOTE_URL:-}" ]; then
+          print_remote_rows origin "$GC_FAKE_DOLT_REMOTE_URL"
+        else
+          print_remote_rows
+        fi
         ;;
     esac
     exit 0
@@ -1258,6 +1320,10 @@ case "$query" in
     ;;
   *"DOLT_HASHOF_TABLE('blocked_issues')"*)
     print_cell hash-blocked-issues
+    exit 0
+    ;;
+  *"SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')"*)
+    print_cell 'wisps=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,'
     exit 0
     ;;
   *"DOLT_HASHOF_TABLE('wisps')"*)
@@ -1618,7 +1684,8 @@ case "$query" in
     exit 0
     ;;
   *"DOLT_RESET"*)
-    if [[ "$query" == *"--hard"* ]]; then
+    # A reset without a commit is a restore of the pre-flatten head.
+    if [[ "$query" != *"DOLT_COMMIT"* ]]; then
       set_head headcommit
       exit 0
     fi
@@ -3496,8 +3563,9 @@ func TestCompactScriptExcludesDoltIgnoredCommittedTableFromVerification(t *testi
 	if readErr != nil {
 		t.Fatalf("read fake dolt log: %v", readErr)
 	}
-	if strings.Contains(string(data), "DOLT_HASHOF_TABLE('wisps')") {
-		t.Fatalf("dolt_ignored committed table must not be hash-verified:\n%s", string(data))
+	if strings.Contains(string(data), "SELECT DOLT_HASHOF_TABLE('wisps')") ||
+		strings.Count(string(data), "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 1 {
+		t.Fatalf("dolt_ignore'd committed table must be snapshotted but excluded from the normal hash verification:\n%s", string(data))
 	}
 	if !strings.Contains(string(data), "SELECT pattern FROM dolt_ignore WHERE ignored") {
 		t.Fatalf("compact must query dolt_ignore to detect ignored committed tables:\n%s", string(data))
@@ -3606,11 +3674,9 @@ func TestCompactScriptStillQuarantinesDbHashDriftBeyondVerifiedTables(t *testing
 // so #5049's added-only proof can never admit it and the database hard-
 // quarantines, blocking compaction and GC indefinitely.
 //
-// The drop is by construction rather than evidence of loss: the rows stay in
-// the working set, which DOLT_GC keeps reachable. Admit it on preflight's own
-// positive identification and take the existing defer path. That converges --
-// the defer leaves the flatten HEAD in place, and that HEAD no longer carries
-// the table, so the next run sees an ordinary never-committed table.
+// The old history can go only after a separate schema-and-rows comparison
+// proves the table is still served by the working set. The regular table
+// verification still skips it, and the existing defer path schedules GC.
 func TestCompactScriptDefersDroppedDoltIgnoredTableDbHashDrift(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	out, err := fixture.run(t, "dropped_ignored_table_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
@@ -3633,8 +3699,11 @@ func TestCompactScriptDefersDroppedDoltIgnoredTableDbHashDrift(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("read fake dolt log: %v", readErr)
 	}
-	if strings.Contains(string(data), "DOLT_HASHOF_TABLE('wisps')") {
-		t.Fatalf("dolt_ignore'd committed table must not be hash-verified:\n%s", string(data))
+	log := string(data)
+	if strings.Contains(log, "SELECT DOLT_HASHOF_TABLE('wisps')") ||
+		strings.Count(log, "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 2 ||
+		!strings.Contains(log, "DOLT_BRANCH('-D', '__gc_compact_preflight_beads')") {
+		t.Fatalf("dropped ignored table must be compared in the working set before unpinning:\n%s", log)
 	}
 }
 
@@ -4292,7 +4361,7 @@ func TestCompactScriptRestoresHeadWhenFlattenCommitFails(t *testing.T) {
 		t.Fatalf("read dolt log: %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "DOLT_RESET('--hard', 'headcommit')") {
+	if !strings.Contains(log, "DOLT_RESET('--soft', 'headcommit')") {
 		t.Fatalf("flatten failure did not restore original HEAD:\n%s", log)
 	}
 	if strings.Contains(log, "DOLT_GC") {
@@ -4324,8 +4393,8 @@ func TestCompactScriptRefusesToRestoreOverExternalHeadAdvance(t *testing.T) {
 		t.Fatalf("read dolt log: %v", err)
 	}
 	log := string(logData)
-	if strings.Contains(log, "DOLT_RESET('--hard', 'headcommit')") {
-		t.Fatalf("flatten failure must not hard-reset over external writer HEAD:\n%s", log)
+	if strings.Contains(log, "DOLT_RESET('--soft', 'headcommit')") {
+		t.Fatalf("flatten failure must not reset over external writer HEAD:\n%s", log)
 	}
 	if strings.Contains(log, "DOLT_GC") {
 		t.Fatalf("flatten failure must not run full GC:\n%s", log)
