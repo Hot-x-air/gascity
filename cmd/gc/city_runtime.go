@@ -5355,6 +5355,34 @@ func (cr *CityRuntime) drainOrderDispatchers(ctx context.Context) {
 	cr.retiredOrderDispatchers = retained
 }
 
+// cancelUndrainedOrderDispatchers ends the orders that outlived the shutdown
+// drain and waits, bounded, for their processes to exit. Order execs run in
+// their own process groups under a context no city lifetime governs, and the
+// bead store is retired right after shutdown. An exec left running would
+// restart the managed Dolt server with its next gc or bd command, behind the
+// stop's back, and outlive the supervisor too (gc-hs57fv).
+func (cr *CityRuntime) cancelUndrainedOrderDispatchers() {
+	// After a drain, retiredOrderDispatchers holds exactly the undrained ones,
+	// the live dispatcher included.
+	var canceled []orderDispatcher
+	for _, od := range cr.retiredOrderDispatchers {
+		if c, ok := od.(interface{ cancel() }); ok {
+			c.cancel()
+			canceled = append(canceled, od)
+		}
+	}
+	if len(canceled) == 0 {
+		return
+	}
+	fmt.Fprintf(cr.stderr, "%s: canceling orders still running at shutdown\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+	// The exec runner's signal grace and pipe wait, plus the tracking write.
+	ctx, cancel := context.WithTimeout(context.Background(), shellExecSignalGrace+shellExecPostCancelWaitDelay+time.Second)
+	defer cancel()
+	for _, od := range canceled {
+		od.drain(ctx)
+	}
+}
+
 func orderShutdownDrainTimeout(total time.Duration) time.Duration {
 	if total <= 0 {
 		return 0
@@ -5458,6 +5486,7 @@ func (cr *CityRuntime) shutdown() {
 				drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
 				cr.drainOrderDispatchers(drainCtx)
 				drainCancel()
+				cr.cancelUndrainedOrderDispatchers()
 			}
 			ordersLane.passMu.Unlock()
 		} else {

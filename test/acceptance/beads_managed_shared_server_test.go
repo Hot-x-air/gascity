@@ -4,6 +4,7 @@ package acceptance_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -30,11 +31,15 @@ func TestBeadsManagedServerIgnoresUserLevelSharedServerGate(t *testing.T) {
 	}
 	rigDir := createGitRig(t)
 	t.Cleanup(func() {
-		helpers.RunGC(env, city.Dir, "stop", city.Dir)         //nolint:errcheck // best effort after failed setup
-		helpers.RunGC(env, "", "supervisor", "stop", "--wait") //nolint:errcheck // best effort after failed setup
+		// Best effort after a failed setup, so their errors only matter to a leak.
+		cityOut, cityErr := helpers.RunGC(env, city.Dir, "stop", city.Dir)
+		supOut, supErr := helpers.RunGC(env, "", "supervisor", "stop", "--wait")
 		for _, root := range []string{city.Dir, rigDir} {
 			if leaked := waitForNoDoltProcesses(t, root, 15*time.Second); len(leaked) > 0 {
-				t.Errorf("processes under %s outlived the test:\n%s", root, strings.Join(leaked, "\n"))
+				// The parent and start time name who started the server.
+				ps, psErr := exec.Command("ps", "-eo", "pid,ppid,pgid,lstart,args").CombinedOutput()
+				t.Errorf("processes under %s outlived the test:\n%s\ngc stop (err=%v):\n%s\nsupervisor stop (err=%v):\n%s\nprocesses (err=%v):\n%s",
+					root, strings.Join(leaked, "\n"), cityErr, cityOut, supErr, supOut, psErr, ps)
 			}
 		}
 	})

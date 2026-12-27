@@ -7593,6 +7593,52 @@ func TestCityRuntimeShutdownBlockedDispatchPersistsOutcomeBeforeGracefulStop(t *
 	}
 }
 
+// An order still running when the drain budget ends must be canceled and gone
+// before shutdown returns: the caller retires the bead store next, and a
+// surviving exec restarts the managed Dolt server with its next store read
+// (gc-hs57fv).
+func TestCityRuntimeShutdownCancelsOrderStillRunningAfterDrain(t *testing.T) {
+	execStarted := make(chan struct{})
+	execDone := make(chan struct{})
+	fakeExec := func(ctx context.Context, _, _ string, _ []string) ([]byte, error) {
+		close(execStarted)
+		<-ctx.Done()
+		close(execDone)
+		return nil, ctx.Err()
+	}
+	ad := buildOrderDispatcherFromListExec(
+		[]orders.Order{{Name: "slow", Trigger: "cooldown", Interval: "2m", Exec: "scripts/slow.sh"}},
+		beads.NewMemStore(), nil, fakeExec, nil,
+	)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+	t.Cleanup(ad.(*memoryOrderDispatcher).cancel)
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	awaitClose(t, execStarted, "order exec starting")
+
+	cfg := &config.City{}
+	cfg.Daemon.ShutdownTimeout = "100ms"
+	var stdout, stderr bytes.Buffer
+	cr := &CityRuntime{
+		cfg:       cfg,
+		sp:        runtime.NewFake(),
+		od:        ad,
+		rec:       events.Discard,
+		logPrefix: "gc start",
+		stdout:    &stdout,
+		stderr:    &stderr,
+	}
+
+	cr.shutdown()
+
+	select {
+	case <-execDone:
+	default:
+		t.Fatal("shutdown returned with the order exec still running")
+	}
+}
+
 func TestCityRuntimeShutdownPreservesFullGracefulBudgetWhenNoOrders(t *testing.T) {
 	cfg := &config.City{}
 	cfg.Daemon.ShutdownTimeout = "1s"
