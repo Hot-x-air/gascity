@@ -267,6 +267,20 @@ func skipUnlessProcNetTCPReadable(t *testing.T) {
 	}
 }
 
+// listenOwnPort listens on a port that no other listener holds on any address.
+// The listener probe matches a port on every address, so a port handed out for
+// 127.0.0.1 can also belong to another process on a second address, and that
+// lower pid then answers. A wildcard bind is never given such a port.
+func listenOwnPort(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener
+}
+
 // runRuntimeScriptShell sources runtime.sh in a fresh /bin/sh and then runs
 // body, returning the shell's exit code and combined output. binDir is
 // prepended to PATH so test shims win while the host tools the probe itself
@@ -316,11 +330,7 @@ func assertListenerPIDAnsweredFromProc(t *testing.T) {
 	t.Helper()
 	skipUnlessProcNetTCPReadable(t)
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
+	listener := listenOwnPort(t)
 	port := listener.Addr().(*net.TCPAddr).Port
 	want := strconv.Itoa(os.Getpid())
 
@@ -739,11 +749,7 @@ func TestRuntimeScriptPortResolutionWithoutListenerRow(t *testing.T) {
 func TestHealthScriptServerPIDComesFromProcNotLsof(t *testing.T) {
 	skipUnlessProcNetTCPReadable(t)
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
+	listener := listenOwnPort(t)
 	port := listener.Addr().(*net.TCPAddr).Port
 
 	root := repoRoot(t)
