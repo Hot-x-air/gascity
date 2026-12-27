@@ -964,9 +964,14 @@ func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryE
 	readCtx, abandonReads := context.WithCancel(context.Background())
 	defer abandonReads()
 	ops.AbandonReads = abandonReads
-	run := hookRigLegRunner(city.path, city.cfg, stores, func(command, dir string, env []string) (string, error) {
+	run, waitReads := hookReadAheadRunner(workQuery, stores, hookRigLegRunner(city.path, city.cfg, stores, func(command, dir string, env []string) (string, error) {
 		return shellWorkQueryWithEnvContext(readCtx, command, dir, env)
-	})
+	}))
+	// A claim answered from its own store leaves the other reads running.
+	defer func() {
+		abandonReads()
+		waitReads()
+	}()
 	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, run, emitFailure, stdout, stderr)
 }
 
@@ -991,10 +996,9 @@ func routedHookClaimOps(base hookClaimOps, opened *hookClaimClassRoute, err erro
 
 // claimHookWorkWithRunner is claimHookWork with the work-query runner and claim
 // ops injected for tests. It selects the best-ranked store reporting ready work
-// (see bestStoreWithWork), re-validates it for claim-time freshness and falls
-// back to a later store if it emptied since discovery (claimStoreWithFallback),
-// then attempts the claim against that store's captured rows, against that
-// store's dir/env.
+// (see bestStoreWithWork) and attempts the claim against that store's captured
+// rows, against that store's dir/env. It does not read the store a second time
+// first: the claim itself refuses a row another session took.
 //
 // When a selected store still reports ready work but every claimable row is lost
 // to another claimant before the mutation, the single-store claim drains without
@@ -1054,23 +1058,14 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	var left []beads.Bead
 	for len(remaining) > 0 {
 		var (
-			claimOutput          string
-			selected, claimStore hookStore
-			err                  error
+			claimOutput string
+			claimStore  hookStore
+			err         error
 		)
 		queryOps, legs := ops, remaining
 		queryStart := time.Now()
 		answered := ops.readBeforeDeadline(func() {
-			var discovered string
-			discovered, selected, err = selectStoreWithWorkRetrying(workQuery, legs, primary, run, &queryOps, noteStoreFailure)
-			if err != nil || isZeroHookStore(selected) {
-				return
-			}
-			// On a multi-leg city this re-reads the selected store before the
-			// mutation, and a primary-leg failure there is surfaced exactly
-			// like a discovery failure: it is the same read of the same store,
-			// moments later, so it gets the same classification.
-			claimOutput, claimStore, err = claimStoreWithFallback(workQuery, legs, selected, primary, discovered, run, noteStoreFailure)
+			claimOutput, claimStore, err = selectStoreWithWorkRetrying(workQuery, legs, primary, run, &queryOps, noteStoreFailure)
 		}, queryStderr.cutOff)
 		ops.timings.add(hookClaimTimeWorkQuery, queryStart)
 		if !answered {
@@ -1080,9 +1075,8 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 			report.failed(workQuery, err)
 			return reportClaimWorkQueryFailure(err, stderr)
 		}
-		if isZeroHookStore(selected) || isZeroHookStore(claimStore) {
-			// No remaining store has ready work, or the selected store
-			// emptied and no later store has any.
+		if isZeroHookStore(claimStore) {
+			// No remaining store has ready work.
 			break
 		}
 		storeOpts := claimOpts
@@ -1119,10 +1113,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 
 // reportClaimWorkQueryFailure reports a failed claim-path work query on stderr
 // and returns the exit code for it. Every claim read whose failure is surfaced
-// funnels through here: discovery, the claim-time re-validation on a multi-leg
-// city, and tryHookClaim's own read. So a timed-out or transport-class failure
-// on any of them carries the token and exit 2, scoped as
-// hookStoreUnavailableToken's doc states (the agent's own store only).
+// funnels through here: discovery and tryHookClaim's own read. So a timed-out
+// or transport-class failure on either of them carries the token and exit 2,
+// scoped as hookStoreUnavailableToken's doc states (the agent's own store only).
 //
 // This is the same store-unavailable classification the read path applies.
 // --claim is the form agents actually run in the dispatch loop, so without the
