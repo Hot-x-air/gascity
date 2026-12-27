@@ -88,15 +88,20 @@ func TestACPOrphanReapedAfterProviderRestart(t *testing.T) {
 	// exit. The shell dies on SIGTERM at once, so the call can return while
 	// fakeacp is still exiting; reparented, it then reads as an untracked root
 	// of the same session. Wait, bounded, for the group to empty.
-	deadline := time.Now().Add(testutil.ExecRaceTimeout)
+	// The process table offers no completion signal for a reparented process.
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.ExecRaceTimeout)
+	defer cancel()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		scanSnapshot(t, func() { found = findOnly(t, restarted, sessionID) }, pids...)
 		if len(found) == 0 {
-			break
+			return
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
 			t.Fatalf("after terminate found = %+v after %s, want the whole process group gone", found, testutil.ExecRaceTimeout)
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
 }
