@@ -415,8 +415,8 @@ func TestOrdersLaneFiresDueConditionOrderOutsideTheRotationBudget(t *testing.T) 
 
 // A reload that lands while a lane pass holds the dispatcher must not wait for
 // the pass (reload-reply latency must not scale with order count, #3206). The
-// new dispatcher is staged and installed by the next pass, carrying state from
-// the outgoing one.
+// new dispatcher is staged without waiting and drains the outgoing one before
+// the next pass dispatches.
 func TestOrdersLaneReloadDuringPassDoesNotBlock(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -461,6 +461,54 @@ func TestOrdersLaneReloadDuringPassDoesNotBlock(t *testing.T) {
 	}
 	if oldOD.drainCalls != 1 {
 		t.Fatalf("old dispatcher drain calls = %d, want 1 before replacement", oldOD.drainCalls)
+	}
+}
+
+type blockingOrderCreateStore struct {
+	beads.Store
+	firstCreate sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (s *blockingOrderCreateStore) Create(b beads.Bead) (beads.Bead, error) {
+	s.firstCreate.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.Store.Create(b)
+}
+
+func TestOrdersLaneInstallsReloadBetweenOrders(t *testing.T) {
+	oldOD, _, store := newConditionBudgetDispatcher(t, []orders.Order{
+		cooldownBudgetOrder("first"), cooldownBudgetOrder("removed"),
+	}, 0)
+	blocked := &blockingOrderCreateStore{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
+	oldOD.storeFn = func(execStoreTarget) (beads.Store, error) { return blocked, nil }
+	newOD := &recordingOrderDispatcher{}
+	cr := ordersLaneTestRuntime(t, oldOD, "1h", nil)
+
+	passDone := make(chan struct{})
+	go func() {
+		defer close(passDone)
+		cr.runOrdersLanePass(context.Background(), cr.cityPath, ordersLaneReasonCadence)
+	}()
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	t.Cleanup(func() {
+		release()
+		awaitClose(t, passDone, "the orders pass exiting")
+	})
+	awaitClose(t, blocked.entered, "the first order creating its tracking bead")
+	cr.stageOrderDispatcher(newOD, nil, "sig-reload", time.Now())
+	cr.tryInstallPendingOrderDispatcher(context.Background())
+	release()
+	awaitClose(t, passDone, "the orders pass exiting after reload")
+
+	if cr.od != orderDispatcher(newOD) {
+		t.Fatal("pass ended without installing the staged dispatcher")
+	}
+	if first, removed := runCountFor(t, store, "first"), runCountFor(t, store, "removed"); first != 1 || removed != 0 {
+		t.Fatalf("old dispatcher created %d first runs and %d removed runs, want 1 and 0", first, removed)
 	}
 }
 
