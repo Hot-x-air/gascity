@@ -1190,7 +1190,7 @@ func TestAgentPaneInputOpsFailClosed(t *testing.T) {
 		{"NudgeSession", func(tm *Tmux) error { return tm.NudgeSession("w", "hi") }},
 		// The startup nudge takes no prompt look, so nothing behind the
 		// lookup would stop keys going to the active pane.
-		{"startup nudge", func(tm *Tmux) error { return tm.nudgeStartupSession("w", "hi") }},
+		{"startup nudge", func(tm *Tmux) error { return tm.nudgeStartupSession(context.Background(), "w", "hi") }},
 		{"SendKeysDebounced", func(tm *Tmux) error { return tm.SendKeysDebounced("w", "hi", 0) }},
 		{"SendKeysReplace", func(tm *Tmux) error { return tm.SendKeysReplace("w", "hi", 0) }},
 		{"Respond", func(tm *Tmux) error { return tm.Respond("w", runtime.InteractionResponse{Action: "approve"}) }},

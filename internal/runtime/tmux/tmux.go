@@ -3545,10 +3545,10 @@ func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
 // nudgeStartupSession sends the initial startup prompt. Copilot startup
 // prompts use provider-safe paste chunks so its TUI keeps the text inline.
 //
-// A pi pane is first waited on until its TUI accepts a paste, see
-// waitForPasteReady.
-func (t *Tmux) nudgeStartupSession(session, message string) error {
-	if err := t.waitForPasteReady(session, startupPasteReadyTimeout); err != nil {
+// A pi pane is first waited on until it takes a submitted prompt, see
+// waitForPiSubmitReady. ctx bounds that wait.
+func (t *Tmux) nudgeStartupSession(ctx context.Context, session, message string) error {
+	if err := t.waitForPiSubmitReady(ctx, session, startupPiReadyTimeout); err != nil {
 		return err
 	}
 	return t.nudgeSession(
@@ -3565,39 +3565,76 @@ func (t *Tmux) nudgeStartupSession(session, message string) error {
 	)
 }
 
-// startupPasteReadyTimeout bounds waitForPasteReady. It comes on top of pi's
+// startupPiReadyTimeout bounds waitForPiSubmitReady. It comes on top of pi's
 // ready delay, inside the default 60s session startup timeout.
-const startupPasteReadyTimeout = 30 * time.Second
+const startupPiReadyTimeout = 45 * time.Second
 
-// waitForPasteReady waits until a pi pane has bracketed paste on. Pi's profile
-// has a fixed ready delay and no prompt glyph to look for, and its whole
-// startup prompt arrives as this one paste. Pi turns bracketed paste on once
-// its TUI reads the terminal. Before that, a slow start (a loaded host, many
-// extensions) leaves the pane in line mode, where every line of the prompt is
-// submitted as a message of its own (gc-v1q4). A pane that is still not ready
-// at the timeout is an error, so the start fails and is retried. A tmux that
-// does not know the flag prints nothing, and the wait is skipped.
-func (t *Tmux) waitForPasteReady(session string, timeout time.Duration) error {
+// piTitlePrefix starts the terminal title pi sets for itself. Pi sets it first
+// after its real submit handler and its extensions are in place.
+const piTitlePrefix = "\u03c0 - "
+
+// waitForPiSubmitReady waits until a pi pane takes a submitted prompt. Pi's
+// profile has a fixed ready delay and no prompt glyph to look for, and its whole
+// startup prompt arrives as one paste and Enter. Pasted before pi reads the
+// terminal, every prompt line is submitted as a message of its own. A little
+// later pi takes the paste but not yet the Enter, which only leaves the text in
+// the input box (gc-v1q4). Pi's title is set after both, so the wait is for the
+// title, and respawnAgent clears the title an earlier pi left behind. A pane
+// still not ready at the timeout, or when ctx ends, is an error, so the start
+// fails and is retried. A failed read is tried again until then.
+func (t *Tmux) waitForPiSubmitReady(ctx context.Context, session string, timeout time.Duration) error {
 	target, err := t.agentPaneTarget(session)
 	if err != nil {
 		return err
 	}
-	if sessionlog.ProviderFamily(t.providerEnv(target)) != "pi" {
-		return nil
-	}
 	deadline := time.Now().Add(timeout)
 	for {
-		flag, err := t.run("display-message", "-t", paneTarget(target), "-p", "#{bracket_paste_flag}")
-		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("waiting for session %q to take a prompt: %w", session, err)
+		}
+		ready, err := t.piSubmitReady(target)
+		if ready || errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
 			return err
 		}
-		if err == nil && strings.TrimSpace(flag) != "0" {
-			return nil
-		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("pane of session %q does not accept a paste after %s", session, timeout)
+			if err != nil {
+				return fmt.Errorf("session %q does not take a prompt after %s: %w", session, timeout, err)
+			}
+			return fmt.Errorf("session %q does not take a prompt after %s: pi has not set its title", session, timeout)
 		}
-		time.Sleep(IdlePollInterval)
+		if err := sleepWithContext(ctx, IdlePollInterval); err != nil {
+			return fmt.Errorf("waiting for session %q to take a prompt: %w", session, err)
+		}
+	}
+}
+
+// piSubmitReady is one look for waitForPiSubmitReady. A pane that does not run
+// pi needs no wait and reads ready; so does omp, which is of pi's family but
+// sets another title and does not take its prompt this way.
+func (t *Tmux) piSubmitReady(target string) (bool, error) {
+	out, err := t.run("show-environment", "-t", sessionTarget(target), "GC_PROVIDER")
+	if err != nil {
+		if strings.Contains(err.Error(), "unknown variable") {
+			return true, nil
+		}
+		return false, fmt.Errorf("reading the provider: %w", err)
+	}
+	_, provider, _ := strings.Cut(out, "=")
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if sessionlog.ProviderFamily(provider) != "pi" || strings.HasSuffix(provider, "omp") || strings.Contains(provider, "oh-my-pi") {
+		return true, nil
+	}
+	title, err := t.run("display-message", "-t", paneTarget(target), "-p", "#{pane_title}")
+	if err != nil {
+		return false, fmt.Errorf("reading the pane title: %w", err)
+	}
+	return strings.HasPrefix(title, piTitlePrefix), nil
+}
+
+// clearPaneTitle empties the title of session's agent pane, best-effort.
+func (t *Tmux) clearPaneTitle(session string) {
+	if target, err := t.agentPaneTarget(session); err == nil {
+		_, _ = t.run("select-pane", "-t", paneTarget(target), "-T", "")
 	}
 }
 
