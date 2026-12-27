@@ -2,7 +2,10 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"maps"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -577,68 +580,42 @@ func TestBestStoreWithWorkSkipsStoreWithOnlyUnreadyRows(t *testing.T) {
 	}
 }
 
-// TestClaimStoreWithFallbackFallsBackWhenSelectedStoreRerunsEmpty pins the
-// post-merge fix for the bundled gc hook --claim change: when the
-// discovery-selected store loses its claimable row before the claim, the claim
-// must re-select across the federated stores instead of draining as "no work"
-// while a later store still has ready routed work.
-func TestClaimStoreWithFallbackFallsBackWhenSelectedStoreRerunsEmpty(t *testing.T) {
-	stores := []hookStore{{dir: "city"}, {dir: "riga"}}
-	selected := stores[0]
-	var calls []string
-	run := func(_, dir string, _ []string) (string, error) {
-		calls = append(calls, dir)
-		switch len(calls) {
-		case 1: // claim-time re-validation of the selected store: now empty.
-			return `[]`, nil
-		case 2: // federated re-selection: own store still empty.
-			return `[]`, nil
-		case 3: // later store still has ready routed work.
-			return `[{"id":"va-3"}]`, nil
-		default:
-			t.Fatalf("unexpected call %d to %q", len(calls), dir)
-			return "", nil
+// TestHookReadAheadRunnerReadsTheStoresAtOnce pins gc-snsf.212.1: the first
+// read starts every store's read, so each read below only returns once the
+// other one has started. A second read of a store runs anew.
+func TestHookReadAheadRunnerReadsTheStoresAtOnce(t *testing.T) {
+	stores := []hookStore{
+		{dir: "city", env: []string{"GC_STORE=city"}},
+		{dir: "riga", env: []string{"GC_STORE=riga"}, command: "rig query"},
+	}
+	var mu sync.Mutex
+	calls := map[string]int{}
+	var both sync.WaitGroup
+	both.Add(len(stores))
+	run := func(command, dir string, _ []string) (string, error) {
+		mu.Lock()
+		calls[dir+": "+command]++
+		n := calls[dir+": "+command]
+		mu.Unlock()
+		if n == 1 {
+			both.Done()
+			both.Wait()
+		}
+		return fmt.Sprintf("%s %d", dir, n), nil
+	}
+
+	ahead, wait := hookReadAheadRunner("city query", stores, run)
+	for _, want := range []string{"city 1", "city 2"} {
+		if got, err := ahead("city query", stores[0].dir, stores[0].env); err != nil || got != want {
+			t.Fatalf("city read = (%q, %v), want %q", got, err, want)
 		}
 	}
-
-	out, gotStore, err := claimStoreWithFallback("q", stores, selected, stores[0], "", run)
-	if err != nil {
-		t.Fatalf("err: %v", err)
+	if got, err := ahead("rig query", stores[1].dir, stores[1].env); err != nil || got != "riga 1" {
+		t.Fatalf("rig read = (%q, %v), want the answer started with the city read", got, err)
 	}
-	if out != `[{"id":"va-3"}]` {
-		t.Fatalf("out = %q, want later-store work", out)
-	}
-	if gotStore.dir != "riga" {
-		t.Fatalf("store.dir = %q, want riga", gotStore.dir)
-	}
-	if len(calls) != 3 || calls[0] != "city" || calls[1] != "city" || calls[2] != "riga" {
-		t.Fatalf("calls = %v, want [city city riga]", calls)
-	}
-}
-
-// TestClaimStoreWithFallbackUsesSelectedStoreWhenStillReady covers the common
-// path: when the selected store still reports ready work at claim time, the
-// claim acts on that store's fresh output without a redundant federated rescan.
-func TestClaimStoreWithFallbackUsesSelectedStoreWhenStillReady(t *testing.T) {
-	stores := []hookStore{{dir: "city"}, {dir: "riga"}}
-	selected := stores[0]
-	var calls []string
-	run := func(_, dir string, _ []string) (string, error) {
-		calls = append(calls, dir)
-		return `[{"id":"va-1"}]`, nil
-	}
-
-	out, gotStore, err := claimStoreWithFallback("q", stores, selected, stores[0], "", run)
-	if err != nil {
-		t.Fatalf("err: %v", err)
-	}
-	if out != `[{"id":"va-1"}]` {
-		t.Fatalf("out = %q, want selected-store work", out)
-	}
-	if gotStore.dir != "city" {
-		t.Fatalf("store.dir = %q, want city", gotStore.dir)
-	}
-	if len(calls) != 1 || calls[0] != "city" {
-		t.Fatalf("calls = %v, want a single [city] re-validation", calls)
+	wait()
+	want := map[string]int{"city: city query": 2, "riga: rig query": 1}
+	if !maps.Equal(calls, want) {
+		t.Fatalf("reads = %v, want %v", calls, want)
 	}
 }

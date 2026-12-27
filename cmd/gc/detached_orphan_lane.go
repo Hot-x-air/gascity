@@ -62,9 +62,11 @@ package main
 // detached. One gap is known: the backstop's scan and a multi-candidate delta
 // re-read filter on the raw bd status, but a single-candidate delta re-read goes
 // through Live.Get, which folds a bd status into open, so that path sees the hold
-// label and not the status (ga-o4ij4km). Every restore is logged per bead with
-// the route, the stamped session it came from and the lane, so a wrong one can
-// be traced to its residue.
+// label and not the status (ga-o4ij4km). A bead at stage built
+// (beadmeta.StageBuilt) is left alone as well: its build is handed off, and a
+// sling that sends it back to a builder drops the stage. Every restore is
+// logged per bead with the route, the stamped session it came from and the
+// lane, so a wrong one can be traced to its residue.
 //
 // # Two things the pre-lane sweep could not reach, and now does
 //

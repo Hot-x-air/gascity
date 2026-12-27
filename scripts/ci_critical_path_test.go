@@ -803,6 +803,21 @@ func TestForkVerifyRunsOnlyInForks(t *testing.T) {
 	}
 }
 
+func TestForkVerifyStartsOnEveryPullRequest(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "fork-verify.yml")
+	var triggers map[string]yaml.Node
+	if err := wf.On.Decode(&triggers); err != nil {
+		t.Fatalf("decode fork-verify triggers: %v", err)
+	}
+	trigger, ok := triggers["pull_request"]
+	if !ok {
+		t.Fatal("fork-verify has no pull_request trigger, so a PR head on a branch outside the push filter gets no run")
+	}
+	if trigger.Tag != "!!null" {
+		t.Errorf("fork-verify pull_request trigger is configured (%s): a filter would leave some PR heads without a run", trigger.Tag)
+	}
+}
+
 func TestPackGateAddsOnlyParallelPackCoverage(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "ci.yml")
 	job, ok := wf.Jobs["pack-gate"]
