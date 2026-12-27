@@ -79,10 +79,11 @@ func (s beadsScopeSuspension) withoutCity() beadsScopeSuspension {
 // order's script. A script reads the rig list once, when it starts, so a run
 // already underway when a rig or the city is suspended still calls that store,
 // and a bd call restarts the proxy and Dolt the controller just stopped. Only
-// order runs are refused: a draining session still does its bookkeeping, and an
-// operator's own command is the operator's choice.
+// controller-dispatched runs are refused: a draining session still does its
+// bookkeeping, and an operator's own command (including gc order run) is the
+// operator's choice.
 func orderRunBdRefusal(cityPath string, cfg *config.City, scopeRoot string) (string, bool) {
-	if os.Getenv(orders.ExecOutcomeFileEnv) == "" || !suspendedBeadsScopes(cityPath, cfg).Suspended(scopeRoot) {
+	if !isDispatchedOrderOutcome(os.Getenv(orders.ExecOutcomeFileEnv)) || !suspendedBeadsScopes(cityPath, cfg).Suspended(scopeRoot) {
 		return "", false
 	}
 	if proxied, _ := suspendedScopePair(scopeRoot); !proxied {

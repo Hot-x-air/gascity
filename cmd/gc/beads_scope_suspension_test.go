@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/orders"
 )
 
@@ -187,6 +188,12 @@ func TestOrderRunBdRefusalLeavesASuspendedProxiedRigCold(t *testing.T) {
 	t.Cleanup(func() { suspendedScopePair = old })
 	suspendedScopePair = func(string) (bool, bool) { return proxied, false }
 
+	dispatched := testOrderOutcomeFile(t, true)
+	manual := testOrderOutcomeFile(t, false)
+	stale := testOrderOutcomeFile(t, true)
+	if err := stale.remove(); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name     string
 		orderRun string
@@ -194,10 +201,12 @@ func TestOrderRunBdRefusalLeavesASuspendedProxiedRigCold(t *testing.T) {
 		proxied  bool
 		want     bool
 	}{
-		{name: "order run, suspended rig", orderRun: "outcome", root: rig, proxied: true, want: true},
+		{name: "dispatched order, suspended rig", orderRun: dispatched.path, root: rig, proxied: true, want: true},
+		{name: "manual order with outcome file", orderRun: manual.path, root: rig, proxied: true},
+		{name: "session inheriting a finished dispatch's environment", orderRun: stale.path, root: rig, proxied: true},
 		{name: "session or operator", root: rig, proxied: true},
-		{name: "order run, running city", orderRun: "outcome", root: city, proxied: true},
-		{name: "order run, store with no proxy", orderRun: "outcome", root: rig},
+		{name: "dispatched order, running city", orderRun: dispatched.path, root: city, proxied: true},
+		{name: "dispatched order, store with no proxy", orderRun: dispatched.path, root: rig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(orders.ExecOutcomeFileEnv, tc.orderRun)
@@ -207,4 +216,49 @@ func TestOrderRunBdRefusalLeavesASuspendedProxiedRigCold(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOrderRunBdRefusalBeforeScopeProbe(t *testing.T) {
+	city, rig, _ := providerOwnedHealthFixture(t, "prefix = \"r1\"\nsuspended_on_start = true\n")
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(city, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(city)
+	t.Setenv("GC_RIG", "")
+	t.Setenv(orders.ExecOutcomeFileEnv, testOrderOutcomeFile(t, true).path)
+	oldPair, oldProbe := suspendedScopePair, bdBeadExists
+	t.Cleanup(func() { suspendedScopePair, bdBeadExists = oldPair, oldProbe })
+	suspendedScopePair = func(root string) (bool, bool) { return root == rig, false }
+	bdBeadExists = func(_ string, _ *config.City, target execStoreTarget, _ string) bool {
+		t.Fatalf("scope resolution probed store %s before refusing the command", target.ScopeRoot)
+		return false
+	}
+
+	// comment has no deterministic subject route, so this would probe r1
+	// before selecting it or falling back to the city.
+	_, err = resolveBdScopeTarget(cfg, city, "", []string{"comment", "r1-abc", "hello"}, false, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), rig+" is suspended; not running bd") {
+		t.Fatalf("scope resolution error = %v, want refusal for %s", err, rig)
+	}
+}
+
+func testOrderOutcomeFile(t *testing.T, dispatched bool) *orderOutcomeFile {
+	t.Helper()
+	var f *orderOutcomeFile
+	var err error
+	if dispatched {
+		f, err = newDispatchedOrderOutcomeFile()
+	} else {
+		f, err = newOrderOutcomeFile()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := f.remove(); err != nil {
+			t.Error(err)
+		}
+	})
+	return f
 }

@@ -536,7 +536,8 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	// Before any store work: the guards below read the scope through bd.
+	// Scope resolution also checks before its existence probes. Check the
+	// resolved target before the guards below read the scope through bd.
 	if msg, refused := orderRunBdRefusal(cityPath, cfg, target.ScopeRoot); refused {
 		fmt.Fprintf(stderr, "gc bd: %s\n", msg) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1231,6 +1232,11 @@ func resolveBdScopeTarget(cfg *config.City, cityPath, rigName string, args []str
 		return fallback, nil
 	}
 	for _, c := range candidates {
+		// A refused probe is not a negative lookup: falling through could
+		// send a write to the wrong store. Refuse without opening it.
+		if msg, refused := orderRunBdRefusal(cityPath, cfg, c.target.ScopeRoot); refused {
+			return execStoreTarget{}, errors.New(msg)
+		}
 		if bdBeadExists(cityPath, cfg, c.target, c.id) {
 			return c.target, nil
 		}

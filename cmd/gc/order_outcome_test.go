@@ -38,6 +38,9 @@ func runExecOrderWithOutcome(t *testing.T, declaration string, execErr error) (*
 				seenPath = value
 			}
 		}
+		if !isDispatchedOrderOutcome(seenPath) {
+			t.Errorf("controller exec outcome path %q does not mark a live dispatch", seenPath)
+		}
 		if seenPath != "" && declaration != "" {
 			if err := os.WriteFile(seenPath, []byte(declaration), 0o600); err != nil {
 				t.Errorf("writing outcome file: %v", err)
