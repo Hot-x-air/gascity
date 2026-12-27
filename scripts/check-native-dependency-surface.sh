@@ -88,7 +88,7 @@ eval "$counts"
 
 # Every beads module go.sum names, whoever publishes it. Exactly one is allowed:
 # upstream steveyegge/beads, or its go.mod replacement at the pinned version.
-beads_fork="github.com/Hot-x-air/beads v1.4.4"
+beads_fork="github.com/Hot-x-air/beads v1.4.5"
 beads_modules="$(awk 'NF >= 3 && $1 ~ /^github\.com\/[^\/]+\/beads(\/v[0-9]+)?$/ {
 	if ($1 == "github.com/steveyegge/beads") { print $1 } else { sub(/\/go\.mod$/, "", $2); print $1 " " $2 }
 }' go.sum | sort -u | paste -sd, -)"

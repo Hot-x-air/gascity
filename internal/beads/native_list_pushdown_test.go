@@ -1325,3 +1325,84 @@ func nativeLimitForTest(limit *int) string {
 	}
 	return fmt.Sprint(*limit)
 }
+
+// The session union's label leg asks for the untyped rows alone, so the backend
+// never reads the typed session rows a second time (gc-snsf.252). A backend
+// that cannot select them is asked for the wider set, and the answer is the same.
+func TestNativeDoltStoreListPushesUntyped(t *testing.T) {
+	typed := &issueops.IssueWithCounts{Issue: &beadslib.Issue{ID: "gc-typed", Title: "s", Status: beadslib.StatusOpen, IssueType: "session", Labels: []string{"gc:session"}}}
+	untyped := &issueops.IssueWithCounts{Issue: &beadslib.Issue{ID: "gc-untyped", Title: "s", Status: beadslib.StatusOpen, Labels: []string{"gc:session"}}}
+	query := ListQuery{Label: "gc:session", Untyped: true, TierMode: TierBoth, IncludeClosed: true, Sort: SortCreatedAsc, Limit: 1}
+	for _, tc := range []struct {
+		name     string
+		refuse   bool
+		wantSent []bool
+	}{
+		{"served", false, []bool{true}},
+		{"refused", true, []bool{true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []bool
+			storage := &nativeDoltReaderSpy{
+				list: func(_ context.Context, req issueops.ListRequest) (issueops.IssuePage, error) {
+					sent = append(sent, req.NoType)
+					if req.Limit == nil || *req.Limit != 0 {
+						t.Errorf("limit = %v, want an explicit 0: the wider set is cut in Go", req.Limit)
+					}
+					switch {
+					case !req.NoType:
+						return issueops.IssuePage{Items: []*issueops.IssueWithCounts{typed, untyped}}, nil
+					case tc.refuse:
+						return issueops.IssuePage{}, fmt.Errorf("Reader.List: %w", &beadslib.ErrUnsupported{Op: "Reader.List", Backend: "http"})
+					default:
+						return issueops.IssuePage{Items: []*issueops.IssueWithCounts{untyped}}, nil
+					}
+				},
+			}
+			got, err := newNativeDoltStoreForTest(storage).List(query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(got) != 1 || got[0].ID != "gc-untyped" {
+				t.Fatalf("List = %+v, want the untyped row alone", got)
+			}
+			if !slices.Equal(sent, tc.wantSent) {
+				t.Fatalf("NoType sent = %v, want %v", sent, tc.wantSent)
+			}
+		})
+	}
+}
+
+// A live read through the cache re-reads each cached row that matches the query
+// and is missing from the answer. The typed rows an untyped read leaves out do
+// not match it, so none of them is read again.
+func TestCachingStoreLiveUntypedReadRereadsNoTypedRow(t *testing.T) {
+	backing := &untypedGetCounter{Store: NewMemStore()}
+	for i := 0; i < 3; i++ {
+		if _, err := backing.Create(Bead{Title: "s", Type: "session", Labels: []string{"gc:session"}}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+	}
+	cache := NewCachingStoreForTest(backing, nil)
+	if err := cache.PrimeActive(); err != nil {
+		t.Fatalf("PrimeActive: %v", err)
+	}
+	backing.gets = 0
+	got, err := cache.List(ListQuery{Label: "gc:session", Untyped: true, Status: "open", TierMode: TierBoth, Live: true})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 0 || backing.gets != 0 {
+		t.Fatalf("List = %+v with %d single reads, want no row and no single read", got, backing.gets)
+	}
+}
+
+type untypedGetCounter struct {
+	Store
+	gets int
+}
+
+func (s *untypedGetCounter) Get(id string) (Bead, error) {
+	s.gets++
+	return s.Store.Get(id)
+}
