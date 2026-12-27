@@ -421,7 +421,7 @@ function deriveBeadsAttention(facts: BeadsAttentionFacts | undefined): readonly 
       }),
     );
   }
-  for (const decision of facts.decisions ?? []) {
+  for (const decision of [...(facts.decisions ?? [])].sort(compareDecisions)) {
     items.push(mayorDecisionAttention(decision));
   }
   const nowMs = facts.nowMs ?? Date.now();
@@ -487,6 +487,16 @@ function isMayorDecision(bead: Bead, decisionLabel: string): boolean {
 }
 
 /**
+ * Decision queue order: highest priority (P0) first, then oldest first. The
+ * API omits the default priority, so a missing one is P2.
+ */
+function compareDecisions(a: Bead, b: Bead): number {
+  return (
+    (a.priority ?? 2) - (b.priority ?? 2) || Date.parse(a.created_at) - Date.parse(b.created_at)
+  );
+}
+
+/**
  * Project one mayor-decision bead into its home-view attention identity
  * (spec §6). Mechanical: title + bead-linked-view href, with the decision
  * question as the summary when the mayor has written it. severity=attention
@@ -499,6 +509,7 @@ function mayorDecisionAttention(bead: Bead): AttentionItem {
   const decide = bead.metadata?.[DECISION_DECIDE_META_KEY];
   return domainAttention('beads', {
     id: `beads:${bead.id}:mayor-decision`,
+    queue: 'mayor-decision',
     title: bead.title,
     href: beadHref(bead.id),
     updatedAt: bead.updated_at ?? bead.created_at,

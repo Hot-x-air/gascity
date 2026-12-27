@@ -737,6 +737,37 @@ describe('createAttentionContributors', () => {
     ]);
   });
 
+  it('orders the decision queue by priority, then oldest first', () => {
+    const decision = (id: string, created: string, updated: string, priority?: number) =>
+      bead({
+        id,
+        title: id,
+        labels: [NEEDS_STEPHANIE_LABEL],
+        created_at: created,
+        updated_at: updated,
+        ...(priority === undefined ? {} : { priority }),
+      });
+    const model = composeAttention(
+      createAttentionContributors({
+        beads: {
+          decisionLabel: NEEDS_STEPHANIE_LABEL,
+          // API order is newest first. A missing priority is P2.
+          decisions: [
+            decision('p3', '2026-06-01T00:00:00Z', '2026-06-09T00:00:00Z', 3),
+            decision('p2-new', '2026-06-03T00:00:00Z', '2026-06-08T00:00:00Z'),
+            decision('p2-old', '2026-06-02T00:00:00Z', '2026-06-02T00:00:00Z'),
+            decision('p1', '2026-06-04T00:00:00Z', '2026-06-04T00:00:00Z', 1),
+          ],
+        },
+      }),
+    );
+    const expected = ['p1', 'p2-old', 'p2-new', 'p3'].map((id) => `beads:${id}:mayor-decision`);
+
+    // The /beads "Needs you" panel reads the domain list, Home the ranked list.
+    expect(model.byDomain.beads.items.map((item) => item.id)).toEqual(expected);
+    expect(model.items.map((item) => item.id)).toEqual(expected);
+  });
+
   it('renders a mayor-decision with no decision.decide metadata using the title alone', () => {
     const model = composeAttention(
       createAttentionContributors({
