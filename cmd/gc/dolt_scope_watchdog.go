@@ -61,6 +61,11 @@ const (
 	// time from tens of seconds to tens of milliseconds.
 	managedDoltScopeWatchdogIntervalEnv = "GC_DOLT_SCOPE_WATCHDOG_INTERVAL_MS"
 
+	// managedDoltScopeWatchdogStarterPIDEnv names the gc process that started
+	// the watchdog. The watchdog starts Dolt only while that process is still
+	// its parent.
+	managedDoltScopeWatchdogStarterPIDEnv = "GC_DOLT_SCOPE_WATCHDOG_STARTER_PID"
+
 	// managedDoltScopeWatchdogDefaultInterval is the production poll
 	// cadence. Scope deletion is rare and the response does not need to be
 	// fast — it needs to be reliable. A slow cadence keeps the watchdog's
@@ -129,6 +134,16 @@ func managedDoltScopeGone(configFile string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
+// managedDoltScopeWatchdogStarterGone reports whether the gc process that
+// started this watchdog has exited. A city stop cancels a running recover,
+// which kills that process, and then looks for a Dolt server to stop: one
+// launched after that look would outlive the stop. An unnamed starter is never
+// gone.
+func managedDoltScopeWatchdogStarterGone() bool {
+	pid, err := strconv.Atoi(os.Getenv(managedDoltScopeWatchdogStarterPIDEnv))
+	return err == nil && os.Getppid() != pid
+}
+
 // startManagedDoltSQLServerWithScopeWatchdog spawns the managed dolt
 // sql-server under the production scope watchdog. The watchdog process
 // (a gc re-exec) starts the server itself and reports the server PID on
@@ -153,7 +168,8 @@ func startManagedDoltSQLServerWithScopeWatchdogEnv(cityPath, configFile, logFile
 	cmd.Stderr = logFile
 	cmd.Stdin = nil
 	cmd.SysProcAttr = managedDoltSQLServerSysProcAttr()
-	cmd.Env = doltServerEnv(cityPath, parentEnv)
+	cmd.Env = append(removeEnvKey(doltServerEnv(cityPath, parentEnv), managedDoltScopeWatchdogStarterPIDEnv),
+		managedDoltScopeWatchdogStarterPIDEnv+"="+strconv.Itoa(os.Getpid()))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return managedDoltStartedProcess{}, fmt.Errorf("prepare dolt scope watchdog: %w", err)
@@ -229,7 +245,11 @@ func runManagedDoltScopeWatchdog(args []string, stdout, stderr *os.File) int {
 	// and a SIGTERM'd dolt winds down its own children; only the SIGKILL
 	// escalation of an unresponsive server could strand descendants.
 	processgroup.StartCommandInNewGroup(cmd)
-	cmd.Env = doltServerEnv(cityPath, os.Environ())
+	cmd.Env = removeEnvKey(doltServerEnv(cityPath, os.Environ()), managedDoltScopeWatchdogStarterPIDEnv)
+	if managedDoltScopeWatchdogStarterGone() {
+		fmt.Fprintln(logFile, "gc scope watchdog: the process that started it is gone; not starting dolt sql-server") //nolint:errcheck
+		return 1
+	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(stderr, "start dolt sql-server: %v\n", err) //nolint:errcheck
 		return 1
@@ -249,6 +269,16 @@ func runManagedDoltScopeWatchdog(args []string, stdout, stderr *os.File) int {
 	// fork when /proc ticks are available.
 	startPID := cmd.Process.Pid
 	startTicks, startIdentity := snapshotManagedDoltStartIdentity(startPID)
+	// The starter can die while Dolt is being launched. A starter still here
+	// now means the server existed before any stop that canceled it looked.
+	if managedDoltScopeWatchdogStarterGone() {
+		fmt.Fprintf(logFile, "gc scope watchdog: the process that started it is gone; terminating dolt sql-server pid %d\n", startPID) //nolint:errcheck
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		terminateErr := terminateManagedDoltScopeWatchdogChild(cityPath, startPID, startTicks, startIdentity)
+		finishManagedDoltScopeWatchdogTermination(done, terminateErr, logFile, startPID)
+		return 1
+	}
 	fmt.Fprintln(stdout, formatManagedDoltWatchdogStartLine(startPID, startTicks, startIdentity)) //nolint:errcheck
 
 	interval := managedDoltScopeWatchdogInterval()

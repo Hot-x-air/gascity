@@ -97,7 +97,9 @@ func cancelManagedDoltFlight(cityPath string) <-chan struct{} {
 // goroutine is live therefore retires a store the flight then restarts behind
 // the stop's back: the server outlives the city stop that was supposed to end
 // it. Waiting for the flight to end first makes the provider stop the last word
-// on that city's Dolt.
+// on that city's Dolt. A recover killed after it started the watchdog but
+// before the watchdog started Dolt leaves the stop nothing to find yet; the
+// watchdog refuses that start (managedDoltScopeWatchdogStarterGone).
 func awaitManagedDoltFlightBeforeShutdown(cityPath string, timeout time.Duration) bool {
 	done := cancelManagedDoltFlight(cityPath)
 	if done == nil {

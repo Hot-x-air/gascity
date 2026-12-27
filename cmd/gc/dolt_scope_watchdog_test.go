@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -190,7 +191,8 @@ func TestManagedDoltScopeWatchdogHelper(t *testing.T) {
 	if statePath == "" || configPath == "" || logPath == "" {
 		t.Fatal("missing helper paths")
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	stderrPath := cmp.Or(os.Getenv("GC_TEST_MANAGED_DOLT_HELPER_STDERR"), logPath)
+	logFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		t.Fatalf("open log file: %v", err)
 	}
@@ -212,6 +214,79 @@ func TestManagedDoltScopeWatchdogHelper(t *testing.T) {
 		if err := os.WriteFile(identityPath, []byte(identity), 0o644); err != nil {
 			t.Fatalf("write helper identity: %v", err)
 		}
+	}
+}
+
+// A city stop cancels a running recover, which kills the start helper. Here it
+// dies after it launched the watchdog and before the watchdog launched Dolt,
+// while the provider stop still has no server to find.
+func TestManagedDoltScopeWatchdogRefusesDoltAfterStarterIsKilled(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("finds the watchdog through /proc")
+	}
+	dir := t.TempDir()
+	fakeDoltDir := writeFakeDoltSQLServer(t)
+	configPath := filepath.Join(dir, "dolt-config.yaml")
+	logPath := filepath.Join(dir, "dolt.log")
+	if err := os.WriteFile(configPath, []byte("log_level: debug\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	// The watchdog opens its log before it starts Dolt, so a FIFO holds it
+	// between the two until the test reads.
+	if output, err := exec.Command("mkfifo", logPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v\n%s", err, output)
+	}
+
+	helper := exec.Command(os.Args[0], "-test.run=^TestManagedDoltScopeWatchdogHelper$")
+	helper.Env = sanitizedBaseEnv(
+		"GC_TEST_MANAGED_DOLT_HELPER=scope-watchdog",
+		"GC_TEST_MANAGED_DOLT_HELPER_STATE="+filepath.Join(dir, "state"),
+		"GC_TEST_MANAGED_DOLT_HELPER_CONFIG="+configPath,
+		"GC_TEST_MANAGED_DOLT_HELPER_LOG="+logPath,
+		"GC_TEST_MANAGED_DOLT_HELPER_STDERR="+filepath.Join(dir, "stderr.log"),
+		"GC_TEST_MANAGED_DOLT_HELPER_FAKE_DOLT_DIR="+fakeDoltDir,
+	)
+	if err := helper.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	t.Cleanup(func() { _ = helper.Process.Kill() })
+
+	watchdogArgs := "\x00" + managedDoltScopeWatchdogArg + "\x00" + configPath + "\x00" + logPath + "\x00"
+	watchdogPID := 0
+	for deadline := time.Now().Add(10 * time.Second); watchdogPID == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("helper started no scope watchdog")
+		}
+		cmdlines, err := filepath.Glob("/proc/[0-9]*/cmdline")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range cmdlines {
+			if data, err := os.ReadFile(path); err == nil && strings.Contains(string(data), watchdogArgs) {
+				watchdogPID, _ = strconv.Atoi(filepath.Base(filepath.Dir(path)))
+			}
+		}
+	}
+	t.Cleanup(func() { cleanupManagedDoltTestPID(t, watchdogPID) })
+	if err := helper.Process.Kill(); err != nil {
+		t.Fatalf("kill helper: %v", err)
+	}
+	_ = helper.Wait()
+
+	// Reading releases the watchdog. EOF means it and any server it started,
+	// which would hold the log open, are gone.
+	logged := make(chan string, 1)
+	go func() {
+		data, _ := os.ReadFile(logPath)
+		logged <- string(data)
+	}()
+	select {
+	case got := <-logged:
+		if !strings.Contains(got, "not starting dolt sql-server") {
+			t.Fatalf("watchdog did not refuse to start dolt; log:\n%s", got)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("dolt still holds the log: the watchdog started it after its starter was killed")
 	}
 }
 
