@@ -206,8 +206,13 @@ func contractSessionsFamily(t *testing.T, h *contractHarness) {
 	suspended, err := c.PostV0CityByCityNameSessionByIdSuspendWithResponse(ctx, city, sess.Id,
 		&genclient.PostV0CityByCityNameSessionByIdSuspendParams{XGCRequest: contractCSRF})
 	expectStatus(t, "suspend session", suspended, err, http.StatusOK)
-	if got := h.getSession(t, sess.Id); got.State != "suspended" {
-		t.Fatalf("state after suspend = %q", got.State)
+	// The reconciler can record a stopped runtime as asleep before the GET.
+	// The operator hold, not that advisory state, distinguishes suspend from
+	// a runtime that merely stopped.
+	got := h.getSession(t, sess.Id)
+	running := h.sp.IsRunning(sess.SessionName)
+	if (got.State != "suspended" && got.State != "asleep") || got.Reason == nil || *got.Reason != "user-hold" || got.Running || running {
+		t.Fatalf("after suspend: %+v (runtime running=%v), want suspended or asleep under a user hold with no live runtime", got, running)
 	}
 	woke, err := c.PostV0CityByCityNameSessionByIdWakeWithResponse(ctx, city, sess.Id,
 		&genclient.PostV0CityByCityNameSessionByIdWakeParams{XGCRequest: contractCSRF})
