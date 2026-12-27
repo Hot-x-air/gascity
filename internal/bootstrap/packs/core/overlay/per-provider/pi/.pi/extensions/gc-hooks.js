@@ -41,7 +41,16 @@ let pendingPrimeContext = "";
 // each wake repeats once is never blocked. The cap sits above the core
 // graph-worker prompt's own re-check, which runs `gc hook --claim --json` up to
 // four times in a row (graph-worker.md, Re-checking Before Drain).
+//
+// Only the model's own calls count. A call another tool made (a codemode
+// script) carries parentToolCallId and is left alone: a script that polls is
+// one call of the model, and a model repeating that script is still counted.
 const LOOP_GUARD_MAX = 5;
+// A claim that ends with drain reason "deadline" acknowledged nothing, and the
+// worker prompts ask for the same claim again, with no limit
+// (claim-protocol.template.md), so such a result clears the streak. The
+// backslashes allow for output a script passed on inside JSON.
+const CLAIM_DEADLINE = /reason\\*"\s*:\s*\\*"deadline/;
 let loopGuardLastSignature = "";
 let loopGuardStreak = 0;
 
@@ -82,6 +91,13 @@ function checkLoopGuard(toolName, input) {
       `input, narrow the query, use a different tool, or report the blocker ` +
       `and stop rather than repeating the same call.`,
   };
+}
+
+function noteToolResult(event) {
+  const claim = JSON.stringify(event.input ?? {}).includes("--claim");
+  if (claim && (event.content || []).some((part) => CLAIM_DEADLINE.test(part.text || ""))) {
+    resetLoopGuard();
+  }
 }
 
 function run(args, cwd, extraEnv = {}) {
@@ -250,7 +266,14 @@ module.exports = function gascityPiExtension(pi) {
   });
 
   pi.on("tool_call", (event) => {
+    if (event.parentToolCallId) {
+      return undefined;
+    }
     return checkLoopGuard(event.toolName, event.input);
+  });
+
+  pi.on("tool_result", (event) => {
+    noteToolResult(event);
   });
 
   pi.on("message_end", (_event, ctx) => {

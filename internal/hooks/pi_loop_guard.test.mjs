@@ -150,6 +150,66 @@ describe("pi gc-hooks loop guard", () => {
     assert.equal(claim(), undefined, "the first call of a new run must run");
   });
 
+  const hookHandlers = () => {
+    const handlers = {};
+    gascityPiExtension({
+      on(name, fn) {
+        handlers[name] = fn;
+      },
+    });
+    return handlers;
+  };
+
+  it("lets a claim run again for as long as it ends with drain reason deadline", () => {
+    const handlers = hookHandlers();
+    const input = { command: "gc hook --claim --drain-ack --json" };
+    const result = (text) =>
+      handlers.tool_result({ toolName: "bash", input, content: [{ type: "text", text }] });
+    for (let i = 1; i <= 3 * _loopGuard.max; i++) {
+      assert.equal(handlers.tool_call({ toolName: "bash", input }), undefined, `claim ${i}`);
+      result('{"action":"drain","reason":"deadline"}');
+    }
+    // Any other answer counts towards the streak again.
+    for (let i = 1; i < _loopGuard.max; i++) {
+      assert.equal(handlers.tool_call({ toolName: "bash", input }), undefined);
+      result('{"action":"drain","reason":"no_work"}');
+    }
+    assert.ok(handlers.tool_call({ toolName: "bash", input })?.block);
+  });
+
+  it("does not let another command's output clear the streak", () => {
+    const handlers = hookHandlers();
+    const input = { command: "cat claim.log" };
+    for (let i = 1; i < _loopGuard.max; i++) {
+      assert.equal(handlers.tool_call({ toolName: "bash", input }), undefined);
+      handlers.tool_result({
+        toolName: "bash",
+        input,
+        content: [{ type: "text", text: '{"reason":"deadline"}' }],
+      });
+    }
+    assert.ok(handlers.tool_call({ toolName: "bash", input })?.block);
+  });
+
+  it("does not count the calls a script makes: one script may poll", () => {
+    const handlers = hookHandlers();
+    const nested = { toolName: "bash", input: { command: "ps" }, parentToolCallId: "c1" };
+    for (let i = 1; i <= 3 * _loopGuard.max; i++) {
+      assert.equal(handlers.tool_call(nested), undefined, `nested call ${i}`);
+    }
+  });
+
+  it("blocks a model that repeats one script, whatever the script calls", () => {
+    const handlers = hookHandlers();
+    const script = { toolName: "codemode", input: { code: "await tools.bash({command:'ps'})" } };
+    let blocked;
+    for (let i = 1; i <= _loopGuard.max; i++) {
+      blocked = handlers.tool_call(script);
+      handlers.tool_call({ toolName: "bash", input: { command: "ps" }, parentToolCallId: `c${i}` });
+    }
+    assert.ok(blocked?.block, "the script's own calls must not reset the model's streak");
+  });
+
   it("handles non-serializable input without throwing", () => {
     const circular = {};
     circular.self = circular;
