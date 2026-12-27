@@ -468,7 +468,8 @@ func (s *Store) List(query beads.ListQuery) ([]beads.Bead, error) {
 		// SeekAfter (like CreatedBefore) is applied Go-side after the script
 		// returns, so a script-side limit would cut rows before the boundary
 		// filter runs and silently skip page rows.
-		if query.Limit > 0 && query.CreatedBefore.IsZero() && query.SeekAfter == nil {
+		// So is Untyped, which --type cannot say.
+		if query.Limit > 0 && query.CreatedBefore.IsZero() && query.SeekAfter == nil && !query.Untyped {
 			args = append(args, "--limit="+strconv.Itoa(query.Limit))
 		}
 		out, err = s.run(nil, args...)

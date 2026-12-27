@@ -486,6 +486,12 @@ func expectedIntervalForOrder(order orders.Order, cronCache map[string]time.Dura
 	}
 }
 
+// CronScheduleInterval returns the shortest gap between two firing minutes of a
+// five-field cron schedule.
+func CronScheduleInterval(schedule string) (time.Duration, error) {
+	return computeExpectedIntervalForCronSchedule(schedule)
+}
+
 func computeExpectedIntervalForCronSchedule(schedule string) (time.Duration, error) {
 	fields := strings.Fields(schedule)
 	if len(fields) != orders.CronFieldCount {
