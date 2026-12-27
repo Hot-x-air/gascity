@@ -871,12 +871,12 @@ calls = 1
 [[count]]
 path = "cmd/gc/dolt_scope_watchdog_test.go"
 resource = "fixed_sleep"
-calls = 6
+calls = 7
 
 [[count]]
 path = "cmd/gc/dolt_scope_watchdog_test.go"
 resource = "subprocess"
-calls = 5
+calls = 7
 
 [[count]]
 path = "cmd/gc/dolt_standalone_conflict_unix_test.go"
