@@ -128,7 +128,8 @@ route-restore lanes (the detached-orphan sweep and `gc.run_target` route
 recovery) leave a held bead's route empty. Once the hold lifts, the bead is
 recoverable again. They also leave a bead at metadata `stage=built` alone:
 its build is handed off and someone else delivers it. A `gc sling` that sends
-such a bead back to a builder drops the stage, so it is recoverable again.
+such a bead back to a builder drops the stage, so it is recoverable again (one
+with a graph workflow poured over it, once that workflow has ended).
 Of the labels, these lanes know only the two canonical values. A pack
 that parks with a label of its own should also set a bd status (`blocked` or
 `deferred`) or a canonical hold, or the controller will treat the bead as
