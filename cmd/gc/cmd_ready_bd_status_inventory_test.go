@@ -93,6 +93,7 @@ func TestReadyStatusLegsAreExhaustiveOnBdStore(t *testing.T) {
 	legs := []readywork.Leg{readyTestLeg("city", store)}
 
 	seen := map[string][]string{}
+	recorded := map[string]string{}
 	for _, status := range readywork.KnownStatuses() {
 		got, err := readywork.Read(legs, readywork.Query{
 			Status:         status,
@@ -103,6 +104,21 @@ func TestReadyStatusLegsAreExhaustiveOnBdStore(t *testing.T) {
 		}
 		for _, row := range got {
 			seen[row.ID] = append(seen[row.ID], status)
+			recorded[row.ID] = row.SourceStatus
+		}
+	}
+	// gc-snsf.327: the open leg lists every folded status as open, and the row
+	// says which one bd recorded; a row whose status is the recorded one says
+	// nothing.
+	for _, row := range rows {
+		want := ""
+		switch row.status {
+		case "open", "in_progress", "closed":
+		default:
+			want = row.status
+		}
+		if recorded[row.id] != want {
+			t.Errorf("bead %s (bd status %q) source_status = %q, want %q", row.id, row.status, recorded[row.id], want)
 		}
 	}
 	for _, row := range rows {

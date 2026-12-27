@@ -7,6 +7,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fanout"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
@@ -37,6 +38,10 @@ func buildAwakeInputFromReconciler(
 	)
 	return input
 }
+
+// pendingProbeLimit bounds the pending-interaction probes one pass runs at
+// once.
+const pendingProbeLimit = 4
 
 // buildAwakeInputFromReconcilerWithObservationErrors is the lifecycle form of
 // buildAwakeInputFromReconciler. It returns attachment uncertainty per session
@@ -81,6 +86,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 	for _, in := range sessionInfos {
 		infoBy[in.ID] = in
 	}
+	var live []string
 	for _, target := range wakeTargets {
 		info := infoBy[target.info.ID]
 		name := strings.TrimSpace(info.SessionNameMetadata)
@@ -101,15 +107,26 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 		}
 		// Only a live runtime can raise an interaction. Probing dead targets
 		// would let an outage turn asleep sessions into wake candidates.
-		if !target.alive {
-			continue
+		if target.alive {
+			live = append(live, name)
 		}
-		switch answer, err := pendingInteractionProbe(sp, name); answer {
+	}
+
+	// A probe captures the seat's pane, so the live seats are probed side by
+	// side: one after the other they held the pass for as long as all of them
+	// together (gc-fbsosm). The answers are folded in seat order.
+	answers := make([]pendingInteractionAnswer, len(live))
+	probeErrs := make([]error, len(live))
+	fanout.Bounded(len(live), pendingProbeLimit, func(i int) {
+		answers[i], probeErrs[i] = pendingInteractionProbe(sp, live[i])
+	})
+	for i, name := range live {
+		switch answers[i] {
 		case pendingInteractionYes:
 			input.PendingSessions[name] = true
 		case pendingInteractionUnknown:
 			input.PendingSessions[name] = true
-			observationErrors[name] = err
+			observationErrors[name] = probeErrs[i]
 		}
 	}
 

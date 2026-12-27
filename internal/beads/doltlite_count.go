@@ -147,7 +147,7 @@ func doltliteCountSupported(query ListQuery) bool {
 	if query.ParentID != "" {
 		return false
 	}
-	if !query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() {
+	if !query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || !query.UpdatedAfter.IsZero() {
 		return false
 	}
 	// The compound (created_at, id) seek boundary is resolved Go-side (to keep
@@ -182,6 +182,9 @@ func doltliteCountWhere(query ListQuery, tables doltliteTableSet) ([]string, []a
 	if query.Type != "" {
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
+	}
+	if query.Untyped {
+		where = append(where, "COALESCE(i.issue_type, '') = ''")
 	}
 	if query.Assignee != "" {
 		where = append(where, "i.assignee = ?")

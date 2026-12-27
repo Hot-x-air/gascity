@@ -1555,6 +1555,9 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 		where = append(where, residual("b.issue_type")+"=?")
 		args = append(args, q.Type)
 	}
+	if q.Untyped {
+		where = append(where, residual("b.issue_type")+"=''")
+	}
 	if q.Assignee != "" {
 		where = append(where, residual("b.assignee")+"=?")
 		args = append(args, q.Assignee)
@@ -1605,6 +1608,10 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 	if !q.UpdatedBefore.IsZero() {
 		where = append(where, "COALESCE(NULLIF(b.updated_at, 0), b.created_at) < ?")
 		args = append(args, q.UpdatedBefore.UnixNano())
+	}
+	if !q.UpdatedAfter.IsZero() {
+		where = append(where, "COALESCE(NULLIF(b.updated_at, 0), b.created_at) > ?")
+		args = append(args, q.UpdatedAfter.UnixNano())
 	}
 	if q.Label != "" {
 		where = append(where, "EXISTS (SELECT 1 FROM labels l WHERE l.bead_id=b.id AND l.label=?)")

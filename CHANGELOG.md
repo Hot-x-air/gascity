@@ -1511,6 +1511,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Slow orders passes no longer make a short-interval order wait a whole
+  rotation.** The dispatch budget (`orders.max_dispatches_per_tick`) handed out
+  its places in turns that ignored how late each order was. Cooldown, cron and
+  event orders now get them longest past due first: the time since the order
+  last ran, less its interval (an event order is ranked as if it had a
+  five-minute one).
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an
@@ -1601,6 +1608,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gc already stamped needs a one-time repair: restore its pre-adopt
   `.beads/config.yaml` (or drop the `gc.*` keys adopt appended), then adopt
   again.
+
+- **`gc ready` rows say which status a bd-backed store really recorded.** bd
+  stores blocked, deferred, hooked, pinned and custom statuses, and a
+  bd-backed read folds each into `open`, so `gc ready --status open` (and
+  `GET /v0/city/{cityName}/work/ready`) listed a blocked bead as plain open.
+  A row whose store folded it now carries `source_status` (for example
+  `blocked`); rows whose status is the recorded one omit it. Which beads each
+  `--status` leg lists is unchanged. (gc-snsf.327)
 
 - **`gc bd release-if-current` exits 1 for a bead its store does not hold.**
   It printed `skipped` with exit 0 whenever nothing was released, including

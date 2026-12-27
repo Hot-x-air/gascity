@@ -304,6 +304,49 @@ func TestReaperReportsUnreachableRigAndStillReapsTheCity(t *testing.T) {
 	}
 }
 
+func TestReaperSkipsASuspendedRigRefusalWithoutEscalating(t *testing.T) {
+	f := newScopeFixture(t, "")
+	// The rig list still names api: a run that listed the rigs before the
+	// suspend, or a list that has not caught up, still calls that store.
+	// gc refuses the call so bd does not restart the retired pair. That
+	// refusal is a skip, not a broken store.
+	f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+	f.env["FAKE_SUSPENDED_SCOPES"] = "rig:api"
+	f.env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	out := f.runReaper(t)
+
+	gcLog := f.read(t, f.gcLog)
+	if strings.Contains(gcLog, "ESCALATION") || strings.Contains(gcLog, "bead store unreachable") {
+		t.Fatalf("reaper treated a suspended-rig refusal as a broken store:\n%s\n%s", out, gcLog)
+	}
+	if !strings.Contains(gcLog, "scopes:1") {
+		t.Fatalf("reaper did not keep reaping the city after skipping the suspended rig:\n%s", gcLog)
+	}
+	outcome, ok := f.outcome(t)
+	if !ok || !outcome.hasScope("rig:api", "suspended") {
+		t.Fatalf("outcome = %+v (declared %v), want rig:api skipped as suspended", outcome, ok)
+	}
+}
+
+func TestJsonlExportSkipsASuspendedRigRefusalWithoutFailing(t *testing.T) {
+	f := newScopeFixture(t, "")
+	f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+	f.env["FAKE_SUSPENDED_SCOPES"] = "rig:api"
+	f.env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	archive := filepath.Join(f.cityDir, "archive")
+	jsonlScopeEnv(t, f, archive)
+	runScript(t, coreScriptPath("jsonl-export.sh"), f.env)
+
+	gcLog := f.read(t, f.gcLog)
+	if strings.Contains(gcLog, "unreachable") {
+		t.Fatalf("jsonl-export treated a suspended-rig refusal as a broken store:\n%s", gcLog)
+	}
+	outcome, ok := f.outcome(t)
+	if !ok || !outcome.hasScope("rig:api", "suspended") {
+		t.Fatalf("outcome = %+v (declared %v), want rig:api skipped as suspended", outcome, ok)
+	}
+}
+
 func TestReaperDeclaresSkippedWhenNoScopeIsReachable(t *testing.T) {
 	f := newScopeFixture(t, "")
 	f.env["FAKE_UNREACHABLE_SCOPES"] = "city"

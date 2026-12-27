@@ -1792,13 +1792,9 @@ func TestNudgeDrainInjectLaneOnlyWriteFailureIsReported(t *testing.T) {
 func TestNudgeDrainInjectLaneSurvivesAClaimFailure(t *testing.T) {
 	f := newHookLaneDrainFixture(t)
 	op := f.propose(t, "mail arrived")
-	path := nudgequeue.StatePath(f.cityDir)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("not json"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// A state.json the queue cannot read or repair (a directory); bad JSON is
+	// quarantined and no longer fails the claim.
+	makeNudgeQueueStateUnreadable(t, f.cityDir)
 	run := f.drain(t)
 	if !strings.Contains(run.stdout, "mail arrived") {
 		t.Fatalf("lane notice not delivered past a claim failure:\n%s\nstderr=%s", run.stdout, run.stderr)

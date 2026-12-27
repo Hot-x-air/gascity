@@ -22,7 +22,7 @@ func TestCompletionBackstopSweepsOnlyRigsThatMayHoldRoots(t *testing.T) {
 		eventProv:     events.NewFake(),
 		storageRoutes: f.routes,
 	}
-	_, fan := cs.completionReconcileInputs(reconcilePlane)
+	_, fan, _ := cs.completionReconcileInputs(reconcilePlane)
 	var sawRA, sawRB bool
 	for _, leg := range fan {
 		sawRA = sawRA || sameStorePtr(leg.Store, f.rigs["ra"])
@@ -46,7 +46,7 @@ func TestCompletionBackstopSweepsOnlyRigsThatMayHoldRoots(t *testing.T) {
 		beadStores:    map[string]beads.Store{"ra": single.rigs["ra"], "rb": single.rigs["rb"]},
 		eventProv:     events.NewFake(),
 	}
-	if _, fan := scs.completionReconcileInputs(reconcilePlane); len(fan) != 3 {
+	if _, fan, _ := scs.completionReconcileInputs(reconcilePlane); len(fan) != 3 {
 		t.Errorf("single-store backstop fans out to %d store(s), want 3 (city + both rigs)", len(fan))
 	}
 	if scs.RigGraphRelicFree("ra") {

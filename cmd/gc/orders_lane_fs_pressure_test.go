@@ -71,7 +71,7 @@ func TestFSPressureSkippedTickDoesNotWakeOrdersLane(t *testing.T) {
 	cr := ordersLaneTestRuntime(t, od, "1h", nil)
 	withFakePressureFile(t, []byte(samplePressureHigh), nil)
 	t.Setenv(fsPressureThresholdEnv, "")
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		t.Fatal("pressure-skipped tick reached its demand build")
 		return DesiredStateResult{}
 	}

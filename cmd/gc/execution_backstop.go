@@ -202,14 +202,14 @@ func nudgeStalledPoolExecution(
 	rec events.Recorder,
 	requestDrain func(sessionBead beads.Bead) error,
 	stdout io.Writer,
-) {
+) (counts backstopCounts) {
 	if sp == nil || cfg == nil || store == nil || snapshotPartial {
-		return // hot reconcile path: never panic on a half-built dependency
+		return counts // hot reconcile path: never panic on a half-built dependency
 	}
 	if beads.IsNilStore(store) {
-		return
+		return counts
 	}
-	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, executionClaimNudgeLabel, poolExecutionBackstop{
+	return runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, executionClaimNudgeLabel, poolExecutionBackstop{
 		cfg:          cfg,
 		sp:           sp,
 		now:          now,

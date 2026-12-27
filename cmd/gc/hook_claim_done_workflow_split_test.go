@@ -126,7 +126,7 @@ func (f doneWorkflowSplitFixture) baseOps(t *testing.T) hookClaimOps {
 			if verdict.State == workflowInputPurged {
 				return failPurgedWorkflow(ctx, f.work, verdict.RootID)
 			}
-			return skipDoneWorkflow(f.work, verdict.RootID)
+			return skipDoneWorkflow(ctx, f.work, verdict.RootID)
 		},
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 			return f.work.Get(beadID)
@@ -151,7 +151,7 @@ func (f doneWorkflowSplitFixture) retire(t *testing.T, ops hookClaimOps, candida
 		IdentityCandidates: []string{"worker-1"},
 		RouteTargets:       []string{"worker"},
 	}
-	kept := retireDoneWorkflowCandidates([]beads.Bead{candidate}, opts, ops, "/work", &stderr)
+	kept := scanAndRetire([]beads.Bead{candidate}, opts, ops, &stderr)
 	return kept, stderr.String()
 }
 
@@ -179,6 +179,34 @@ func (f doneWorkflowSplitFixture) assertOpen(t *testing.T, ids ...string) {
 			t.Errorf("%s in the binding was closed (outcome=%q); its input work is not done", id, got.Metadata[beadmeta.OutcomeMetadataKey])
 		}
 	}
+}
+
+// cancelOnListBinding ends the retirement's context as the binding lists the
+// steps, as a budget that runs out on a slow graph store does.
+type cancelOnListBinding struct {
+	beads.Store
+	cancel context.CancelFunc
+}
+
+func (s cancelOnListBinding) List(query beads.ListQuery) ([]beads.Bead, error) {
+	s.cancel()
+	return s.Store.List(query)
+}
+
+// The binding takes no context, so its retirement must check the budget before
+// it closes anything.
+func TestClassRoutedHookStartsNoCloseOnASpentRetirementBudget(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.route.class = cancelOnListBinding{Store: f.binding, cancel: cancel}
+	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+	err := ops.RetireWorkflow(ctx, "/work", nil, workflowInputVerdict{RootID: f.root.ID, State: workflowInputComplete})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RetireWorkflow = %v, want context.Canceled", err)
+	}
+	f.assertOpen(t, f.root.ID, f.step.ID)
 }
 
 // A step of a binding-resident workflow whose input work is terminal is

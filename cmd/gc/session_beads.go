@@ -3710,8 +3710,9 @@ func reapRuntimesBoundToClosedBeads(
 
 // reapRuntimesBoundToClosedBeadsWith is reapRuntimesBoundToClosedBeads that,
 // with ownerless (the controller's sightings and owner lookup) set, also
-// reaps a dead runtime whose owner no session store holds at all
-// (reapOwnerlessRuntime, CONTRACT v5.10j).
+// reaps a runtime whose owner no session store holds at all, when it is dead
+// or meets the acknowledged-drain exception (reapOwnerlessRuntime, CONTRACT
+// v5.10j).
 func reapRuntimesBoundToClosedBeadsWith(
 	store beads.Store,
 	sessionBeads *sessionBeadSnapshot,
@@ -3801,8 +3802,9 @@ func reapRuntimesBoundToClosedBeadsWith(
 		bead, err := beads.HandlesFor(store).Live.Get(liveID)
 		if errors.Is(err, beads.ErrNotFound) && ownerless != nil {
 			// No row at all: no closed owner to reap it, and no row's arm
-			// sees it. Only a dead runtime of this city, confirmed across
-			// sightings, is reaped (CONTRACT v5.10j).
+			// sees it. Only a runtime of this city that is dead, or acknowledged
+			// its drain while a named replacement row waits, is reaped, once
+			// confirmed across sightings (CONTRACT v5.10j).
 			var nameOwnerID string
 			if owner, ok := sessionBeads.FindInfoBySessionName(name); ok {
 				nameOwnerID = owner.ID

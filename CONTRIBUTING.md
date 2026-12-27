@@ -70,9 +70,11 @@ The fallback is announced before it runs, naming the reason, what CI still
 enforces and the knob that forces Bazel, because that run is not what CI
 gates on: nogo, formatting, generated-artifact and policy targets, and
 Bazel's hermetic view of the docs inputs, are CI-only until you can run
-Bazel. Two knobs choose the engine, `GC_PREPUSH_SUITE=auto|rbe|cache|go` and
-`GC_PRECOMMIT_DOCS=auto|bazel|go`; neither has a value that skips the check,
-and an explicit value is never replaced. See TESTING.md for the platform
+Bazel. Two knobs choose the engine, `GC_PREPUSH_SUITE=auto|rbe|cache|go|ci`
+and `GC_PRECOMMIT_DOCS=auto|bazel|go`; an explicit value is never replaced.
+Only `GC_PREPUSH_SUITE=ci` runs no suite on your host: like
+`GC_PRECOMMIT_LINT=ci`, it is for a check that cannot run there, and the merge
+then waits for CI. See TESTING.md for the platform
 requirements. Do not reach for a blanket `git commit
 --no-verify`, which skips the gates that do run on your host.
 

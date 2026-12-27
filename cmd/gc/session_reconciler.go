@@ -693,6 +693,10 @@ func drainAckAsyncStopKey(sessionID, name string) string {
 	return "name:" + strings.TrimSpace(name)
 }
 
+// drainAckEscalationKeyPrefix sets a forceful stop's key apart from the
+// ordinary stop's of the same session.
+const drainAckEscalationKeyPrefix = "escalate:"
+
 // drainAckAsyncStopPokeController is a mutable test seam over enqueueController
 // for the async drain-ack stop path (see queueDrainAckAsyncStop).
 var drainAckAsyncStopPokeController = enqueueController
@@ -796,7 +800,8 @@ func queueDrainAckAsyncStop(cityPath string, store beads.Store, sp runtime.Provi
 		// The runtime session is now confirmed dead (or the confirm-dead
 		// deadline passed and we proceed best-effort), but its pool session
 		// bead stays open (occupying the pool slot) until
-		// finalizeDrainAckStopPendingSessions closes it on a subsequent tick.
+		// finalizeDrainAckStopPendingSessions closes it: in the running tick
+		// (tickHonorDrainAcks), or in the next one.
 		// Poke the controller so finalize + pool respawn runs on the next
 		// event-driven tick instead of waiting up to a full patrol interval
 		// (ga-ryhnhd). Mirrors the drain-ack CLI poke.
@@ -2369,6 +2374,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		return batch
 	}
+	// One read per backend answers "no drain ack" and "no restart request" for
+	// the seats of this loop (drainFlags).
+	flags := &drainFlags{sp: sp}
 	phaseStart = time.Now()
 	for i := range orderedRows {
 		if ctx != nil && ctx.Err() != nil {
@@ -3434,7 +3442,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// the session falls through to orphan handling and can block the next
 		// worker wave until the stale awake bead ages out.
 		if dops != nil {
-			if acked, _ := dops.isDrainAcked(name); acked {
+			// A dead seat is always read live: an ack it wrote before it
+			// exited, after the snapshot, must not read as a crash.
+			var acked bool
+			if alive {
+				acked, _ = flags.isDrainAcked(dops, name)
+			} else {
+				acked, _ = dops.isDrainAcked(name)
+			}
+			if acked {
 				if !alive && staleOrLegacyDrainAckBeforeStartInfo(infoByID[id], sp, name) {
 					_ = clearReconcilerDrainAckMetadata(sp, name)
 				} else {
@@ -3869,7 +3885,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			runtimeRunning := running || alive
 			tmuxRequested := false
 			if runtimeRunning && dops != nil {
-				tmuxRequested, _ = dops.isRestartRequested(name)
+				tmuxRequested, _ = flags.isRestartRequested(dops, name)
 			}
 			beadRequested := infoByID[id].RestartRequested == "true"
 			if tmuxRequested || beadRequested {
@@ -4856,8 +4872,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		decision := awakeDecisions[name]
 		// Only a live runtime can raise an interaction, so a dead target never
-		// skips config suppression on a probe that could not answer.
-		if decision.ShouldWake && (!target.alive || !pendingInteractionReady(sp, name)) && info.PinAwake != "true" {
+		// skips config suppression on a probe that could not answer. A live
+		// one was probed for the awake input just above (an unknown answer
+		// was deferred before this), so it is not captured a second time.
+		if decision.ShouldWake && (!target.alive || !awakeInput.PendingSessions[strings.TrimSpace(name)]) && info.PinAwake != "true" {
 			configSuppressed, observationErr := configWakeSuppressedInfoWithError(info, policy, sp, clk)
 			if observationErr != nil {
 				runtimeObservationErrors[name] = observationErr

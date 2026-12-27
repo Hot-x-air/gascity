@@ -422,6 +422,29 @@ func TestListQueryUpdatedBeforeMatchesReferenceTimestampBoundaries(t *testing.T)
 	}
 }
 
+func TestListQueryMatchesUpdatedAfter(t *testing.T) {
+	cutoff := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	query := ListQuery{UpdatedAfter: cutoff}
+	if !query.HasFilter() {
+		t.Fatal("UpdatedAfter alone must count as a filter")
+	}
+	for _, tt := range []struct {
+		name string
+		bead Bead
+		want bool
+	}{
+		{"updated after", Bead{ID: "a", Status: "open", CreatedAt: cutoff.Add(-time.Hour), UpdatedAt: cutoff.Add(time.Second)}, true},
+		{"updated at the cutoff", Bead{ID: "b", Status: "open", CreatedAt: cutoff.Add(-time.Hour), UpdatedAt: cutoff}, false},
+		{"zero updated falls back to created", Bead{ID: "c", Status: "open", CreatedAt: cutoff.Add(time.Second)}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := query.Matches(tt.bead); got != tt.want {
+				t.Fatalf("Matches() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestListQueryMatchesIgnoresUpdatedAtWhenUpdatedBeforeZero(t *testing.T) {
 	bead := Bead{
 		ID:        "future-update",

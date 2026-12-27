@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -3160,6 +3161,7 @@ func TestRestampWorkBeadRoutingClearsStaleRoutedTo(t *testing.T) {
 			},
 		},
 		{name: "run target without a route", metadata: map[string]string{beadmeta.RunTargetMetadataKey: "myrig/polecat"}},
+		{name: "built bead is being built again", metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3187,6 +3189,9 @@ func TestRestampWorkBeadRoutingClearsStaleRoutedTo(t *testing.T) {
 			}
 			if got := after.Metadata[beadmeta.RunTargetMetadataKey]; got != "" {
 				t.Fatalf("gc.run_target = %q after graph.v2 wrap, want cleared (route recovery re-stamps gc.routed_to from it)", got)
+			}
+			if got := after.Metadata[beadmeta.StageMetadataKey]; got != "" {
+				t.Fatalf("stage = %q after graph.v2 wrap, want cleared (route recovery skips a built bead)", got)
 			}
 		})
 	}
@@ -3266,6 +3271,7 @@ func TestSlingAttachGraphFormulaReportsRestampWriteFailure(t *testing.T) {
 // as the takeover, so it never re-routes the bead. A plain sling hands the bead
 // back to the pool, as a single bead or as a batch child, so it drops the key.
 // A workflow member keeps it: its execution route is its workflow's routing.
+// The same sling drops stage=built, which route recovery reads as finished.
 func TestPlainSlingClearsGraphTakeoverRoute(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 	tests := []struct {
@@ -3276,6 +3282,8 @@ func TestPlainSlingClearsGraphTakeoverRoute(t *testing.T) {
 	}{
 		{name: "taken over", metadata: map[string]string{beadmeta.ExecutionRoutedToMetadataKey: "mayor"}},
 		{name: "taken over batch child", metadata: map[string]string{beadmeta.ExecutionRoutedToMetadataKey: "mayor"}, batch: true},
+		{name: "built", metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt}},
+		{name: "built batch child", metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt}, batch: true},
 		{
 			name: "workflow member",
 			metadata: map[string]string{
@@ -3332,6 +3340,9 @@ func TestPlainSlingClearsGraphTakeoverRoute(t *testing.T) {
 			}
 			if got := after.Metadata[beadmeta.ExecutionRoutedToMetadataKey]; got != tt.wantExec {
 				t.Fatalf("gc.execution_routed_to = %q after the plain sling, want %q", got, tt.wantExec)
+			}
+			if got := after.Metadata[beadmeta.StageMetadataKey]; got != "" {
+				t.Fatalf("stage = %q after the plain sling, want cleared", got)
 			}
 		})
 	}
@@ -3414,6 +3425,7 @@ func TestSourceWorkflowLaunchRollbackRestoresSourceRouting(t *testing.T) {
 		Metadata: map[string]string{
 			beadmeta.RoutedToMetadataKey:  "polecat",
 			beadmeta.RunTargetMetadataKey: "polecat",
+			beadmeta.StageMetadataKey:     beadmeta.StageBuilt,
 		},
 	})
 	if err != nil {
@@ -3449,6 +3461,7 @@ func TestSourceWorkflowLaunchRollbackRestoresSourceRouting(t *testing.T) {
 		beadmeta.RoutedToMetadataKey:          "polecat",
 		beadmeta.RunTargetMetadataKey:         "polecat",
 		beadmeta.ExecutionRoutedToMetadataKey: "",
+		beadmeta.StageMetadataKey:             beadmeta.StageBuilt,
 		"workflow_id":                         "",
 	} {
 		if got := after.Metadata[key]; got != want {
@@ -3484,6 +3497,46 @@ func TestSlingAttachGraphFormulaEmitsCurrentExecutionFacts(t *testing.T) {
 	}
 }
 
+// noRootListStore fails the listing by gc.root_bead_id, which has no index.
+type noRootListStore struct{ beads.Store }
+
+func (s noRootListStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if _, byRoot := filters[beadmeta.RootBeadIDMetadataKey]; byRoot {
+		return nil, errors.New("listed by root")
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// TestInstantiateGraphFormulaDefinesStepsFromTheCreatedIDs pins gc-ib08fr: a
+// launch hands the beads it created to the projection, which then needs no
+// listing by root.
+func TestInstantiateGraphFormulaDefinesStepsFromTheCreatedIDs(t *testing.T) {
+	formulaDir := t.TempDir()
+	writeGraphV2ConvoyFormula(t, formulaDir)
+	deps := testDeps(graphV2SlingTestConfig(t, formulaDir), runtime.NewFake(), newFakeRunner().run)
+	deps = withStore(deps, noRootListStore{beads.NewMemStore()})
+	recorder := events.NewFake()
+	deps.Events = recorder
+	convoy, err := deps.Store.Create(beads.Bead{Title: "input", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := InstantiateSlingFormula(context.Background(), "graph-work", []string{formulaDir}, molecule.Options{Vars: map[string]string{"convoy_id": convoy.ID}}, "", "", "", config.Agent{Name: "worker"}, deps); err != nil {
+		t.Fatalf("InstantiateSlingFormula: %v", err)
+	}
+
+	defined := 0
+	for _, event := range recorder.Events {
+		if event.Type == events.ExecutionStepDefined {
+			defined++
+		}
+	}
+	if defined != 2 {
+		t.Fatalf("step definitions = %d in %#v, want 2", defined, recorder.Events)
+	}
+}
+
 func TestInstantiateGraphFormulaPreservesMaterializationWhenProjectionFails(t *testing.T) {
 	formulaDir := t.TempDir()
 	writeGraphV2ConvoyFormula(t, formulaDir)
@@ -3500,7 +3553,7 @@ func TestInstantiateGraphFormulaPreservesMaterializationWhenProjectionFails(t *t
 	}
 	var traces []string
 	deps.Tracer = func(format string, args ...any) { traces = append(traces, fmt.Sprintf(format, args...)) }
-	emitCurrentExecutionFacts(deps, beadstest.Graph(&getErrStore{Store: store, err: fmt.Errorf("projection store unavailable")}), result.RootID, "worker", "graph-work")
+	emitCurrentExecutionFacts(deps, beadstest.Graph(&getErrStore{Store: store, err: fmt.Errorf("projection store unavailable")}), result, "worker", "graph-work")
 	if !slices.ContainsFunc(traces, func(trace string) bool { return strings.Contains(trace, "execution snapshot projection failed") }) {
 		t.Fatalf("traces = %#v, want projection failure", traces)
 	}
@@ -3565,6 +3618,42 @@ func TestSlingAttachGraphFormulaSecondBareBeadTargetLaunchBlocksAsDuplicate(t *t
 	}
 	if live := liveGraphV2Roots(t, deps.Store); len(live) != 1 {
 		t.Fatalf("live graph roots = %d, want exactly 1 (no duplicate launched); roots=%+v", len(live), live)
+	}
+}
+
+// A convoy the caller passes in is not fresh: it is still searched, so a second
+// sling of it returns the workflow it has (gc-37lb3u).
+func TestSlingAttachGraphFormulaSameCallerConvoyReusesItsRoot(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	source, err := deps.Store.Create(beads.Bead{Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convoy, err := graphv2.CreateSingleItemInputConvoy(beadstest.Work(deps.Store), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+	first, err := s.AttachFormula(context.Background(), "graph-work", convoy.ID, a, FormulaOpts{})
+	if err != nil {
+		t.Fatalf("first AttachFormula: %v", err)
+	}
+	if first.WorkflowID == "" {
+		t.Fatal("first launch: WorkflowID empty, want a live workflow root")
+	}
+	second, err := s.AttachFormula(context.Background(), "graph-work", convoy.ID, a, FormulaOpts{})
+	if err != nil {
+		t.Fatalf("second AttachFormula: %v", err)
+	}
+	if second.WorkflowID != first.WorkflowID {
+		t.Fatalf("second WorkflowID = %q, want the first, %q", second.WorkflowID, first.WorkflowID)
+	}
+	if live := liveGraphV2Roots(t, deps.Store); len(live) != 1 {
+		t.Fatalf("live graph roots = %d, want exactly 1; roots=%+v", len(live), live)
 	}
 }
 
@@ -4003,6 +4092,48 @@ func TestSlingAttachGraphFormulaConvoyFirstNoExistingRootProceeds(t *testing.T) 
 	}
 }
 
+// metadataKeyRecorder records the metadata keys a store is searched by.
+type metadataKeyRecorder struct {
+	beads.Store
+	keys []string
+}
+
+func (r *metadataKeyRecorder) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	for key := range filters {
+		r.keys = append(r.keys, key)
+	}
+	return r.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// A convoy this launch has just created can have no workflow, and each search
+// by its id or root key reads every bead (gc-37lb3u).
+func TestSlingAttachGraphFormulaSkipsLookupsForItsFreshConvoy(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	source, err := deps.Store.Create(beads.Bead{ID: "BL-42", Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &metadataKeyRecorder{Store: deps.GraphStore.Store}
+	deps.GraphStore = beads.GraphStore{Store: recorder}
+
+	s, err := New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.AttachFormula(context.Background(), "graph-work", source.ID, config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}, FormulaOpts{})
+	if err != nil {
+		t.Fatalf("AttachFormula: %v", err)
+	}
+	if result.WorkflowID == "" {
+		t.Fatal("WorkflowID = empty, want a live workflow root")
+	}
+	for _, key := range recorder.keys {
+		if key == beadmeta.InputConvoyIDMetadataKey || key == beadmeta.Graphv2RootKeyMetadataKey {
+			t.Errorf("searched the graph store by %s for a convoy this launch created", key)
+		}
+	}
+}
+
 // TestSlingAttachGraphFormulaForceRelaunchesDespiteLiveConvoyTrackedRoot
 // pins the --force escape hatch on the convoy-first path. The CLI advertises
 // --force as the override for exactly this ConflictError, so the guard added
@@ -4154,7 +4285,7 @@ func TestSlingAttachGraphFormulaMultiItemConvoyRootDoesNotBlockMemberLaunch(t *t
 	}
 	blocking := trackedGraphV2Root(t, deps.Store, convoy.ID, "graph-work", "open")
 
-	roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, member.ID, "graph-work")
+	roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, member.ID, "graph-work", "")
 	if err != nil {
 		t.Fatalf("liveConvoyTrackedWorkflowRoots: %v", err)
 	}
@@ -4213,7 +4344,7 @@ func TestLiveConvoyTrackedWorkflowRootsSkipsTerminalRoots(t *testing.T) {
 			}
 			trackedGraphV2Root(t, deps.Store, convoy.ID, "graph-work", tc.status)
 
-			roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, source.ID, "graph-work")
+			roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, source.ID, "graph-work", "")
 			if err != nil {
 				t.Fatalf("liveConvoyTrackedWorkflowRoots: %v", err)
 			}

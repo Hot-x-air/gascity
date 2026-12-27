@@ -65,6 +65,14 @@ type ReadyBead struct {
 	// needs nothing: the store's own Ready already applied readiness, so a row it
 	// returned is by construction unblocked.
 	BlockedBy []ReadyBeadBlocker `json:"blocked_by,omitempty"`
+	// SourceStatus is the status the owning store recorded, set only when it is
+	// not the status above: a bd-backed store folds bd's blocked, deferred,
+	// hooked, pinned and custom statuses into Gas City's "open" on every row
+	// (beads.mapBdStatus), and `--status open` lists them all by design, so
+	// without this a blocked bead reads as plain open (gc-snsf.327). Absent
+	// means the row's status is the recorded one. Appended after blocked_by:
+	// the JSON order is a published contract.
+	SourceStatus string `json:"source_status,omitempty"`
 }
 
 // ReadyBeadDep is the wire shape of one dependency edge, for the same reason
@@ -131,7 +139,17 @@ func ToReadyBead(b beads.Bead) ReadyBead {
 		DeferUntil:   b.DeferUntil,
 		IsBlocked:    b.IsBlocked,
 		CloseReason:  b.CloseReason,
+		SourceStatus: foldedSourceStatus(b),
 	}
+}
+
+// foldedSourceStatus is the recorded status of a row whose store folded it, or
+// "" when the row's status is the recorded one (or the store reports none).
+func foldedSourceStatus(b beads.Bead) string {
+	if b.SourceStatus == b.Status {
+		return ""
+	}
+	return b.SourceStatus
 }
 
 func toReadyBeadDeps(deps []beads.Dep) []ReadyBeadDep {

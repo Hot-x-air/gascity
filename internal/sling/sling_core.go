@@ -764,6 +764,9 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 	}
 	if isGraph {
 		formulaVars = graphInv.Vars
+		if graphInv.MintedInputConvoy {
+			deps.freshInputConvoy = graphInv.InputConvoy
+		}
 		result.Deprecations = append(result.Deprecations, graphInv.Deprecations...)
 		if err := validateSlingFormulaRuntimeVars(context.Background(), formulaName, searchPaths, molecule.Options{
 			Title: opts.Title,
@@ -814,11 +817,17 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 			}
+			excluded, memberExcluded, err := BeadExcludedClaimants(deps.Store, deps.Store, graphInv.InputConvoy)
+			if err != nil {
+				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+			}
 			mResult, err := InstantiateSlingFormula(context.Background(), formulaName, searchPaths, molecule.Options{
-				Title:            opts.Title,
-				Vars:             formulaVars,
-				RootMetadata:     opts.rootMetadata(),
-				PriorityOverride: BeadPriorityOverride(deps.Store, graphInv.InputConvoy),
+				Title:                  opts.Title,
+				Vars:                   formulaVars,
+				RootMetadata:           opts.rootMetadata(),
+				PriorityOverride:       BeadPriorityOverride(deps.Store, graphInv.InputConvoy),
+				ExcludeClaimants:       excluded,
+				MemberExcludeClaimants: memberExcluded,
 			}, "", opts.ScopeKind, opts.ScopeRef, a, deps, opts.Force)
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
@@ -887,12 +896,19 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 		}
 		return result, fmt.Errorf("%w", err)
 	}
+	excluded, memberExcluded, err := BeadExcludedClaimants(querier, deps.Store, beadID)
+	if err != nil {
+		return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+	}
+	// A v1 formula has no drain, so nothing keeps the members' lists apart.
+	excluded = append(excluded, memberExcluded...)
 	run := func() (SlingResult, error) {
 		mResult, err := InstantiateSlingFormula(context.Background(), formulaName, SlingFormulaSearchPaths(deps, a), molecule.Options{
 			Title:            opts.Title,
 			Vars:             formulaVars,
 			RootMetadata:     opts.rootMetadata(),
 			PriorityOverride: BeadPriorityOverride(querier, beadID),
+			ExcludeClaimants: excluded,
 		}, beadID, opts.ScopeKind, opts.ScopeRef, a, deps)
 		if err != nil {
 			return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
@@ -927,6 +943,7 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			Vars:             formulaVars,
 			RootMetadata:     opts.rootMetadata(),
 			PriorityOverride: BeadPriorityOverride(querier, beadID),
+			ExcludeClaimants: excluded,
 		}, beadID, opts.ScopeKind, opts.ScopeRef, a, deps)
 		if err != nil {
 			return pendingSourceWorkflowLaunch{}, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
@@ -1021,6 +1038,7 @@ func finalizeInStore(opts SlingOpts, deps SlingDeps, beadStore beads.MoleculeTar
 	}
 	telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), method, nil)
 	clearGraphTakeoverRoute(deps, bead, &result)
+	clearBuiltStage(deps, bead, &result)
 
 	// Merge strategy metadata. With no --merge flag this falls back to the
 	// rig's configured default, so a bare sling on a rig that delivers through
@@ -1222,10 +1240,11 @@ func validateBuiltInRouteStoreReachable(deps SlingDeps, beadID string, a config.
 // dispatch, dashboard orders feed, and dispatch engine. Apply
 // NormalizePoolRouteTarget to the computed target so slot-suffixed pool
 // instances collapse to their base template name (the same pass every other
-// gc.routed_to writer applies). Failures are reported as metadata errors
-// rather than failing the launch: by this point the workflow is already
-// running, and unwinding it over a routing restamp would be worse than a
-// surfaced warning.
+// gc.routed_to writer applies). A work bead at stage built is being built
+// again, so the same write drops the stage (see clearBuiltStage). Failures
+// are reported as metadata errors rather than failing the launch: by this
+// point the workflow is already running, and unwinding it over a routing
+// restamp would be worse than a surfaced warning.
 func restampWorkBeadRouting(deps SlingDeps, beadID string, a config.Agent, result *SlingResult) {
 	beadID = strings.TrimSpace(beadID)
 	if beadID == "" || deps.Store == (beads.WorkStore{}) || result == nil {
@@ -1235,11 +1254,20 @@ func restampWorkBeadRouting(deps SlingDeps, beadID string, a config.Agent, resul
 	if target == "" {
 		return
 	}
-	if err := deps.Store.SetMetadataBatch(beadID, map[string]string{
+	route := map[string]string{
 		beadmeta.ExecutionRoutedToMetadataKey: target,
 		beadmeta.RoutedToMetadataKey:          "",
 		beadmeta.RunTargetMetadataKey:         "",
-	}); err != nil {
+	}
+	if b, err := deps.Store.Get(beadID); err == nil {
+		if isBuilt(b) {
+			route[beadmeta.StageMetadataKey] = ""
+		}
+	} else if !errors.Is(err, beads.ErrNotFound) {
+		result.MetadataErrors = append(result.MetadataErrors,
+			fmt.Sprintf("reading %s to clear %s=%s: %v", beadID, beadmeta.StageMetadataKey, beadmeta.StageBuilt, err))
+	}
+	if err := deps.Store.SetMetadataBatch(beadID, route); err != nil {
 		result.MetadataErrors = append(result.MetadataErrors,
 			fmt.Sprintf("restamping routing on %s (%s=%s, clearing %s and %s): %v",
 				beadID, beadmeta.ExecutionRoutedToMetadataKey, target, beadmeta.RoutedToMetadataKey, beadmeta.RunTargetMetadataKey, err))
@@ -1265,6 +1293,27 @@ func clearGraphTakeoverRoute(deps SlingDeps, b beads.Bead, result *SlingResult) 
 	if err := deps.Store.SetMetadata(b.ID, beadmeta.ExecutionRoutedToMetadataKey, ""); err != nil {
 		result.MetadataErrors = append(result.MetadataErrors,
 			fmt.Sprintf("clearing %s on %s: %v", beadmeta.ExecutionRoutedToMetadataKey, b.ID, err))
+	}
+}
+
+// isBuilt reports whether b is at stage built: its build is handed off and no
+// builder owes it anything more.
+func isBuilt(b beads.Bead) bool {
+	return strings.TrimSpace(b.Metadata[beadmeta.StageMetadataKey]) == beadmeta.StageBuilt
+}
+
+// clearBuiltStage drops stage=built from b once a sling has routed it to a
+// builder again, for a fix round. Route recovery leaves a built bead alone, so
+// a bead that kept the stage would never get its route back if that builder
+// let go of it. Like clearGraphTakeoverRoute it writes deps.Store and is
+// advisory: the bead is already routed.
+func clearBuiltStage(deps SlingDeps, b beads.Bead, result *SlingResult) {
+	if deps.Store == (beads.WorkStore{}) || b.ID == "" || !isBuilt(b) {
+		return
+	}
+	if err := deps.Store.SetMetadata(b.ID, beadmeta.StageMetadataKey, ""); err != nil {
+		result.MetadataErrors = append(result.MetadataErrors,
+			fmt.Sprintf("clearing %s on %s: %v", beadmeta.StageMetadataKey, b.ID, err))
 	}
 }
 
@@ -1745,12 +1794,13 @@ func restoreBlockingWorkflowState(states []workflowRestoreState) error {
 	return restoreErr
 }
 
-// sourceRoutingSnapshot reads the routing keys restampWorkBeadRouting rewrites
-// on the source bead a graph workflow launches from, so a rolled-back launch
-// can put them back. An absent key reads as "", which restores it as cleared.
+// sourceRoutingSnapshot reads the keys restampWorkBeadRouting rewrites (the
+// routing, and a built stage) on the source bead a graph workflow launches
+// from, so a rolled-back launch can put them back. An absent key reads as "",
+// which restores it as cleared.
 func sourceRoutingSnapshot(b beads.Bead) map[string]string {
-	snapshot := make(map[string]string, 3)
-	for _, key := range []string{beadmeta.RoutedToMetadataKey, beadmeta.RunTargetMetadataKey, beadmeta.ExecutionRoutedToMetadataKey} {
+	snapshot := make(map[string]string, 4)
+	for _, key := range []string{beadmeta.RoutedToMetadataKey, beadmeta.RunTargetMetadataKey, beadmeta.ExecutionRoutedToMetadataKey, beadmeta.StageMetadataKey} {
 		snapshot[key] = b.Metadata[key]
 	}
 	return snapshot
@@ -2027,7 +2077,8 @@ func sourceWorkflowRootByIDInStore(store beads.Store, sourceBeadID, workflowID, 
 // pre-computed isGraph flag from the one-shot formula compile at the top of
 // DoSlingBatch so that compiling N times for N children becomes a single
 // compile per batch.
-func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, child beads.Bead, a config.Agent, formulaName, formulaLabel, method string, isGraph bool) (SlingResult, error) {
+func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, child beads.Bead, containerExcluded []string, a config.Agent, formulaName, formulaLabel, method string, isGraph bool) (SlingResult, error) {
+	excluded := slices.Concat(containerExcluded, beadmeta.ExcludedClaimants(child.Metadata[beadmeta.ExcludeClaimantsMetadataKey]))
 	childVars := BuildSlingFormulaVars(formulaName, child.ID, opts.Vars, a, deps)
 	run := func() (SlingResult, error) {
 		mResult, err := InstantiateSlingFormula(ctx, formulaName, SlingFormulaSearchPaths(deps, a), molecule.Options{
@@ -2035,6 +2086,7 @@ func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, chi
 			Vars:             childVars,
 			RootMetadata:     opts.rootMetadata(),
 			PriorityOverride: ClonePriorityPtr(child.Priority),
+			ExcludeClaimants: excluded,
 		}, child.ID, opts.ScopeKind, opts.ScopeRef, a, deps)
 		if err != nil {
 			return SlingResult{}, fmt.Errorf("instantiating %s %q on %s: %w", formulaLabel, formulaName, child.ID, err)
@@ -2063,6 +2115,7 @@ func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, chi
 			Vars:             childVars,
 			RootMetadata:     opts.rootMetadata(),
 			PriorityOverride: ClonePriorityPtr(child.Priority),
+			ExcludeClaimants: excluded,
 		}, child.ID, opts.ScopeKind, opts.ScopeRef, a, deps)
 		if err != nil {
 			return pendingSourceWorkflowLaunch{}, fmt.Errorf("instantiating %s %q on %s: %w", formulaLabel, formulaName, child.ID, err)
@@ -2135,7 +2188,7 @@ func checkLegacySourceWorkflowConflict(deps SlingDeps, beadID, formulaName strin
 	// withSourceWorkflowLaunchLock gates on `if !force` the same way.
 	var convoyRoots []beads.Bead
 	if !force {
-		convoyRoots, err = liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, beadID, formulaName)
+		convoyRoots, err = liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, beadID, formulaName, deps.freshInputConvoy)
 		if err != nil {
 			return fmt.Errorf("list convoy-tracked live workflows for %s: %w", beadID, err)
 		}
@@ -2419,7 +2472,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			if opts.OnFormula == "" {
 				formulaLabel = "default formula"
 			}
-			formulaResult, err := attachBatchFormula(context.Background(), opts, deps, child, a, useFormula, formulaLabel, batchMethod, isGraph)
+			formulaResult, err := attachBatchFormula(context.Background(), opts, deps, child, beadmeta.ExcludedClaimants(b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]), a, useFormula, formulaLabel, batchMethod, isGraph)
 			if err != nil {
 				childResult.fail(err)
 				batchResult.Children = append(batchResult.Children, childResult)
@@ -2500,6 +2553,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 		telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), batchMethod, nil)
 		clearGraphTakeoverRoute(deps, child, &batchResult)
+		clearBuiltStage(deps, child, &batchResult)
 		childResult.Routed = true
 		batchResult.Children = append(batchResult.Children, childResult)
 		routed++

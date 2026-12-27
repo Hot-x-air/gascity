@@ -431,7 +431,7 @@ func escalateWedgedDrainAckStopPending(
 	// The "escalate:" prefix is a distinct key space from queueDrainAckAsyncStop
 	// so an in-flight ordinary stop does not dedup the escalation away (and vice
 	// versa).
-	done, queued := tracker.startDrainAckStop("escalate:" + drainAckAsyncStopKey(info.ID, name))
+	done, queued := tracker.startDrainAckStop(drainAckEscalationKeyPrefix + drainAckAsyncStopKey(info.ID, name))
 	if !queued {
 		fmt.Fprintf(stderr, "%s: %s: a termination is already in flight; leaving this tick to the ordinary stop\n", drainAckEscalationLabel, name) //nolint:errcheck
 		return false

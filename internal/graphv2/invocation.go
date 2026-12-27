@@ -50,8 +50,11 @@ type Invocation struct {
 	Formula     *formula.Formula
 	FormulaName string
 	InputConvoy string
-	Vars        map[string]string
-	Targeted    bool
+	// MintedInputConvoy is true when this call created InputConvoy. No
+	// workflow can name that convoy yet, so a caller need not look for one.
+	MintedInputConvoy bool
+	Vars              map[string]string
+	Targeted          bool
 
 	// Deprecations lists deprecated legacy issue/bead_id usages found in the
 	// formula. Callers decide how to display them (CLI stderr, sling
@@ -155,11 +158,12 @@ func PrepareInvocation(ctx context.Context, store beads.WorkStore, formulaName s
 	if store == (beads.WorkStore{}) {
 		return Invocation{}, fmt.Errorf("v2 formula %q requires a bead store to normalize target %s", formulaName, targetID)
 	}
-	convoyID, err := NormalizeInputConvoy(store, targetID)
+	convoyID, minted, err := normalizeInputConvoy(store, targetID)
 	if err != nil {
 		return Invocation{}, err
 	}
 	inv.InputConvoy = convoyID
+	inv.MintedInputConvoy = minted
 	inv.Vars[ConvoyIDVar] = convoyID
 	if len(legacyRefs) > 0 {
 		memberID, err := ResolveLegacyIssueAlias(store, convoyID)
@@ -393,31 +397,38 @@ func ValidateNoReservedUserVars(vars map[string]string) error {
 // NormalizeInputConvoy returns targetID when it is already a convoy, otherwise
 // it creates a visible system-created one-item convoy tracking targetID.
 func NormalizeInputConvoy(store beads.WorkStore, targetID string) (string, error) {
+	convoyID, _, err := normalizeInputConvoy(store, targetID)
+	return convoyID, err
+}
+
+// normalizeInputConvoy is NormalizeInputConvoy, and also reports whether it
+// created the convoy it returns.
+func normalizeInputConvoy(store beads.WorkStore, targetID string) (string, bool, error) {
 	targetID = strings.TrimSpace(targetID)
 	if store == (beads.WorkStore{}) {
-		return "", fmt.Errorf("formulas v2 invocation requires a bead store")
+		return "", false, fmt.Errorf("formulas v2 invocation requires a bead store")
 	}
 	if targetID == "" {
-		return "", fmt.Errorf("formulas v2 target is required")
+		return "", false, fmt.Errorf("formulas v2 target is required")
 	}
 	target, err := store.Get(targetID)
 	if err != nil {
 		if errors.Is(err, beads.ErrNotFound) {
-			return "", fmt.Errorf("formulas v2 target %s not found: %w", targetID, err)
+			return "", false, fmt.Errorf("formulas v2 target %s not found: %w", targetID, err)
 		}
-		return "", fmt.Errorf("loading formulas v2 target %s: %w", targetID, err)
+		return "", false, fmt.Errorf("loading formulas v2 target %s: %w", targetID, err)
 	}
 	if convoycore.IsTerminalStatus(target.Status) {
-		return "", fmt.Errorf("formulas v2 target %s is %s", target.ID, target.Status)
+		return "", false, fmt.Errorf("formulas v2 target %s is %s", target.ID, target.Status)
 	}
 	if target.Type == "convoy" {
-		return target.ID, nil
+		return target.ID, false, nil
 	}
 	inputConvoy, err := CreateSingleItemInputConvoy(store, target)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return inputConvoy.ID, nil
+	return inputConvoy.ID, true, nil
 }
 
 // CreateSingleItemInputConvoy creates a system-created one-item convoy for a

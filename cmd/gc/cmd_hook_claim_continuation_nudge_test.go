@@ -280,12 +280,12 @@ func TestHookContinuationNudgeEnqueueClosesOnlyOpenedHandle(t *testing.T) {
 				t.Fatalf("create session bead: %v", err)
 			}
 			assignee := tc.assignee(sessionBead.ID)
-			prevOpen := openOwnedNudgeBeadStore
-			openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
+			prevOpen := openOwnedNudgeBeadStoreErr
+			openOwnedNudgeBeadStoreErr = func(string) (beads.NudgesStore, beads.Store, error) {
 				opens++
-				return beads.NudgesStore{Store: classStore}, openedStore
+				return beads.NudgesStore{Store: classStore}, openedStore, nil
 			}
-			t.Cleanup(func() { openOwnedNudgeBeadStore = prevOpen })
+			t.Cleanup(func() { openOwnedNudgeBeadStoreErr = prevOpen })
 			var pollerSessions []string
 			prevPoller := startNudgePoller
 			startNudgePoller = func(_, _, sessionName string) error {
