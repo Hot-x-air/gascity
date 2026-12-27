@@ -96,6 +96,7 @@ go_test(
         "terminal_root_gate_test.go",
         "testenv_import_test.go",
         "zz_boolptr_test.go",
+        "zz_routed_claim_filter_test.go",
     ],
     embed = [":dispatch"],
     shard_count = 5,
@@ -117,6 +118,7 @@ go_test(
         "//internal/session",
         "//internal/sourceworkflow",
         "//internal/testenv",
+        "@com_github_itchyny_gojq//:gojq",
         "@com_github_steveyegge_beads//:beads",
     ],
 )

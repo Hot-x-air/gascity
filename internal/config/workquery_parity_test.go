@@ -33,8 +33,8 @@ func oldEffectiveWorkQuery(a *Agent, topo QueryTopology) string {
 	if legacyTarget == "" {
 		script := standardAssignedWorkQueryScript(topo) +
 			poolDemandOriginGateScriptWithGraphAnchorFallback() +
-			poolDemandFirstRowFunctionScript(topo) +
-			assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
+			poolDemandFirstRowFunctionScript(topo, RoutedClaimFilter{}) +
+			assignedGraphWorkflowAnchorReadyFunctionScript(topo, RoutedClaimFilter{}) +
 			`probe_assigned_graph_anchor_ready "$1"; ` +
 			graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
 			`probe_pool_demand "$1"; ` +
@@ -43,8 +43,8 @@ func oldEffectiveWorkQuery(a *Agent, topo QueryTopology) string {
 	}
 	script := legacyControlAssignedWorkQueryScript(topo) +
 		poolDemandOriginGateScriptWithGraphAnchorFallback() +
-		poolDemandFirstRowFunctionScript(topo) +
-		assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
+		poolDemandFirstRowFunctionScript(topo, RoutedClaimFilter{}) +
+		assignedGraphWorkflowAnchorReadyFunctionScript(topo, RoutedClaimFilter{}) +
 		`probe_assigned_graph_anchor_ready "$1"; ` +
 		`probe_assigned_graph_anchor_ready "$2"; ` +
 		graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
@@ -83,9 +83,9 @@ func oldEffectiveRoutedPoolQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		return routedPoolWorkQueryCommand(topo, target)
+		return routedPoolWorkQueryCommand(topo, RoutedClaimFilter{}, target)
 	}
-	return routedPoolWorkQueryCommand(topo, target, legacyTarget)
+	return routedPoolWorkQueryCommand(topo, RoutedClaimFilter{}, target, legacyTarget)
 }
 
 func oldEffectivePoolDemandQuery(a *Agent, topo QueryTopology) string {
@@ -93,7 +93,7 @@ func oldEffectivePoolDemandQuery(a *Agent, topo QueryTopology) string {
 		return a.ScaleCheck
 	}
 	target := a.poolDemandTarget()
-	return poolDemandCountShell(target, topo)
+	return poolDemandCountShell(target, topo, RoutedClaimFilter{})
 }
 
 func oldEffectiveOnDeath(a *Agent, topo QueryTopology) string {

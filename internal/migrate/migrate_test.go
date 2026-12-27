@@ -1146,6 +1146,7 @@ func TestAgentConfigFromAgentCoversPersistedFields(t *testing.T) {
 		MaxSessionAgeJitter:     "15m",
 		SleepAfterIdle:          "30s",
 		AutoReclaimStaleClaims:  true,
+		RoutedClaimAllow:        []string{"label:warrant"},
 		AssignedWorkDeferLimit:  intPtr(4),
 		InstallAgentHooks:       []string{"claude"},
 		HooksInstalled:          &trueVal,

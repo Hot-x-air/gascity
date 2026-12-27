@@ -382,6 +382,7 @@ func toRecipeWithGraph(f *Formula, graphWorkflow bool) (*Recipe, error) {
 	// Flatten step tree
 	idMapping := make(map[string]string) // step.ID -> namespaced ID
 	flattenSteps(f.Steps, f.Formula, idMapping, &r.Steps, &r.Deps, graphWorkflow)
+	stampFormulaNameOnLogicalSteps(r.Steps, f.Formula)
 
 	// Collect dependency edges from depends_on/needs/waits_for
 	collectRecipeDeps(f.Steps, idMapping, &r.Deps)
@@ -469,6 +470,26 @@ func orderGraphRecipeSteps(rootID string, steps []RecipeStep, deps []RecipeDep) 
 		return nil, fmt.Errorf("v2 formula %q contains a dependency cycle", rootID)
 	}
 	return result, nil
+}
+
+// stampFormulaNameOnLogicalSteps sets gc.formula_name on the steps whose
+// gc.step_id is already set at compile time. Retry and check expansions set it
+// to the bare logical step id, so it no longer names the formula, which
+// routed_claim_allow "formula:" entries need (gc-snsf.101). Attempts spawned
+// later copy the name from their control bead (dispatch buildAttemptRecipe).
+func stampFormulaNameOnLogicalSteps(steps []RecipeStep, name string) {
+	if name == "" {
+		return
+	}
+	for i := range steps {
+		md := steps[i].Metadata
+		if steps[i].IsRoot || md[beadmeta.StepIDMetadataKey] == "" || md[beadmeta.FormulaNameMetadataKey] != "" {
+			continue
+		}
+		md = maps.Clone(md) // shared with the source formula step
+		md[beadmeta.FormulaNameMetadataKey] = name
+		steps[i].Metadata = md
+	}
 }
 
 // flattenSteps recursively converts formula Steps into RecipeSteps,

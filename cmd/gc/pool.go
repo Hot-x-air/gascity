@@ -442,6 +442,9 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 		dst.InstallAgentHooks = make([]string, len(src.InstallAgentHooks))
 		copy(dst.InstallAgentHooks, src.InstallAgentHooks)
 	}
+	if len(src.RoutedClaimAllow) > 0 {
+		dst.RoutedClaimAllow = append([]string(nil), src.RoutedClaimAllow...)
+	}
 	dst.SkillsDir = src.SkillsDir
 	dst.MCPDir = src.MCPDir
 	if src.MaxActiveSessions != nil {

@@ -1421,6 +1421,17 @@ func buildAttemptRecipe(step *formula.Step, control beads.Bead, attemptNum int) 
 	recipe.Steps = append(recipe.Steps, nestedSeedSteps...)
 	recipe.Deps = append(recipe.Deps, nestedSeedDeps...)
 
+	// The compiler stamps gc.formula_name on retry and check controls; their
+	// later attempts belong to the same formula (routed_claim_allow).
+	if name := control.Metadata[beadmeta.FormulaNameMetadataKey]; name != "" {
+		for i := range recipe.Steps {
+			if recipe.Steps[i].Metadata == nil {
+				recipe.Steps[i].Metadata = map[string]string{}
+			}
+			recipe.Steps[i].Metadata[beadmeta.FormulaNameMetadataKey] = name
+		}
+	}
+
 	return recipe
 }
 

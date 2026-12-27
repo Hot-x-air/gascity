@@ -273,6 +273,13 @@
           "type": "boolean",
           "description": "AutoReclaimStaleClaims opts this agent into gc hook --claim attempting\na scoped stale-lease reclaim (via `bd reclaim --id`) when a\nroute-matched candidate's only claim blocker is an existing assignee.\nOff by default; staleness is decided entirely by bd's own lease TTL."
         },
+        "routed_claim_allow": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "RoutedClaimAllow narrows the routed pool tier to the routed work this\nagent is for. Each entry is \"label:\u003cname\u003e\" (admit a bead carrying that\nlabel) or \"formula:\u003cname\u003e\" (admit a bead belonging to that formula's\nworkflow: gc.formula_name, else the first segment of gc.step_id); a\nname ending in \"*\" matches by prefix. When set, a ready unassigned bead\nrouted to this agent is served, claimed and counted as pool demand only\nif some entry admits it. Empty (the default) admits all routed work.\nWork already assigned to a session is never filtered."
+        },
         "install_agent_hooks": {
           "items": {
             "type": "string"
@@ -567,6 +574,13 @@
         "auto_reclaim_stale_claims": {
           "type": "boolean",
           "description": "AutoReclaimStaleClaims overrides Agent.AutoReclaimStaleClaims (see that\nfield for semantics)."
+        },
+        "routed_claim_allow": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "RoutedClaimAllow replaces Agent.RoutedClaimAllow (see that field for\nsemantics). An empty list leaves the agent's value unchanged."
         },
         "install_agent_hooks": {
           "items": {
@@ -868,6 +882,13 @@
         "auto_reclaim_stale_claims": {
           "type": "boolean",
           "description": "AutoReclaimStaleClaims overrides Agent.AutoReclaimStaleClaims (see that\nfield for semantics)."
+        },
+        "routed_claim_allow": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "RoutedClaimAllow replaces Agent.RoutedClaimAllow (see that field for\nsemantics). An empty list leaves the agent's value unchanged."
         },
         "install_agent_hooks": {
           "items": {

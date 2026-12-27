@@ -75,7 +75,7 @@ func TestEffectiveRoutedPoolQueryCarriesHoldLabelExclusionForLegacyAlias(t *test
 }
 
 func TestPoolDemandCountShellInheritsDispatchHoldLabelExclusion(t *testing.T) {
-	got := poolDemandCountShell("hello-world/worker", QueryTopology{})
+	got := poolDemandCountShell("hello-world/worker", QueryTopology{}, RoutedClaimFilter{})
 	for _, label := range beadmeta.DispatchHoldLabels {
 		want := `--exclude-label "` + label + `"`
 		if !strings.Contains(got, want) {
@@ -105,7 +105,7 @@ func TestRouteScopedPoolDemandShellsExcludeHumanLabel(t *testing.T) {
 	for name, got := range map[string]string{
 		"bdReadyPoolDemandShell":          bdReadyPoolDemandShell("--limit 0", QueryTopology{}),
 		"bdReadyPoolDemandMigrationShell": bdReadyPoolDemandMigrationShell("--limit=20", QueryTopology{}),
-		"poolDemandCountShell":            poolDemandCountShell("hello-world/worker", QueryTopology{}),
+		"poolDemandCountShell":            poolDemandCountShell("hello-world/worker", QueryTopology{}, RoutedClaimFilter{}),
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%s() = %q, missing %q", name, got, want)

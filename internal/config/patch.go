@@ -92,6 +92,9 @@ type AgentPatch struct {
 	// AutoReclaimStaleClaims overrides Agent.AutoReclaimStaleClaims (see that
 	// field for semantics).
 	AutoReclaimStaleClaims *bool `toml:"auto_reclaim_stale_claims,omitempty"`
+	// RoutedClaimAllow replaces Agent.RoutedClaimAllow (see that field for
+	// semantics). An empty list leaves the agent's value unchanged.
+	RoutedClaimAllow []string `toml:"routed_claim_allow,omitempty"`
 	// InstallAgentHooks overrides the agent's install_agent_hooks list.
 	InstallAgentHooks []string `toml:"install_agent_hooks,omitempty"`
 	// Skills is a tombstone field retained for v0.15.1 backwards compatibility.
@@ -601,6 +604,9 @@ func applyAgentMutation(a *Agent, p *AgentPatch, sleepSource string) {
 	}
 	if p.AutoReclaimStaleClaims != nil {
 		a.AutoReclaimStaleClaims = *p.AutoReclaimStaleClaims
+	}
+	if len(p.RoutedClaimAllow) > 0 {
+		a.RoutedClaimAllow = append([]string(nil), p.RoutedClaimAllow...)
 	}
 	if len(p.InstallAgentHooks) > 0 {
 		a.InstallAgentHooks = append([]string(nil), p.InstallAgentHooks...)
