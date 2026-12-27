@@ -28,7 +28,9 @@ import (
 // additionally stamps gc.session_name on in-progress assigned work, so it shows
 // where a claimer was and never that the work was done or pushed. The
 // sweep honors a park only as a bd status other than open, or a dispatch hold
-// label (hold:mayor, hold:external); a note-only park is not honored. Each
+// label (hold:mayor, hold:external); a note-only park is not honored. It also
+// leaves a bead at stage built (beadmeta.StageBuilt) alone: its build is handed
+// off, and a sling that sends it back to a builder drops the stage. Each
 // restore is logged with the bead, route, stamped session and lane.
 //
 // Recovery is judgment-free (ZFC): it reads the original pool route from the
@@ -224,8 +226,9 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 // re-route. What it does honor is a park: a bd status other than open (as far as
 // the caller's read can see one: Live.Get folds it into open), and a dispatch
 // hold label (hold:mayor, hold:external; beadmeta.HasDispatchHold). A park
-// recorded only in a note is not honored. The predicate is a pure function
-// of one bead's fields.
+// recorded only in a note is not honored. Nor is a bead at stage built
+// (beadmeta.StageBuilt) a candidate: it waits for someone else to deliver it.
+// The predicate is a pure function of one bead's fields.
 //
 // This sweep's novel domain is exactly work that carries *no* self-declared
 // route: a bead that still has gc.run_target is recovered earlier in the same
