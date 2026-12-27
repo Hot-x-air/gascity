@@ -109,7 +109,10 @@ for _ in 1 2 3; do
 	callers="$callers [$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-200)]"
 	pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
 done
-record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
+# argv can carry newlines (a bead description). Keep one line per fork so
+# a city-store write whose text names another scope is still one record.
+argv=$(printf '%%s' "$*" | tr -s "[:space:]" " ")
+record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$argv callers=$callers"
 printf '%%s\n' "$record" >>%s 2>/dev/null || true
 exec %s "$@"
 `, shellQuoteArg(r.logPath), shellQuoteArg(realBD))
@@ -129,7 +132,9 @@ func (r *scopeRecordingBD) reset(t *testing.T) {
 	}
 }
 
-// callsUnder returns the recorded calls that targeted a scope under root.
+// callsUnder returns the recorded calls whose BEADS_DIR or working directory
+// is root or a path under it. argv is ignored: a city-store write can name
+// another scope in its description without having touched that scope.
 func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	t.Helper()
 	data, err := os.ReadFile(r.logPath)
@@ -139,15 +144,7 @@ func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var hits []string
-	for _, line := range strings.Split(string(data), "\n") {
-		// The callers only explain a call; the scope is what it targeted.
-		target, _, _ := strings.Cut(line, " callers=")
-		if line != "" && strings.Contains(target, root) {
-			hits = append(hits, line)
-		}
-	}
-	return hits
+	return helpers.RecordedScopeCallsUnder(string(data), root)
 }
 
 // runEveryCityOrder runs each city-level order once with `gc order run`, all

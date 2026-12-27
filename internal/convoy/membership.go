@@ -260,6 +260,12 @@ func TrackingConvoysForItem(store beads.WorkStore, itemID string) ([]beads.Bead,
 	return trackingConvoys(store, itemID)
 }
 
+// TrackingConvoysLive is TrackingConvoysForItem over a store's live reads, for
+// a caller that decides on live rows.
+func TrackingConvoysLive(live beads.LiveReader, itemID string) ([]beads.Bead, error) {
+	return trackingConvoys(live, itemID)
+}
+
 // TrackingConvoysOn is TrackingConvoysForItem over one read-only leg of a
 // convoy federation (a storeref plan leg), with the same answer and errors.
 func TrackingConvoysOn(leg beads.FederatedReader, itemID string) ([]beads.Bead, error) {

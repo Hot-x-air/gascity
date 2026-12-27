@@ -8124,6 +8124,8 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //   - refuses scopes listed in FAKE_NOT_BD_SCOPES the way gc refuses a
 //     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
 //     ("rig:api") the way gc refuses a rig with no path binding;
+//   - refuses scopes listed in FAKE_SUSPENDED_SCOPES the way gc refuses an
+//     order run's bd call on a suspended proxied scope;
 //   - fails for scopes listed in FAKE_UNREACHABLE_SCOPES or in the
 //     unreachable-scopes file next to the stub (writeUnreachableScopesStub);
 //   - refuses `sql` for scopes listed in FAKE_SQL_UNSUPPORTED_SCOPES with
@@ -8198,6 +8200,12 @@ if [ "${1:-}" = "bd" ]; then
   case " ${FAKE_NOT_BD_SCOPES:-} " in
     *" $fake_scope "*)
       printf 'gc bd: only supported for bd-backed beads providers (resolved "file" for %s)\n' "$fake_scope" >&2
+      exit 1
+      ;;
+  esac
+  case " ${FAKE_SUSPENDED_SCOPES:-} " in
+    *" $fake_scope "*)
+      printf 'gc bd: %s is suspended; not running bd on it from an order run, which would restart its bd proxy and Dolt\n' "$fake_scope" >&2
       exit 1
       ;;
   esac
@@ -12948,6 +12956,12 @@ func TestGateSweepSkipsStoresGcWillNotScope(t *testing.T) {
 		{
 			name:    "rig has no path binding",
 			env:     map[string]string{"FAKE_UNBOUND_SCOPES": "rig:api"},
+			skipped: "rig:api",
+			swept:   []string{"city", "rig:web"},
+		},
+		{
+			name:    "rig is suspended",
+			env:     map[string]string{"FAKE_SUSPENDED_SCOPES": "rig:api"},
 			skipped: "rig:api",
 			swept:   []string{"city", "rig:web"},
 		},

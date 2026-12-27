@@ -513,6 +513,12 @@ type Tmux struct {
 	hiddenAttachClients  map[string]*hiddenAttachClient
 	hiddenAttachSeq      atomic.Uint64
 
+	// envWriteMu guards envWrites, the sequence number of this process's last
+	// SetEnvironment per session, which voids older snapshots (envSnapshot).
+	envWriteMu  sync.Mutex
+	envWrites   map[string]uint64
+	envWriteSeq uint64
+
 	// pokeMu guards pokes, which tracks gc's own send-keys per session so
 	// GetSessionActivity can discount activity that is only our poke's echo
 	// (see discountPokeActivity).
@@ -5202,6 +5208,9 @@ func (t *Tmux) SelectWindow(session string, index int) error {
 // world-readable via /proc/<pid>/cmdline. The resulting session environment is
 // identical either way.
 func (t *Tmux) SetEnvironment(session, key, value string) error {
+	// Noted once the write has ended, failed or not: a snapshot taken before
+	// this must no longer call the session's keys unset.
+	defer t.noteEnvWrite(session)
 	args := []string{"set-environment", "-t", sessionTarget(session), key, value}
 	if !runtime.ArgvSecretEnvValue(key, value) {
 		_, err := t.run(args...)
@@ -5214,6 +5223,70 @@ func (t *Tmux) SetEnvironment(session, key, value string) error {
 func (t *Tmux) RemoveEnvironment(session, key string) error {
 	_, err := t.run("set-environment", "-t", sessionTarget(session), "-u", key)
 	return err
+}
+
+// envWitnessKey is set on every session gc starts. A snapshot row where it
+// reads empty proves nothing about the other keys (a session gc did not set
+// up, or a tmux whose formats do not expand the environment), so Unset is
+// false for it.
+const envWitnessKey = "GC_SESSION_ID"
+
+func (t *Tmux) noteEnvWrite(session string) {
+	t.envWriteMu.Lock()
+	defer t.envWriteMu.Unlock()
+	if t.envWrites == nil {
+		t.envWrites = make(map[string]uint64)
+	}
+	t.envWriteSeq++
+	t.envWrites[session] = t.envWriteSeq
+}
+
+// envSnapshot is one list-sessions read of some environment keys.
+type envSnapshot struct {
+	t    *Tmux
+	seq  uint64 // t.envWriteSeq before the read
+	keys []string
+	rows map[string][]string // session name → witness, then keys
+}
+
+// snapshotEnvironment reads keys of every session with one list-sessions: a
+// tmux format falls back to the session environment, so #{KEY} is its value.
+func (t *Tmux) snapshotEnvironment(keys []string) (*envSnapshot, error) {
+	t.envWriteMu.Lock()
+	seq := t.envWriteSeq
+	t.envWriteMu.Unlock()
+	format := "#{session_name}\t#{" + envWitnessKey + "}"
+	for _, key := range keys {
+		format += "\t#{" + key + "}"
+	}
+	out, err := t.run("list-sessions", "-F", format)
+	if err != nil {
+		return nil, fmt.Errorf("reading session environments: %w", err)
+	}
+	snap := &envSnapshot{t: t, seq: seq, keys: slices.Clone(keys), rows: make(map[string][]string)}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "\t")
+		snap.rows[fields[0]] = fields[1:]
+	}
+	return snap, nil
+}
+
+// unset reports that session did not carry key when the snapshot was taken
+// and that this process has not written to the session since. False means
+// "read the session": the key is set, or the snapshot cannot tell.
+func (s *envSnapshot) unset(session, key string) bool {
+	row := s.rows[session]
+	i := slices.Index(s.keys, key)
+	if i < 0 || len(row) == 0 || row[0] == "" {
+		return false
+	}
+	// Trailing empty fields of the last row can be trimmed off the output.
+	if i+1 < len(row) && row[i+1] != "" {
+		return false
+	}
+	s.t.envWriteMu.Lock()
+	defer s.t.envWriteMu.Unlock()
+	return s.t.envWrites[session] <= s.seq
 }
 
 // errEnvUnset reports that the session answered but does not have the key:

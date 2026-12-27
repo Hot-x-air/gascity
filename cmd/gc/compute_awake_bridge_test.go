@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1435,5 +1436,58 @@ func TestAwakeWorkflowRoot(t *testing.T) {
 	}
 	if got := awakeWorkflowRoot(solo); got != "" {
 		t.Fatalf("standalone root = %q, want empty", got)
+	}
+}
+
+// gatedPendingProvider answers a pending probe only once two are in flight, so
+// probes made one after the other fail.
+type gatedPendingProvider struct {
+	*runtime.Fake
+	inFlight atomic.Int32
+	both     chan struct{}
+}
+
+func (g *gatedPendingProvider) Pending(name string) (*runtime.PendingInteraction, error) {
+	if g.inFlight.Add(1) == 2 {
+		close(g.both)
+	}
+	select {
+	case <-g.both:
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("probed alone")
+	}
+	if name == "asking" {
+		return &runtime.PendingInteraction{RequestID: "r1", Kind: "question"}, nil
+	}
+	return nil, nil
+}
+
+// Kills probes of live seats made one after the other, an answer filed under
+// another seat, and a probe that reads GC_PROVIDER first (gc-fbsosm).
+func TestBuildAwakeInputProbesLiveSeatsSideBySide(t *testing.T) {
+	sp := &gatedPendingProvider{Fake: runtime.NewFake(), both: make(chan struct{})}
+	infos := []session.Info{
+		{ID: "s1", SessionNameMetadata: "quiet"},
+		{ID: "s2", SessionNameMetadata: "asking"},
+	}
+	input, observationErrors := buildAwakeInputFromReconcilerWithObservationErrors(
+		&config.City{}, "", infos, nil, nil, nil, nil, nil, nil, nil,
+		[]wakeTarget{{info: infos[0], alive: true}, {info: infos[1], alive: true}},
+		sp, time.Now().UTC(),
+	)
+	if len(observationErrors) != 0 {
+		t.Fatalf("observation errors = %v, want none", observationErrors)
+	}
+	if input.PendingSessions["quiet"] || !input.PendingSessions["asking"] {
+		t.Fatalf("pending sessions = %v, want only asking", input.PendingSessions)
+	}
+	before := len(sp.SnapshotCalls())
+	if _, err := pendingInteractionProbe(sp, "quiet"); err != nil {
+		t.Fatalf("pendingInteractionProbe: %v", err)
+	}
+	for _, call := range sp.SnapshotCalls()[before:] {
+		if call.Method == "GetMeta" {
+			t.Errorf("the pending probe read %s first", call.Key)
+		}
 	}
 }
