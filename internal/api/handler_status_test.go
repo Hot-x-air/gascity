@@ -395,9 +395,9 @@ func TestHandleStatusDegradesWhenReadModelStoreStalls(t *testing.T) {
 }
 
 func TestHandleStatusDegradesWhenMailCountStalls(t *testing.T) {
-	oldTimeout := statusStoreReadTimeout
-	statusStoreReadTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { statusStoreReadTimeout = oldTimeout })
+	oldTimeout := statusMailCountTimeout
+	statusMailCountTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { statusMailCountTimeout = oldTimeout })
 
 	// The provider stays blocked for the whole assertion, so the handler can
 	// only produce a response by honoring its degrade timeout — proven by
@@ -799,6 +799,51 @@ type blockingMailCountProvider struct {
 func (p *blockingMailCountProvider) Count(recipient string) (int, int, error) {
 	<-p.release
 	return p.Provider.Count(recipient)
+}
+
+// gatedMailCountProvider answers Count with fixed totals once release is
+// closed, so a test can place the reply either side of a budget.
+type gatedMailCountProvider struct {
+	release <-chan struct{}
+	total   int
+	unread  int
+}
+
+func (p *gatedMailCountProvider) Count(string) (int, int, error) {
+	<-p.release
+	return p.total, p.unread, nil
+}
+
+// A mail count that runs past the store read budget but inside the mail
+// budget still counts: the mail scan is heavier than a single-row read, so it
+// gets its own budget rather than marking the whole city partial.
+func TestStatusMailCountWithTimeoutUsesMailBudget(t *testing.T) {
+	oldStore := statusStoreReadTimeout
+	statusStoreReadTimeout = 20 * time.Millisecond
+	oldMail := statusMailCountTimeout
+	statusMailCountTimeout = time.Second
+	t.Cleanup(func() {
+		statusStoreReadTimeout = oldStore
+		statusMailCountTimeout = oldMail
+	})
+
+	release := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+	slow := &gatedMailCountProvider{release: release, total: 3, unread: 1}
+	total, unread, err := statusMailCountWithTimeout(slow)
+	if err != nil {
+		t.Fatalf("statusMailCountWithTimeout: %v, want counts from a slow mail scan", err)
+	}
+	if total != 3 || unread != 1 {
+		t.Fatalf("counts = (%d, %d), want (3, 1)", total, unread)
+	}
+
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	stalled := &gatedMailCountProvider{release: never}
+	if _, _, err := statusMailCountWithTimeout(stalled); err == nil {
+		t.Fatal("statusMailCountWithTimeout: nil error, want a timeout past the mail budget")
+	}
 }
 
 func statusPartialErrorsContain(errors []string, substr string) bool {
