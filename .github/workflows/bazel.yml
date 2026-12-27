@@ -788,7 +788,7 @@ jobs:
       # file, with the compiles, nogo runs and tests running at that moment.
       # Extra swap on the throwaway runner gives a peak somewhere to go.
       - name: Unit memory sampler and swap
-        if: matrix.suite == 'unit'
+        if: matrix.suite == 'unit' && steps.worker-env.outputs.pin-moved != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/unit-memory"
           cat > "$RUNNER_TEMP/unit-memory/sample.sh" <<'SAMPLE'
@@ -824,6 +824,19 @@ jobs:
           fi
           free -m
           df -h / /mnt
+          # A build that takes all the RAM swaps the runner's own agent out
+          # too, and GitHub loses the runner: //tools/darwincheck's compile
+          # and nogo of cmd/gc's tests take 12 to 14 of the 16 GB. So the
+          # Bazel server, which runs every action, goes into a cgroup 2 GB
+          # below RAM, and only the build swaps.
+          cg=/sys/fs/cgroup/gc-build
+          if server=$(bazel info server_pid) && sudo mkdir "$cg" &&
+            echo "$(($(awk '/^MemTotal:/{print $2}' /proc/meminfo) - 2 * 1024 * 1024))K" | sudo tee "$cg/memory.max" &&
+            echo "$server" | sudo tee "$cg/cgroup.procs"; then
+            echo "build capped at $(cat "$cg/memory.max") bytes of RAM"
+          else
+            echo "::warning title=no build memory cap::this unit shard can take all the runner's RAM"
+          fi
 
       # The shard with the heaviest compiles (gc_test, and its testhook-tagged
       # build) builds them first, by themselves and without nogo, and uploads
