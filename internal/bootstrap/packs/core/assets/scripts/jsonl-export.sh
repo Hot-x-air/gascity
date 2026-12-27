@@ -1184,7 +1184,7 @@ export_scope() {
     # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
     if ! out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
-        echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
+        scope_suspended || echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
         rm -f "$raw_tmp"
         discard_failed_db_outputs "$DB"
         return 1
@@ -1223,7 +1223,17 @@ else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
     order_outcome_scope_skipped "rigs" "rig list unavailable"
 fi
-trap order_outcome_write EXIT
+# finish_outcome reports each suspended scope once, then writes the outcome.
+finish_outcome() {
+    local label
+    while IFS= read -r label; do
+        echo "jsonl-export: $label is suspended; nothing to export there"
+        order_outcome_scope_skipped "$label" "suspended"
+    done < <(scope_suspended_labels)
+    rm -f "$SCOPE_SUSPENDED_FILE"
+    order_outcome_write
+}
+trap finish_outcome EXIT
 
 VISITED_DBS=""
 while IFS= read -r SCOPE_SPEC; do
@@ -1243,11 +1253,8 @@ while IFS= read -r SCOPE_SPEC; do
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
             continue
         fi
-        if [ "$SCOPE_SUSPENDED" -eq 1 ]; then
-            echo "jsonl-export: $SCOPE_LABEL is suspended; nothing to export there"
-            order_outcome_scope_skipped "$SCOPE_LABEL" "suspended"
-            continue
-        fi
+        # A suspended scope is reported once, when the run ends.
+        ! scope_suspended || continue
         echo "jsonl-export: $SCOPE_LABEL unreachable through gc bd: $SCOPE_LAST_ERROR" >&2
         TOTAL_DBS=$((TOTAL_DBS + 1))
         record_failed_db "$SCOPE_LABEL"
@@ -1269,6 +1276,10 @@ $SCOPE_DB
     TOTAL_DBS=$((TOTAL_DBS + 1))
 
     if ! export_scope; then
+        if scope_suspended; then
+            TOTAL_DBS=$((TOTAL_DBS - 1))
+            continue
+        fi
         record_failed_db "$DB"
         order_outcome_scope_skipped "$SCOPE_LABEL" "export failed"
         continue
@@ -1312,7 +1323,7 @@ $SCOPE_SPECS
 EOF
 
 EXPORTED_DBS=$((TOTAL_DBS - FAILED_DB_COUNT - NOT_ARCHIVED_COUNT))
-if [ "$TOTAL_DBS" -eq 0 ]; then
+if [ "$TOTAL_DBS" -eq 0 ] && [ -z "$(scope_suspended_labels)" ]; then
     order_outcome_set skipped "no bd bead store to export"
 elif [ "$EXPORTED_DBS" -eq 0 ]; then
     order_outcome_set skipped "no bead scope could be exported"

@@ -32,11 +32,12 @@ SCOPE_NOT_BD=0
 # refuses its sql verb there (a store in bd's embedded mode). Selections that need
 # SQL cannot run against it, which is a property of the store, not a failure.
 SCOPE_SQL_UNSUPPORTED=0
-# SCOPE_SUSPENDED is 1 when gc refused the scope because it is suspended.
-# An order run that listed the rigs before the suspend still calls that
-# store; gc refuses so bd does not restart the retired pair. That refusal
-# is a skip, not a broken store.
-SCOPE_SUSPENDED=0
+# An order run that listed the rigs before a suspend still calls that store;
+# gc refuses so bd does not restart the retired pair. That refusal is a skip,
+# not a broken store, whichever call meets it. scope_bd runs in subshells, so
+# the labels of the refused scopes are kept in a file, created by the first
+# refusal; the sourcing script removes it when it ends.
+SCOPE_SUSPENDED_FILE=$(mktemp -u)
 
 # core_rig_names prints one configured rig name per line. Suspended rigs are
 # left out: gc does not touch a suspended scope, because any bd read restarts
@@ -65,13 +66,34 @@ scope_select() {
     fi
 }
 
-# scope_bd runs a bd command against the current scope through gc.
+# scope_suspended reports whether gc has refused the current scope as
+# suspended in this run.
+scope_suspended() {
+    [ -f "$SCOPE_SUSPENDED_FILE" ] && grep -qxF -- "$SCOPE_LABEL" "$SCOPE_SUSPENDED_FILE"
+}
+
+# scope_suspended_labels prints each refused scope once.
+scope_suspended_labels() {
+    [ ! -f "$SCOPE_SUSPENDED_FILE" ] || cat "$SCOPE_SUSPENDED_FILE"
+}
+
+# scope_bd runs a bd command against the current scope through gc. Once gc has
+# refused the scope as suspended, it fails without calling gc again.
 scope_bd() {
-    if [ -n "$SCOPE_RIG" ]; then
-        (cd "$CITY_ABS" && gc bd --city "$CITY_ABS" --rig "$SCOPE_RIG" "$@")
-    else
-        (cd "$CITY_ABS" && gc bd --city "$CITY_ABS" "$@")
+    local err=""
+    local rc=0
+    local rig_args=()
+    ! scope_suspended || return 1
+    [ -z "$SCOPE_RIG" ] || rig_args=(--rig "$SCOPE_RIG")
+    # Only stderr is captured, to read gc's refusal; stdout passes through fd 3.
+    { err=$(cd "$CITY_ABS" && gc bd --city "$CITY_ABS" ${rig_args[@]+"${rig_args[@]}"} "$@" 2>&1 >&3 3>&-) || rc=$?; } 3>&1
+    if [ -n "$err" ]; then
+        printf '%s\n' "$err" >&2
+        case "$err" in
+            *"is suspended; not running bd on it from an order run"*) printf '%s\n' "$SCOPE_LABEL" >>"$SCOPE_SUSPENDED_FILE" ;;
+        esac
     fi
+    return "$rc"
 }
 
 # scope_sql_is_read reports whether a query is a plain read (SELECT, SHOW or a
@@ -117,7 +139,6 @@ scope_resolve_db() {
     SCOPE_LAST_ERROR=""
     SCOPE_NOT_BD=0
     SCOPE_SQL_UNSUPPORTED=0
-    SCOPE_SUSPENDED=0
     local err_file
     err_file=$(mktemp)
     if ! out=$(scope_sql_read csv "SELECT DATABASE()" 2>"$err_file"); then
@@ -127,7 +148,6 @@ scope_resolve_db() {
         case "$out" in
             *"only supported for bd-backed beads providers"*) SCOPE_NOT_BD=1 ;;
             *"sql' is not yet supported in embedded mode"*) SCOPE_SQL_UNSUPPORTED=1 ;;
-            *"is suspended; not running bd on it from an order run"*) SCOPE_SUSPENDED=1 ;;
         esac
         return 1
     fi

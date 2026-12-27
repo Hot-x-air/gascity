@@ -347,6 +347,77 @@ func TestJsonlExportSkipsASuspendedRigRefusalWithoutFailing(t *testing.T) {
 	}
 }
 
+// requireSuspendedOnce checks that the outcome names scope once, as suspended,
+// and that the run made no call on it after the one gc refused.
+func requireSuspendedOnce(t *testing.T, f scopeFixture, scope string) {
+	t.Helper()
+	outcome, ok := f.outcome(t)
+	var reasons []string
+	for _, s := range outcome.Scopes {
+		if s.Scope == scope {
+			reasons = append(reasons, s.Reason)
+		}
+	}
+	if !ok || len(reasons) != 1 || reasons[0] != "suspended" {
+		t.Errorf("outcome = %+v (declared %v), want %s skipped once, as suspended", outcome, ok, scope)
+	}
+	calls := 0
+	for _, line := range strings.Split(f.read(t, f.gcLog), "\n") {
+		rig, onRig := strings.CutPrefix(scope, "rig:")
+		if strings.HasPrefix(line, "bd --city ") &&
+			((onRig && strings.Contains(line, " --rig "+rig+" ")) || (!onRig && !strings.Contains(line, " --rig "))) {
+			calls++
+		}
+	}
+	if calls != 2 {
+		t.Errorf("gc bd calls on %s = %d, want 2 (the probe and the refused one):\n%s", scope, calls, f.read(t, f.gcLog))
+	}
+}
+
+func TestReaperSkipsAScopeSuspendedAfterItWasResolved(t *testing.T) {
+	for _, scope := range []string{"city", "rig:api"} {
+		t.Run(scope, func(t *testing.T) {
+			f := newScopeFixture(t, "")
+			f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+			f.env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+			f.env["FAKE_SUSPENDED_AFTER_RESOLVE_SCOPES"] = scope
+			out := f.runReaper(t)
+
+			gcLog := f.read(t, f.gcLog)
+			if strings.Contains(gcLog, "ESCALATION") || strings.Contains(gcLog, "failed") {
+				t.Errorf("reaper reported a suspended refusal as a failure:\n%s\n%s", out, gcLog)
+			}
+			requireSuspendedOnce(t, f, scope)
+		})
+	}
+}
+
+func TestJsonlExportSkipsAScopeSuspendedAfterItWasResolved(t *testing.T) {
+	for _, scope := range []string{"city", "rig:api"} {
+		t.Run(scope, func(t *testing.T) {
+			f := newScopeFixture(t, "")
+			if scope != "city" {
+				f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+			}
+			f.env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+			f.env["FAKE_SUSPENDED_AFTER_RESOLVE_SCOPES"] = scope
+			jsonlScopeEnv(t, f, filepath.Join(f.cityDir, "archive"))
+			out, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), f.env)
+			if err != nil {
+				t.Fatalf("jsonl-export.sh failed: %v\n%s", err, out)
+			}
+
+			if strings.Contains(string(out), "failed") || strings.Contains(f.read(t, f.gcLog), "ESCALATION") {
+				t.Errorf("jsonl-export reported a suspended refusal as a failure:\n%s\n%s", out, f.read(t, f.gcLog))
+			}
+			requireSuspendedOnce(t, f, scope)
+			if outcome, _ := f.outcome(t); scope == "city" && outcome.Reason != "no bead scope could be exported" {
+				t.Errorf("outcome reason = %q, want %q", outcome.Reason, "no bead scope could be exported")
+			}
+		})
+	}
+}
+
 func TestReaperDeclaresSkippedWhenNoScopeIsReachable(t *testing.T) {
 	f := newScopeFixture(t, "")
 	f.env["FAKE_UNREACHABLE_SCOPES"] = "city"

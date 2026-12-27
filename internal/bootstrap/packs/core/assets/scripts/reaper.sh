@@ -291,10 +291,16 @@ record_anomaly() {
 "
 }
 
+# scope_record_anomaly records an anomaly about the current scope, unless gc
+# has refused it as suspended: what failed there failed for that reason.
+scope_record_anomaly() {
+    scope_suspended || record_anomaly "$@"
+}
+
 # scope_anomaly records an anomaly keyed by the current scope's database (its
 # label when the database is not known yet).
 scope_anomaly() {
-    record_anomaly "${SCOPE_DB:-$SCOPE_LABEL}" "$@"
+    scope_record_anomaly "${SCOPE_DB:-$SCOPE_LABEL}" "$@"
 }
 
 # stale_issue_burst_over_max <count> reports whether <count> stale issues are
@@ -492,6 +498,7 @@ op_rows_guard() {
 # op_rows_hold_back STEP records that STEP did not run on the current scope
 # because op_rows_guard held it back.
 op_rows_hold_back() {
+    ! scope_suspended || return 0
     local reason="$1 skipped: $OP_ROWS_GUARD_REASON"
     echo "reaper: $SCOPE_LABEL: $reason"
     order_outcome_scope_skipped "$SCOPE_LABEL" "$reason"
@@ -1318,6 +1325,10 @@ reap_scope_purge() {
     while :; do
         if ! out=$(scope_bd "${purge_args[@]}" 2>"$err_file"); then
             out="$(cat "$err_file" 2>/dev/null) $out"
+            if scope_suspended; then
+                rm -f "$err_file"
+                return 0
+            fi
             case "$out" in
                 *"unknown flag: $PURGE_PLANE_FLAG"* | *"unknown flag: --limit"*)
                     # A bd whose purge cannot select the wisps plane or purge
@@ -1385,11 +1396,8 @@ resolve_scope_row() {
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
             return 0
         fi
-        if [ "$SCOPE_SUSPENDED" -eq 1 ]; then
-            echo "reaper: $SCOPE_LABEL is suspended; nothing to reap there"
-            order_outcome_scope_skipped "$SCOPE_LABEL" "suspended"
-            return 0
-        fi
+        # A suspended scope is reported once, at the end of the run.
+        ! scope_suspended || return 0
         record_anomaly "$SCOPE_LABEL" "bead store unreachable through gc bd: $(sanitize_output "$SCOPE_LAST_ERROR")"
         order_outcome_scope_skipped "$SCOPE_LABEL" "bead store unreachable"
         return 0
@@ -1582,7 +1590,7 @@ if [ -n "$CITY_DB" ] && [ -d "$CITY_BEADS_DIR" ]; then
 
             if [ "$_PRUNE_BACKUP_UNSUPPORTED" -eq 1 ]; then
                 order_outcome_scope_skipped "city" "session prune skipped: bd-backup-unsupported"
-            elif [ "$_PRUNE_SKIP" -eq 1 ]; then
+            elif [ "$_PRUNE_SKIP" -eq 1 ] && ! scope_suspended; then
                 record_anomaly "$SESSION_PRUNE_ANOMALY_SCOPE" "bulk prune skipped: backup stale or absent ($_PRUNE_SKIP_REASON threshold=${_PRUNE_MAX_AGE}s)"
                 order_outcome_scope_skipped "city" "session prune skipped: no fresh backup"
             fi
@@ -1602,7 +1610,7 @@ if [ -n "$CITY_DB" ] && [ -d "$CITY_BEADS_DIR" ]; then
                 AND closed_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL $_PRUNE_AGE_H HOUR)
                 AND issue_type != 'session'
             "; then
-                record_anomaly "$SESSION_PRUNE_ANOMALY_SCOPE" "bulk prune skipped: type-scope guard count could not be computed (type scope guard); set GC_REAPER_SESSION_BEAD_PATTERN=\"\" to use the type-safe session-only path"
+                scope_record_anomaly "$SESSION_PRUNE_ANOMALY_SCOPE" "bulk prune skipped: type-scope guard count could not be computed (type scope guard); set GC_REAPER_SESSION_BEAD_PATTERN=\"\" to use the type-safe session-only path"
                 _PRUNE_SKIP=1
             elif [ "$SQL_COUNT_RESULT" -gt 0 ]; then
                 record_anomaly "$SESSION_PRUNE_ANOMALY_SCOPE" "bulk prune skipped: $SQL_COUNT_RESULT non-session bead(s) matching pattern=$SESSION_BEAD_PATTERN would be caught by prune (type scope guard); set GC_REAPER_SESSION_BEAD_PATTERN=\"\" to use the type-safe session-only path"
@@ -1627,7 +1635,7 @@ if [ -n "$CITY_DB" ] && [ -d "$CITY_BEADS_DIR" ]; then
             fi
             case "$PRUNE_COUNT" in
                 ''|*[!0-9]*)
-                    record_anomaly "$SESSION_PRUNE_ANOMALY_SCOPE" "session bead prune failed (pattern=$SESSION_BEAD_PATTERN): $(sanitize_output "$(cat "$PRUNE_ERR_FILE" 2>/dev/null) $PRUNE_JSON")"
+                    scope_record_anomaly "$SESSION_PRUNE_ANOMALY_SCOPE" "session bead prune failed (pattern=$SESSION_BEAD_PATTERN): $(sanitize_output "$(cat "$PRUNE_ERR_FILE" 2>/dev/null) $PRUNE_JSON")"
                     PRUNE_COUNT=0
                     ;;
             esac
@@ -1666,7 +1674,7 @@ if [ -n "$CITY_DB" ] && [ -d "$CITY_BEADS_DIR" ]; then
                 fi
                 case "$DELETED_COUNT" in
                     ''|*[!0-9]*)
-                        record_anomaly "session" "type-safe session prune failed after $TOTAL deletions: $(sanitize_output "$(cat "$DELETE_ERR_FILE" 2>/dev/null) $DELETE_OUT")"
+                        scope_record_anomaly "session" "type-safe session prune failed after $TOTAL deletions: $(sanitize_output "$(cat "$DELETE_ERR_FILE" 2>/dev/null) $DELETE_OUT")"
                         rm -f "$SESSION_IDS_FILE" "$DELETE_ERR_FILE"
                         break
                         ;;
@@ -1701,6 +1709,11 @@ if [ -d "$CITY_BEADS_DIR" ] && [ -z "$DRY_RUN" ] && command -v gc >/dev/null 2>&
     fi
 fi
 
+while IFS= read -r suspended_label; do
+    echo "reaper: $suspended_label is suspended; nothing to reap there"
+    order_outcome_scope_skipped "$suspended_label" "suspended"
+done < <(scope_suspended_labels)
+rm -f "$SCOPE_SUSPENDED_FILE"
 if [ "$TOTAL_SCOPES" -eq 0 ]; then
     order_outcome_set skipped "no bd bead scope was reaped"
 fi

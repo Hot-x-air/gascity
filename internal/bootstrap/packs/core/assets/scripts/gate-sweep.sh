@@ -80,7 +80,7 @@ sweep_scope() {
     elif [ "$SCOPE_NOT_BD" -eq 1 ]; then
         echo "gate-sweep: $SCOPE_LABEL is not a bd bead store; no gates to check there"
         return 0
-    elif [ "$SCOPE_SUSPENDED" -eq 1 ]; then
+    elif scope_suspended; then
         echo "gate-sweep: $SCOPE_LABEL is suspended; no gates to check there"
         return 0
     else
@@ -92,6 +92,10 @@ sweep_scope() {
         esac
     fi
     scope_bd gate check --type=timer --escalate || rc=$?
+    if scope_suspended; then
+        echo "gate-sweep: $SCOPE_LABEL is suspended; no gates to check there"
+        return 0
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "gate-sweep: timer gate check failed in $SCOPE_LABEL (exit $rc)" >&2
         FAILED_SCOPES="$FAILED_SCOPES $SCOPE_LABEL"
@@ -103,6 +107,7 @@ sweep_scope() {
 # controller keeps only the tail of a failing run's output, so the failed
 # stores are named again on the last stderr line.
 finish() {
+    rm -f "$SCOPE_SUSPENDED_FILE"
     if [ -n "$FAILED_SCOPES" ]; then
         echo "gate-sweep: timer gate check failed in:$FAILED_SCOPES" >&2
         exit 1

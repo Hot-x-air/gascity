@@ -8125,7 +8125,9 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
 //     ("rig:api") the way gc refuses a rig with no path binding;
 //   - refuses scopes listed in FAKE_SUSPENDED_SCOPES the way gc refuses an
-//     order run's bd call on a suspended proxied scope;
+//     order run's bd call on a suspended proxied scope; scopes listed in
+//     FAKE_SUSPENDED_AFTER_RESOLVE_SCOPES answer the database probe first, as
+//     a scope suspended between two calls does;
 //   - fails for scopes listed in FAKE_UNREACHABLE_SCOPES or in the
 //     unreachable-scopes file next to the stub (writeUnreachableScopesStub);
 //   - refuses `sql` for scopes listed in FAKE_SQL_UNSUPPORTED_SCOPES with
@@ -8207,6 +8209,17 @@ if [ "${1:-}" = "bd" ]; then
     *" $fake_scope "*)
       printf 'gc bd: %s is suspended; not running bd on it from an order run, which would restart its bd proxy and Dolt\n' "$fake_scope" >&2
       exit 1
+      ;;
+  esac
+  case " ${FAKE_SUSPENDED_AFTER_RESOLVE_SCOPES:-} " in
+    *" $fake_scope "*)
+      case "$*" in
+        *"SELECT DATABASE()"*) ;;
+        *)
+          printf 'gc bd: %s is suspended; not running bd on it from an order run, which would restart its bd proxy and Dolt\n' "$fake_scope" >&2
+          exit 1
+          ;;
+      esac
       ;;
   esac
   case " ${FAKE_UNBOUND_SCOPES:-} " in
@@ -13001,6 +13014,26 @@ func TestGateSweepSkipsStoresGcWillNotScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGateSweepSkipsARigSuspendedAfterItsProbe(t *testing.T) {
+	binDir, bdLog, env := gateSweepEnv(t)
+	writeGateSweepScopeBd(t, binDir, "")
+	env["GC_CALL_LOG"] = filepath.Join(t.TempDir(), "gc.log")
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
+	env["FAKE_SUSPENDED_AFTER_RESOLVE_SCOPES"] = "rig:api"
+
+	out, err := runScriptResult(t, coreScriptPath("gate-sweep.sh"), env)
+	if err != nil {
+		t.Fatalf("gate-sweep should exit 0 when a rig is suspended mid-run: %v\n%s", err, out)
+	}
+	if n := strings.Count(string(out), "gate-sweep: rig:api is suspended"); n != 1 {
+		t.Errorf("rig:api reported as suspended %d times, want 1:\n%s", n, out)
+	}
+	if strings.Contains(string(out), "timer gate check failed") {
+		t.Errorf("suspended refusal reported as a failed timer check:\n%s", out)
+	}
+	requireGateSweepChecked(t, readGateSweepLog(t, bdLog), "city", "rig:web")
 }
 
 // TestGateSweepFailsLoudWhenRigsCannotBeListed verifies that a sweep that
