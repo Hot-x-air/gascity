@@ -664,7 +664,7 @@ calls = 1
 [[count]]
 path = "cmd/gc/cmd_supervisor_processgroup_unix_test.go"
 resource = "subprocess"
-calls = 2
+calls = 1
 
 [[count]]
 path = "cmd/gc/cmd_supervisor_sdnotify_test.go"
