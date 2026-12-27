@@ -13,7 +13,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/formula"
-	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/molecule"
 )
 
@@ -60,7 +59,6 @@ retry = { max_attempts = 2 }
 // of an allowed formula, on the first and later attempts, though their
 // gc.step_id is the bare step id.
 func TestRoutedClaimAllowAdmitsRetryAndCheckSteps(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
 	filter, err := config.ParseRoutedClaimAllow([]string{"formula:mol-dog-*"})
 	if err != nil {
 		t.Fatalf("ParseRoutedClaimAllow: %v", err)

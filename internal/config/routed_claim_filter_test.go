@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,13 +119,12 @@ func TestRoutedClaimFilterJQMatchesGo(t *testing.T) {
 	f := agent.RoutedClaimFilter()
 	for _, tc := range routedFilterCases() {
 		row := routedFilterRow("x", "task", tc.labels, tc.md)
-		cmd := exec.Command("jq", f.jqPredicate())
-		cmd.Stdin = strings.NewReader(row)
-		got, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s: jq: %v: %s", tc.name, err, got)
+		script := "printf '%s' " + shellquote.Quote(row) + " | jq " + shellquote.Quote(f.jqPredicate())
+		got, stderr, exit := runShellCommandCapture(t, script, []string{"PATH=" + os.Getenv("PATH")})
+		if exit != 0 {
+			t.Fatalf("%s: jq: exit %d: %s", tc.name, exit, stderr)
 		}
-		if want := map[bool]string{true: "true", false: "false"}[tc.want]; strings.TrimSpace(string(got)) != want {
+		if want := map[bool]string{true: "true", false: "false"}[tc.want]; strings.TrimSpace(got) != want {
 			t.Errorf("%s: jq predicate = %s, want %s", tc.name, got, want)
 		}
 	}
@@ -338,7 +336,8 @@ func TestRoutedClaimAllowUnsetLeavesQueriesUnchanged(t *testing.T) {
 // pre-filter builders.
 func buildWorkQueryReference(a *Agent) string {
 	topo := QueryTopology{}
-	return shellquote.Join([]string{"sh", "-c",
+	return shellquote.Join([]string{
+		"sh", "-c",
 		standardAssignedWorkQueryScript(topo) +
 			poolDemandOriginGateScriptWithGraphAnchorFallback() +
 			poolDemandFirstRowFunctionScript(topo, RoutedClaimFilter{}) +
@@ -346,7 +345,8 @@ func buildWorkQueryReference(a *Agent) string {
 			`probe_assigned_graph_anchor_ready "$1"; ` +
 			graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
 			`probe_pool_demand "$1"; ` +
-			`printf "[]"`, "--", a.poolDemandTarget()})
+			`printf "[]"`, "--", a.poolDemandTarget(),
+	})
 }
 
 func TestRoutedClaimAllowPatchApplies(t *testing.T) {
