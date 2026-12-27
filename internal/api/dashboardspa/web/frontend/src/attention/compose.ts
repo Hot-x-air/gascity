@@ -33,6 +33,11 @@ export interface AttentionItem {
   actionable?: boolean;
   updatedAt?: string;
   /**
+   * Items sharing a queue keep the order their contributor gave them. They
+   * still take the positions the ranking above gives that set of items.
+   */
+  queue?: string;
+  /**
    * Freshness of the source this item was derived from, mirroring
    * AlertItem.provenance. Carried on `unavailable` items so a badge fed from a
    * stale cache read can be marked stale rather than rendered as live truth.
@@ -118,9 +123,13 @@ export function composeAttention(
     }
   }
 
-  const items = indexedItems
-    .sort((a, b) => compareAttentionItems(a.item, b.item) || a.index - b.index)
-    .map(({ item }) => item);
+  const contributed = indexedItems.map(({ item }) => item);
+  const items = keepQueueOrder(
+    indexedItems
+      .sort((a, b) => compareAttentionItems(a.item, b.item) || a.index - b.index)
+      .map(({ item }) => item),
+    contributed,
+  );
   const topLimit = options.topLimit ?? DEFAULT_TOP_LIMIT;
   const topItems = items.slice(0, topLimit);
   const overflowByDomain = groupOverflow(items.slice(topLimit));
@@ -146,6 +155,22 @@ function emptyDomainSummaries(): Record<AttentionDomain, AttentionDomainSummary>
 function highestSeverity(current: BadgeSeverity | null, next: BadgeSeverity): BadgeSeverity {
   if (current === 'attention' || next === 'attention') return 'attention';
   return 'watch';
+}
+
+function keepQueueOrder(
+  ranked: readonly AttentionItem[],
+  contributed: readonly AttentionItem[],
+): AttentionItem[] {
+  const queues = new Map<string, AttentionItem[]>();
+  for (const item of contributed) {
+    if (item.queue === undefined) continue;
+    const queue = queues.get(item.queue);
+    if (queue === undefined) queues.set(item.queue, [item]);
+    else queue.push(item);
+  }
+  return ranked.map((item) =>
+    item.queue === undefined ? item : (queues.get(item.queue)?.shift() ?? item),
+  );
 }
 
 function compareAttentionItems(a: AttentionItem, b: AttentionItem): number {
