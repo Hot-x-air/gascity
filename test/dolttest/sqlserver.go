@@ -76,7 +76,8 @@ type SQLServerSpec struct {
 	// Host. It is a test seam for forcing a lost race.
 	PickPort func() (int, error)
 	// SysProcAttr is the optional process attributes, for a server that has
-	// to lead its own process group.
+	// to lead its own process group. StartSQLServer adds the parent-death
+	// signal on Linux.
 	SysProcAttr *syscall.SysProcAttr
 }
 
@@ -127,7 +128,8 @@ func (s *SQLServer) Stop() {
 // process's server. StartSQLServer checks that its own process listens on the
 // port and retries on a fresh port when dolt lost it; any other early exit, or
 // no listener within a minute, fails the test with the tail of the server log.
-// The server is stopped when the test ends.
+// The server is stopped when the test ends, and on Linux the kernel stops it
+// if the test process dies without running cleanup.
 func StartSQLServer(t testing.TB, spec SQLServerSpec) *SQLServer {
 	t.Helper()
 	if spec.Dolt == "" || spec.Args == nil {
@@ -192,7 +194,7 @@ func startSQLServerOnPort(t testing.TB, spec SQLServerSpec, host, logPath string
 		env = os.Environ()
 	}
 	cmd.Env = append(slices.Clone(env), "DOLT_DISABLE_EVENT_FLUSH=true")
-	cmd.SysProcAttr = spec.SysProcAttr
+	cmd.SysProcAttr = sqlServerSysProcAttr(spec.SysProcAttr)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	startErr := cmd.Start()
 	// The child has its own descriptor; this one is not needed either way.

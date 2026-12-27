@@ -115,6 +115,7 @@ go_test(
         "compact_notify_cadence_test.go",
         "compact_pending_push_unsatisfiable_test.go",
         "compact_real_dolt_callbound_test.go",
+        "compact_real_dolt_kill_test.go",
         "compact_real_dolt_test.go",
         "compact_real_dolt_wiring_test.go",
         "compact_rig_endpoint_real_dolt_test.go",
