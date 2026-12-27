@@ -1060,8 +1060,7 @@ func TestDoHookClaimDrainAckOnNoWork(t *testing.T) {
 
 // TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace is the
 // post-merge regression for the federated claim race: when the discovery-
-// selected store still reports ready work at claim-time re-validation but every
-// claimable row is lost to another claimant before the mutation, the claim must
+// selected store reports ready work but every claimable row is lost to another claimant before the mutation, the claim must
 // drop that store and reselect across the remaining federated stores instead of
 // draining as "no work" while a later store still has claimable routed work.
 func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testing.T) {
@@ -1069,9 +1068,8 @@ func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testin
 		{dir: "city", env: []string{"GC_STORE=city"}},
 		{dir: "riga", env: []string{"GC_STORE=riga"}},
 	}
-	// Both stores report ready routed work on every query, so the selected
-	// store's claim-time re-validation succeeds; the only reason the city claim
-	// fails is the lost race below, not an emptied store.
+	// Both stores report ready routed work on every query; the only reason the
+	// city claim fails is the lost race below.
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
@@ -1084,13 +1082,14 @@ func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testin
 		}
 	}
 	var claimDir string
+	var claimEnv []string
 	ops := hookClaimOps{
-		Claim: func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 			if beadID == "hw-city" {
 				// Lost the race: a different worker already owns the city row.
 				return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-2", Metadata: map[string]string{"gc.routed_to": "worker"}}, false, nil
 			}
-			claimDir = dir
+			claimDir, claimEnv = dir, env
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
 		},
 		EmitClaimRejected: func(string, string, string) {},              // suppress event side effect
@@ -1118,6 +1117,9 @@ func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testin
 	if claimDir != "riga" {
 		t.Fatalf("winning claim ran against dir %q, want riga", claimDir)
 	}
+	if len(claimEnv) != 1 || claimEnv[0] != "GC_STORE=riga" {
+		t.Fatalf("winning claim ran with env %v, want [GC_STORE=riga]", claimEnv)
+	}
 }
 
 // TestClaimHookWorkReportsFederatedStoreErrorAfterPrimaryLosesRace is the
@@ -1139,8 +1141,8 @@ func TestClaimHookWorkReportsFederatedStoreErrorAfterPrimaryLosesRace(t *testing
 		{dir: "city", env: []string{"GC_STORE=city"}}, // primary (own) store
 		{dir: "riga", env: []string{"GC_STORE=riga"}}, // best-effort federated store
 	}
-	// The primary store always reports ready work, so discovery and claim-time
-	// re-validation both select it; the federated store errors whenever queried.
+	// The primary store always reports ready work, so discovery selects it; the
+	// federated store errors whenever queried.
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
@@ -1184,70 +1186,6 @@ func TestClaimHookWorkReportsFederatedStoreErrorAfterPrimaryLosesRace(t *testing
 	}
 	if !strings.Contains(stderr.String(), "riga") {
 		t.Fatalf("stderr = %q, want the unread federated store named", stderr.String())
-	}
-}
-
-// TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput covers the load-bearing
-// fallback-store handoff directly at the claim entrypoint: when the discovery-
-// selected store has emptied by claim-time re-validation, the claim mutation
-// must run against the LATER federated store's dir, env, and captured rows — not
-// the original selected store's coordinates.
-func TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput(t *testing.T) {
-	stores := []hookStore{
-		{dir: "city", env: []string{"GC_STORE=city"}},
-		{dir: "riga", env: []string{"GC_STORE=riga"}},
-	}
-	cityCalls := 0
-	run := func(_, dir string, _ []string) (string, error) {
-		switch dir {
-		case "city":
-			cityCalls++
-			if cityCalls == 1 {
-				// Discovery sees ready work in the city store...
-				return `[{"id":"hw-city","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
-			}
-			// ...but it has emptied by claim-time re-validation (and stays empty).
-			return `[]`, nil
-		case "riga":
-			return `[{"id":"hw-riga","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
-		default:
-			t.Fatalf("unexpected store dir %q", dir)
-			return "", nil
-		}
-	}
-	var claimDir string
-	var claimEnv []string
-	ops := hookClaimOps{
-		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
-			claimDir, claimEnv = dir, env
-			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
-		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
-	}
-	opts := hookClaimOptions{
-		Assignee:           "worker-1",
-		IdentityCandidates: []string{"worker-1"},
-		RouteTargets:       []string{"worker"},
-		JSON:               true,
-	}
-
-	var stdout, stderr bytes.Buffer
-	code := claimHookWorkWithRunner("bd ready --json", "city", stores[0].env, stores, opts, ops, run, func(string, error) {}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("claimHookWorkWithRunner = %d, want 0; stderr=%s", code, stderr.String())
-	}
-	var result hookClaimJSONResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		t.Fatalf("stdout is not JSON: %v\nraw: %s", err, stdout.String())
-	}
-	if result.BeadID != "hw-riga" {
-		t.Fatalf("claim result = %+v, want hw-riga (fallback store's captured row)", result)
-	}
-	if claimDir != "riga" {
-		t.Fatalf("claim ran against dir %q, want riga (fallback store dir)", claimDir)
-	}
-	if len(claimEnv) != 1 || claimEnv[0] != "GC_STORE=riga" {
-		t.Fatalf("claim ran with env %v, want [GC_STORE=riga] (fallback store env)", claimEnv)
 	}
 }
 

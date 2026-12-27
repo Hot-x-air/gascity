@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -586,6 +587,8 @@ func hookRigLegRunner(cityPath string, cfg *config.City, stores []hookStore, run
 		return run
 	}
 	secondary := stores[1:]
+	// hookReadAheadRunner reads the legs at the same time.
+	var downMu sync.Mutex
 	down := make(map[string]bool, len(secondary))
 	return func(command, dir string, env []string) (string, error) {
 		out, err := run(command, dir, env)
@@ -596,11 +599,13 @@ func hookRigLegRunner(cityPath string, cfg *config.City, stores []hookStore, run
 		if rig == "" {
 			return out, err
 		}
+		downMu.Lock()
 		unavailable, asked := down[rig]
 		if !asked {
 			unavailable = hookRigRuntimeUnavailable(cityPath, cfg, rig)
 			down[rig] = unavailable
 		}
+		downMu.Unlock()
 		if !unavailable {
 			return out, err
 		}
@@ -701,8 +706,8 @@ func (e *hookSecondaryStoreFailure) Unwrap() []error {
 }
 
 // hookStoreFailureReport reports the failed reads of one hook invocation. The
-// claim loop reads its stores more than once (paced retries, the claim-time
-// re-validation, a reselection after a lost race), and one unreadable store is
+// claim loop reads its stores more than once (paced retries, a reselection
+// after a lost race), and one unreadable store is
 // one fact, so each store is reported once per invocation.
 //
 // A failed query is recorded through emit, the work-query-failure event: the
@@ -1019,69 +1024,58 @@ func hookRankCandidate(row map[string]any) hookCandidateRank {
 	return rank
 }
 
-// claimStoreWithFallback re-validates the discovery-selected store for
-// claim-time freshness, then falls back to federated re-selection across all
-// stores when that store has emptied since discovery. It exists because
-// gc hook --claim selects the first store with ready work, then must commit to
-// one store for the claim mutation. Re-running only the selected store would
-// drain as "no work" whenever its claimable row was taken between discovery and
-// claim — even though a later federated store still has ready routed work. The
-// returned output is the work-query result the claim should act on, paired with
-// the store it came from so the mutation runs against that store's bd context.
-// (The narrow window between this re-validation and the bd update --claim is
-// still handled by the claim itself skipping rows it cannot take.)
-//
-// A re-validation error on the selected store is returned as itself only when
-// that store is the primary (own) store. A secondary store erroring at claim
-// time falls through to re-selection, which reads every store again under
-// bestStoreWithWork's rules: work in a store that answers is taken, and with no
-// work anywhere that store's failed read is the answer.
-//
-// # One leg means nothing to fall back TO, so there is nothing to re-validate
-//
-// The whole reason to re-read is the LATER store: draining as "no work" when a
-// federated peer still has ready routed work is the strand this exists to
-// prevent. A single-leg fan-out — every federated city after S3, where the
-// primary's reader answers for the whole plan — has no later store, so the
-// second read can only pay another full city-wide query for a row the claim
-// itself re-checks anyway (`bd update --claim` skips rows it cannot take). On
-// mc's topology that read is the more expensive half of the claim.
-//
-// discovered is the output selection already read from this store, moments ago.
-//
-// noted is forwarded to bestStoreWithWork for its failed-secondary reports.
-func claimStoreWithFallback(command string, stores []hookStore, selected, primary hookStore, discovered string, run hookStoreRunner, noted ...hookStoreFailureNote) (string, hookStore, error) {
-	if len(stores) == 1 {
-		return discovered, selected, nil
+// hookReadAheadRunner wraps run so that the first read of any store starts the
+// first read of every store at once: a claim over the city and rig stores then
+// waits for its slowest read, not for their sum (gc-snsf.212.1). Each store's
+// first read is answered from that start. A later one (a retry, or a
+// reselection after a lost claim) runs anew and sees fresh rows. run must be
+// safe for concurrent use. The returned wait blocks until the reads started
+// here have returned; end their context first.
+func hookReadAheadRunner(command string, stores []hookStore, run hookStoreRunner) (hookStoreRunner, func()) {
+	var reads sync.WaitGroup
+	if len(stores) < 2 {
+		return run, reads.Wait
 	}
-	selectedOut, err := run(hookStoreCommand(selected, command), selected.dir, selected.env)
-	if err != nil {
-		if sameHookStore(selected, primary) {
-			return "", hookStore{}, err
+	type answer struct {
+		out string
+		err error
+	}
+	var first []chan answer // by store; nil once answered
+	return func(asked, dir string, env []string) (string, error) {
+		if first == nil {
+			first = make([]chan answer, len(stores))
+			for i, st := range stores {
+				ch := make(chan answer, 1)
+				first[i] = ch
+				reads.Add(1)
+				go func() {
+					defer reads.Done()
+					out, err := run(hookStoreCommand(st, command), st.dir, st.env)
+					ch <- answer{out, err}
+				}()
+			}
 		}
-		return bestStoreWithWork(command, stores, primary, run, noted...)
-	}
-	ready := filterUnreadyHookCandidates(normalizeWorkQueryOutput(strings.TrimSpace(selectedOut)), time.Now())
-	if workQueryHasReadyWork(ready) {
-		return selectedOut, selected, nil
-	}
-	return bestStoreWithWork(command, stores, primary, run, noted...)
+		leg := hookStore{dir: dir, env: env}
+		for i, st := range stores {
+			if first[i] != nil && sameHookStore(st, leg) && asked == hookStoreCommand(st, command) {
+				got := <-first[i]
+				first[i] = nil
+				return got.out, got.err
+			}
+		}
+		return run(asked, dir, env)
+	}, reads.Wait
 }
 
 // hookClaimReadsPerTick counts the work-query runs one claim attempt performs
-// over a given leg set: one to select, and one to re-validate unless there is
-// nothing to fall back to. It exists so the cost this slice removes is asserted
-// rather than described (TestFederatedClaimTickIssuesOneWorkQueryRun).
+// over a given leg set: one per leg.
 //
 // It is a CEILING, not a measurement. A tier-0 hit in the primary store
-// short-circuits bestStoreWithWork before the later legs run, and each RUN is
-// itself a tier ladder that exits on its first hit — so a real tick reads this
-// many times or fewer, never more. Do not quote it as an observed number.
+// short-circuits bestStoreWithWork before the later legs are asked, and each
+// RUN is itself a tier ladder that exits on its first hit. Do not quote it as
+// an observed number.
 func hookClaimReadsPerTick(stores []hookStore) int {
-	if len(stores) == 1 {
-		return 1
-	}
-	return len(stores) + 1
+	return len(stores)
 }
 
 // isZeroHookStore reports whether s is the zero hookStore that bestStoreWithWork
