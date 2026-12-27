@@ -12475,6 +12475,51 @@ func TestReconcileSessionBeads_MaxSessionAgeKillsAgedSession(t *testing.T) {
 	}
 }
 
+// Kills a stop or restart that trusts the loop's "no drain ack" snapshot: an
+// ack written after it would be destroyed with the runtime (gc-tneb1lz).
+func TestReconcileSessionBeadsLateDrainAckSurvivesCompetingStop(t *testing.T) {
+	for _, tc := range []string{"max-age", "idle-timeout", "restart-requested"} {
+		t.Run(tc, func(t *testing.T) {
+			env := newReconcilerTestEnv(t)
+			env.cfg = &config.City{Agents: []config.Agent{{Name: "witness"}}}
+			env.addDesired("witness", "witness", true)
+			session := env.createSessionBead("witness", "witness")
+			env.markSessionActive(&session)
+			env.setSessionMetadata(&session, map[string]string{
+				"creation_complete_at": env.clk.Now().Add(-6 * time.Hour).UTC().Format(time.RFC3339),
+			})
+			maxAge := newMaxSessionAgeTracker()
+			idle := newFakeIdleTracker()
+			switch tc {
+			case "max-age":
+				maxAge.setConfig("witness", 5*time.Hour, 0)
+			case "idle-timeout":
+				idle.setTimeout("witness", time.Minute)
+			case "restart-requested":
+				env.setSessionMetadata(&session, map[string]string{"restart_requested": "true"})
+			}
+			// The snapshot rules the ack out, the live read finds it.
+			sp := &fleetReadFake{Fake: env.sp, unset: true}
+			if err := env.sp.SetMeta("witness", "GC_DRAIN_ACK", "1"); err != nil {
+				t.Fatal(err)
+			}
+
+			reconcileSessionBeadsTraced(
+				context.Background(), env.city, []beads.Bead{session}, env.desiredState,
+				configuredSessionNames(env.cfg, "", env.store), env.cfg, sp,
+				env.store, newDrainOps(sp), nil, nil, nil, env.dt, map[string]int{"witness": 1}, false, nil, "",
+				idle, env.clk, env.rec, 0, 0, &env.stdout, &env.stderr, nil,
+				withMaxSessionAgeTracker(maxAge),
+				withAsyncDrainAckStopTracker(env.stops),
+			)
+
+			if !env.sp.IsRunning("witness") {
+				t.Fatalf("seat with a late drain ack was stopped; stderr=%q", env.stderr.String())
+			}
+		})
+	}
+}
+
 // TestReconcileSessionBeads_MaxSessionAgeRespectsUserHold guards the
 // session_reconciler.go max-session-age block: a session with a future
 // held_until (set by `gc session suspend`) must not be max-age killed.

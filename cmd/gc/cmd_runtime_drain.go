@@ -95,6 +95,18 @@ func (f *drainFlags) isRestartRequested(dops drainOps, name string) (bool, error
 	return dops.isRestartRequested(name)
 }
 
+// ackedBeforeStop reads the drain ack live ahead of a stop or restart that
+// would destroy the flag with the runtime, since the loop's drainFlags
+// snapshot may predate it. An acked seat is left to the next loop, which
+// records the drain (gc-tneb1lz).
+func ackedBeforeStop(dops drainOps, name string) bool {
+	if dops == nil {
+		return false
+	}
+	acked, _ := dops.isDrainAcked(name)
+	return acked
+}
+
 // providerDrainOps implements drainOps using runtime.Provider metadata.
 type providerDrainOps struct {
 	sp runtime.Provider
