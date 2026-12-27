@@ -80,6 +80,9 @@ sweep_scope() {
     elif [ "$SCOPE_NOT_BD" -eq 1 ]; then
         echo "gate-sweep: $SCOPE_LABEL is not a bd bead store; no gates to check there"
         return 0
+    elif [ "$SCOPE_SUSPENDED" -eq 1 ]; then
+        echo "gate-sweep: $SCOPE_LABEL is suspended; no gates to check there"
+        return 0
     else
         case "$SCOPE_LAST_ERROR" in
             *"is declared but has no path binding"*)

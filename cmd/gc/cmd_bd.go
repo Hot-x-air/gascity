@@ -536,6 +536,11 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// Before any store work: the guards below read the scope through bd.
+	if msg, refused := orderRunBdRefusal(cityPath, cfg, target.ScopeRoot); refused {
+		fmt.Fprintf(stderr, "gc bd: %s\n", msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// A `--metadata @file` is read once, here, and every check below and bd
 	// read that private copy (bd_metadata_file_pin.go).
 	bdArgs, unpinMetadata, err := bdPinMetadataFiles(target.ScopeRoot, bdArgs)

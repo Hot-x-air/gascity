@@ -51,6 +51,16 @@ title = "Inspect {{convoy_id}}"
 	if got := inv.Vars[ConvoyIDVar]; got != inv.InputConvoy {
 		t.Fatalf("vars[%s] = %q, want %q", ConvoyIDVar, got, inv.InputConvoy)
 	}
+	if !inv.MintedInputConvoy {
+		t.Fatal("MintedInputConvoy = false for a bead target, want true")
+	}
+	given, err := PrepareInvocation(context.Background(), beadstest.Work(store), "work", []string{dir}, inv.InputConvoy, nil)
+	if err != nil {
+		t.Fatalf("PrepareInvocation on a convoy: %v", err)
+	}
+	if given.MintedInputConvoy || given.InputConvoy != inv.InputConvoy {
+		t.Fatalf("invocation on a convoy = %+v, want that convoy, not minted", given)
+	}
 	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: beadstest.Work(store)}, inv.InputConvoy, true)
 	if err != nil {
 		t.Fatalf("Members: %v", err)

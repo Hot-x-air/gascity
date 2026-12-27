@@ -140,11 +140,7 @@ func CheckListRevisionFidelity(store Store) error {
 // not followed through its own resolve targets: a wrapper there may be the
 // list path being checked.
 func listLive(store Store, ids []string) ([]Bead, error) {
-	query := ListQuery{IDs: ids, TierMode: TierBoth, Live: true}
-	if cache, ok := followConditionalWritesResolveTarget(store).(*CachingStore); ok {
-		return cache.Backing().List(query)
-	}
-	return store.List(query)
+	return ListPastCache(store, ListQuery{IDs: ids})
 }
 
 // ListRevisionCheckIsCheap reports whether CheckListRevisionFidelity over store

@@ -222,3 +222,99 @@ func TestNudgeOnRouteSeqCutAndCreatedEvents(t *testing.T) {
 		}
 	})
 }
+
+// TestNudgeOnRouteNudgesEachTargetOncePerRun keeps the work of a run
+// proportional to the pools that got work, not to pools times routed beads.
+// The nudge text names no bead, so a second one in the same run tells a member
+// nothing new.
+func TestNudgeOnRouteNudgesEachTargetOncePerRun(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; nudge-on-route.sh requires it")
+	}
+
+	dir := t.TempDir()
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	events := strings.Join([]string{
+		`{"seq":1,"type":"bead.created","payload":{"bead":{"id":"ga-a","metadata":{"gc.routed_to":"builder"}}}}`,
+		`{"seq":2,"type":"bead.created","payload":{"bead":{"id":"ga-b","metadata":{"gc.routed_to":"builder"}}}}`,
+		`{"seq":3,"type":"bead.created","payload":{"bead":{"id":"ga-c","metadata":{"gc.routed_to":"solo"}}}}`,
+		`{"seq":4,"type":"bead.created","payload":{"bead":{"id":"ga-d","metadata":{"gc.routed_to":"absent"}}}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(eventsPath, []byte(events), 0o644); err != nil {
+		t.Fatalf("write events: %v", err)
+	}
+	// A nudge to a target with a marker file fails.
+	if err := os.WriteFile(filepath.Join(dir, "absent"), nil, 0o644); err != nil {
+		t.Fatalf("write failure marker: %v", err)
+	}
+	stateDir := filepath.Join(dir, "state")
+	binDir, logPath := fakeGCBin(t, cascadeFake{
+		eventsPath: eventsPath,
+		failDir:    dir,
+		members:    map[string][]string{"builder": {"builder-1", "builder-2"}},
+	}.body())
+
+	out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
+		[]string{"GC_PACK_STATE_DIR=" + stateDir})
+	if err != nil {
+		t.Fatalf("nudge-on-route.sh failed: %v\n%s", err, out)
+	}
+	for _, target := range []string{"builder-1", "builder-2", "solo", "absent"} {
+		if got := countNudgesTo(t, logPath, target); got != 1 {
+			_, logged := countNudges(t, logPath)
+			t.Errorf("nudges to %s = %d, want 1; gc calls:\n%s", target, got, logged)
+		}
+	}
+
+	state, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-state.json"))
+	if err != nil {
+		t.Fatalf("read dedup state: %v", err)
+	}
+	for _, key := range []string{"ga-a|builder", "ga-b|builder", "ga-c|solo"} {
+		if !strings.Contains(string(state), key) {
+			t.Errorf("dedup state lacks %q: %s", key, state)
+		}
+	}
+	if strings.Contains(string(state), "ga-d|absent") {
+		t.Errorf("dedup state records a routing whose nudge failed: %s", state)
+	}
+}
+
+// TestNudgeOnRouteKilledRunDoesNotRepeat pins that a run records its place
+// before the first nudge. The controller kills an order at its timeout, and a
+// run that saves its place only at the end starts from the same events every
+// time after that, nudging the same sessions again and never catching up.
+func TestNudgeOnRouteKilledRunDoesNotRepeat(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; nudge-on-route.sh requires it")
+	}
+
+	dir := t.TempDir()
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	event := `{"seq":5,"type":"bead.created","payload":{"bead":{"id":"ga-a","metadata":{"gc.routed_to":"builder"}}}}` + "\n"
+	if err := os.WriteFile(eventsPath, []byte(event), 0o644); err != nil {
+		t.Fatalf("write events: %v", err)
+	}
+	stateDir := filepath.Join(dir, "state")
+	fake := cascadeFake{
+		eventsPath: eventsPath,
+		failDir:    dir,
+		members:    map[string][]string{"builder": {"builder-1", "builder-2"}},
+	}.body()
+	// The first nudge kills the script that sent it, as a timeout would.
+	killed := filepath.Join(dir, "killed")
+	fake = `if [ "$2" = "nudge" ] && [ ! -e '` + killed + `' ]; then : > '` + killed + `'; kill -9 "$PPID"; exit 0; fi
+` + fake
+	binDir, logPath := fakeGCBin(t, fake)
+	env := []string{"GC_PACK_STATE_DIR=" + stateDir}
+
+	if out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys, env); err == nil {
+		t.Fatalf("first run succeeded, want it killed at its first nudge\n%s", out)
+	}
+	if out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys, env); err != nil {
+		t.Fatalf("second run failed: %v\n%s", err, out)
+	}
+	if got, logged := countNudges(t, logPath); got != 1 {
+		t.Fatalf("nudges = %d, want 1: the second run must not repeat the killed run's events; gc calls:\n%s", got, logged)
+	}
+}

@@ -2,6 +2,7 @@ package fsys
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,52 @@ var atomicWriteNonce uint64
 // is on the same filesystem (required for atomic rename on POSIX). Permissions
 // are enforced on the temp file before the rename so the final path is never
 // visible with a wider mode (no write-then-chmod window).
+//
+// Atomic is not durable: after a crash or power loss the rename can survive
+// while the temp file's data blocks do not, leaving a file of the right length
+// whose tail reads as NUL bytes. State whose loss breaks the city uses
+// [WriteFileAtomicDurable].
 func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomic(fs, path, data, perm, false)
+}
+
+// ErrSyncUnsupported reports that a durable write was asked of a file system
+// that cannot force data to stable storage (it does not implement [Syncer]).
+var ErrSyncUnsupported = errors.New("filesystem cannot sync to stable storage")
+
+// CommittedWriteError reports that WriteFileAtomicDurable renamed the new
+// content into place, then failed to sync its parent directory. Readers see
+// the new content, but the rename may not survive an unclean stop, so callers
+// must not treat this as "nothing was written" and roll back side effects.
+type CommittedWriteError struct {
+	Path string
+	Err  error
+}
+
+// Error reports the directory sync failure and the directory involved.
+func (e *CommittedWriteError) Error() string {
+	return fmt.Sprintf("syncing directory of %s: %v", e.Path, e.Err)
+}
+
+// Unwrap returns the directory sync error.
+func (e *CommittedWriteError) Unwrap() error { return e.Err }
+
+// WriteFileAtomicDurable is [WriteFileAtomic] that survives an unclean stop:
+// it syncs the temp file before the rename, so the new name never points at
+// unwritten blocks, and syncs the parent directory after it, so the rename
+// itself is on stable storage. A failure after the rename (the directory
+// sync) is returned as a [*CommittedWriteError], and the new content is
+// already in place.
+//
+// It returns [ErrSyncUnsupported], without writing, when fs is not a [Syncer].
+func WriteFileAtomicDurable(fs FS, path string, data []byte, perm os.FileMode) error {
+	if _, ok := fs.(Syncer); !ok {
+		return fmt.Errorf("writing %s: %w", path, ErrSyncUnsupported)
+	}
+	return writeFileAtomic(fs, path, data, perm, true)
+}
+
+func writeFileAtomic(fs FS, path string, data []byte, perm os.FileMode, durable bool) error {
 	nonce := time.Now().UnixNano() + int64(atomic.AddUint64(&atomicWriteNonce, 1))
 	suffix := strconv.Itoa(os.Getpid()) + "." + strconv.FormatInt(nonce, 36)
 	tmp := path + ".tmp." + suffix
@@ -35,9 +81,23 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 		_ = fs.Remove(tmp)
 		return fmt.Errorf("chmod temp file: %w", err)
 	}
+	var syncer Syncer
+	if durable {
+		syncer = fs.(Syncer) // checked by WriteFileAtomicDurable
+		if err := syncer.SyncFile(tmp); err != nil {
+			_ = fs.Remove(tmp)
+			return fmt.Errorf("syncing temp file: %w", err)
+		}
+	}
 	if err := fs.Rename(tmp, path); err != nil {
 		_ = fs.Remove(tmp)
 		return fmt.Errorf("renaming temp file: %w", err)
+	}
+	if durable {
+		dir := filepath.Dir(path)
+		if err := syncer.SyncDir(dir); err != nil {
+			return &CommittedWriteError{Path: dir, Err: err}
+		}
 	}
 	sweepDeadAtomicOrphans(fs, path)
 	return nil

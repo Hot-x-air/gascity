@@ -1006,6 +1006,20 @@ func (p *Provider) SetMeta(name, key, value string) error {
 	return err
 }
 
+// SnapshotUnset reads keys of every session at once, for a caller that would
+// otherwise make one [Provider.GetMeta] per session to learn that a flag is not
+// there. The answer it returns is only ever negative: true says session name
+// did not carry key at this read and this provider has not written to it since;
+// false says "ask GetMeta". A write by another process after this read is not
+// seen.
+func (p *Provider) SnapshotUnset(keys ...string) (func(name, key string) bool, error) {
+	snap, err := p.tm.snapshotEnvironment(keys)
+	if err != nil {
+		return nil, err
+	}
+	return snap.unset, nil
+}
+
 // GetMeta retrieves a value from the named session's tmux environment.
 // Returns ("", nil) only when the session answered that the key is not set.
 // A missing session wraps [runtime.ErrSessionNotFound]; any other failure

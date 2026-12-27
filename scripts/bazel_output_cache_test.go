@@ -27,7 +27,7 @@ const (
 	llvmArchiveCheckStep = "llvm-fetched"
 	runnerCacheSaveStep  = "Save Bazel runner cache"
 	// The lane's runner cache saves are push-to-main runs of the unit lane.
-	runnerCacheSaveScope = "always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+	runnerCacheSaveScope = "always() && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && github.event_name == 'push' && github.ref == 'refs/heads/main' && "
 )
 
 type compositeAction struct {

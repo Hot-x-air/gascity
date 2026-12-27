@@ -149,10 +149,11 @@ advance_seq() {
     printf '%s\n' "$HEAD_SEQ" > "$_tmp"
     mv -f "$_tmp" "$SEQ_FILE"
 }
-if [ -z "$PAIRS" ]; then
-    advance_seq
-    exit 0
-fi
+# Record the place before the first nudge. The controller kills this order at
+# its timeout; a mark saved only after the last nudge would make every later
+# run start from the same events and nudge the same sessions again.
+advance_seq
+[ -n "$PAIRS" ] || exit 0
 
 # Load dedup state (object mapping "<bead>|<routed_to>" -> ISO timestamp).
 # A missing or corrupt file resets to an empty object rather than failing.
@@ -161,6 +162,11 @@ echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
+# Each target is nudged once per run, however many beads were routed to it:
+# the message names no bead, and one nudge per bead and member grows as
+# routed beads times pool size.
+OK_TARGETS=" "
+FAILED_TARGETS=" "
 while IFS="$(printf '\t')" read -r bead_id routed_to; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
@@ -170,14 +176,22 @@ while IFS="$(printf '\t')" read -r bead_id routed_to; do
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
         continue
     fi
-    if nudge_routed_target "$routed_to"; then
-        STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
-        NUDGED=$((NUDGED + 1))
-    fi
+    case "$FAILED_TARGETS" in *" $routed_to "*) continue ;; esac
+    case "$OK_TARGETS" in
+        *" $routed_to "*) ;;
+        *)
+            if ! nudge_routed_target "$routed_to"; then
+                FAILED_TARGETS="$FAILED_TARGETS$routed_to "
+                continue
+            fi
+            OK_TARGETS="$OK_TARGETS$routed_to "
+            ;;
+    esac
+    STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+    NUDGED=$((NUDGED + 1))
 done <<EOF
 $PAIRS
 EOF
-advance_seq
 
 # Prune entries older than RETENTION so the state file stays bounded.
 RETENTION_S="$(duration_to_seconds "$RETENTION")"

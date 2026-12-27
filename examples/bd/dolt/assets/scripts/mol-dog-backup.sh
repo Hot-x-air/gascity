@@ -447,6 +447,11 @@ while IFS= read -r SCOPE_SPEC; do
                 outcome_scope_skipped "$SCOPE_LABEL" "not a bd bead store"
                 continue
                 ;;
+            *"is suspended; not running bd on it from an order run"*)
+                echo "backup: $SCOPE_LABEL is suspended; skipped" >&2
+                outcome_scope_skipped "$SCOPE_LABEL" "suspended"
+                continue
+                ;;
         esac
         TOTAL=$((TOTAL + 1))
         append_failed_db "$SCOPE_LABEL(unreachable)"

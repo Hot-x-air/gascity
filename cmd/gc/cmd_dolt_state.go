@@ -57,6 +57,9 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				return errExit
 			}
 			state = keepRecordedInfraScope(stateFile, state)
+			if startedAt == "" {
+				state = providerServerStartedAt(stateFile, state)
+			}
 			if err := writeDoltRuntimeStateFile(stateFile, state); err != nil {
 				fmt.Fprintf(stderr, "gc dolt-state write-provider: %v\n", err) //nolint:errcheck
 				return errExit
@@ -658,6 +661,53 @@ func keepRecordedInfraScope(stateFile string, state doltRuntimeState) doltRuntim
 		return state
 	}
 	state.InfraScope = existing.InfraScope
+	return state
+}
+
+// doltProcessStartedAtFn reads a live process's wall-clock start time. It is a
+// variable so tests can pin it.
+var doltProcessStartedAtFn = doltProcessStartedAt
+
+// doltProcessStartedAt derives pid's start time from /proc: boot time plus the
+// start ticks in /proc/<pid>/stat at USER_HZ (100 on every Linux gc supports),
+// so it can be off by about a second. ok is false off Linux or when either read
+// fails.
+func doltProcessStartedAt(pid int) (time.Time, bool) {
+	if pid <= 0 {
+		return time.Time{}, false
+	}
+	ticks := readProcStartTimeTicks(pid)
+	if ticks == 0 {
+		return time.Time{}, false
+	}
+	booted, err := hostBootTime()
+	if err != nil || booted.IsZero() {
+		return time.Time{}, false
+	}
+	const userHZ = 100
+	return booted.Add(time.Duration(ticks) * time.Second / userHZ), true
+}
+
+// providerServerStartedAt sets started_at when the provider script gave none.
+// The script's save_state rewrites the state from flags on every start AND on
+// every ensure-ready against an already-running server, so stamping "now"
+// there moved started_at forward while the server kept running: the hq state
+// said 01:05Z for a pid that had started about 05:37Z the day before
+// (gc-snsf.248). A running server's own start time wins; when it cannot be
+// read, a started_at already recorded for the same pid is kept; only a new
+// or stopped server takes "now".
+func providerServerStartedAt(stateFile string, state doltRuntimeState) doltRuntimeState {
+	if !state.Running || state.PID <= 0 {
+		return state
+	}
+	if started, ok := doltProcessStartedAtFn(state.PID); ok {
+		state.StartedAt = started.UTC().Format(time.RFC3339)
+		return state
+	}
+	existing, err := readDoltRuntimeStateFile(stateFile)
+	if err == nil && existing.Running && existing.PID == state.PID && existing.StartedAt != "" {
+		state.StartedAt = existing.StartedAt
+	}
 	return state
 }
 

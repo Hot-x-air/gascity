@@ -57,7 +57,7 @@ func TestOpenAPIBreakingGateRunsInTheBazelUnitLane(t *testing.T) {
 	}
 	// Pull requests and merge groups (the merge queue) have a base; a merge
 	// group's is merge_group.base_sha, the commit the entry is queued onto.
-	if want := "(github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.lane == 'unit'"; base.If != want {
+	if want := "(github.event_name == 'pull_request' || github.event_name == 'merge_group') && (matrix.lane == 'unit' || matrix.suite == 'unit')"; base.If != want {
 		t.Errorf("%s base spec step if = %q, want %q", bazelMultiLaneWorkflow, base.If, want)
 	}
 	if got, want := base.Env["BASE_SHA"], "${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || needs.rbe.outputs.base-sha }}"; got != want {

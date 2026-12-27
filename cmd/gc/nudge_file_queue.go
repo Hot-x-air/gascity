@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -151,13 +152,12 @@ func nudgeQueueHasWork(state *nudgeQueueState) bool {
 
 // maintainNudgeQueue runs the whole-queue recovery passes in the lock: lapsed
 // leases return to pending, items past their deadline are dead-lettered (their
-// shadow debts taken by ledger), and dead letters and retired items age out.
+// shadow debts taken by ledger), and dead letters age out.
 // It is pure: it touches no store.
 func maintainNudgeQueue(state *nudgeQueueState, ledger *nudgeShadowLedger, now, deadline time.Time, clk clock.Clock) {
 	recoverExpiredInFlightNudgesWithClock(state, ledger, now, deadline, clk)
 	pruneExpiredQueuedNudgesWithClock(state, ledger, now, deadline, clk)
 	pruneDeadQueuedNudgesWithClock(state, now, deadline, clk)
-	pruneRetiredQueuedNudges(state, now)
 }
 
 func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool) ([]queuedNudge, error) {
@@ -603,6 +603,46 @@ func takeQueuedNudgesByID(items []queuedNudge, id string, removed []queuedNudge)
 }
 
 func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStore, item queuedNudge, clk clock.Clock) error {
+	_, err := enqueueQueuedNudgeUnless(cityPath, store, item, clk, nil)
+	return err
+}
+
+// absorbQueuedNudge marks the first pending item standsIn accepts as standing
+// for one more request (Item.Coalesced), and reports whether there was one.
+func absorbQueuedNudge(state *nudgeQueueState, standsIn func(existing queuedNudge) bool) bool {
+	for i := range state.Pending {
+		if standsIn(state.Pending[i]) {
+			state.Pending[i].Coalesced = true
+			return true
+		}
+	}
+	return false
+}
+
+// enqueueQueuedNudgeUnless queues item unless a pending item standsIn accepts
+// is there when the queue write runs, and reports whether one was. A nil
+// standsIn always queues.
+func enqueueQueuedNudgeUnless(cityPath string, store beads.NudgesStore, item queuedNudge, clk clock.Clock, standsIn func(existing queuedNudge) bool) (bool, error) {
+	absorbed := false
+	if standsIn != nil {
+		// Look first, so an absorbed request creates no shadow bead. The queue
+		// write below looks again: another sender may queue a copy meanwhile.
+		now := clk.Now()
+		ledger := newNudgeShadowLedger(now)
+		err := updateNudgeQueueState(cityPath, "coalesce", func(state *nudgeQueueState) error {
+			ledger.reset()
+			maintainNudgeQueue(state, ledger, now, clk.Now().Add(nudgeEnqueueMaintenanceBudget), clk)
+			absorbed = absorbQueuedNudge(state, standsIn)
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
+		if absorbed {
+			return true, nil
+		}
+	}
 	ownStore := false
 	var opened beads.Store
 	if store.Store == nil {
@@ -614,7 +654,19 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 	}
 	beadID, created, err := ensureQueuedNudgeBead(store, item)
 	if err != nil {
-		return err
+		return false, err
+	}
+	rollbackShadow := func() error {
+		if !created || store.Store == nil || beadID == "" {
+			return nil
+		}
+		// Roll back the leaked shadow bead through the nudge front door, which
+		// stamps the canonical close_reason before Close so BdStore.Close can
+		// forward it as `bd close --reason` and satisfy validation.on-close=error.
+		if rbErr := nudgeFrontDoor(store).RollbackEnqueue(beadID); rbErr != nil {
+			return fmt.Errorf("rollback nudge bead %q: %w", beadID, rbErr)
+		}
+		return nil
 	}
 	if beadID != "" {
 		item.BeadID = beadID
@@ -623,11 +675,37 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 	ledger := newNudgeShadowLedger(now)
 	err = updateNudgeQueueState(cityPath, "enqueue", func(state *nudgeQueueState) error {
 		ledger.reset()
+		absorbed = false
 		// The budget runs from this run's start, not from now: a run that
 		// waited for the lock still has its whole budget to supersede.
 		deadline := clk.Now().Add(nudgeEnqueueMaintenanceBudget)
 		maintainNudgeQueue(state, ledger, now, deadline, clk)
 		if queuedNudgeExists(state, item.ID) {
+			// A duplicate already in flight or dead stays idempotently present.
+			// If the ID is only in Pending it may be the shadow this enqueue just
+			// saved and the recovery hook just rebuilt: drop that copy so the
+			// enqueue's own fields are stored and it still supersedes older
+			// same-reference entries below.
+			inPending := false
+			for _, existing := range state.Pending {
+				if existing.ID == item.ID {
+					inPending = true
+					break
+				}
+			}
+			if !inPending {
+				return nil
+			}
+			filtered := state.Pending[:0]
+			for _, existing := range state.Pending {
+				if existing.ID != item.ID {
+					filtered = append(filtered, existing)
+				}
+			}
+			state.Pending = filtered
+		}
+		if standsIn != nil && absorbQueuedNudge(state, standsIn) {
+			absorbed = true
 			return nil
 		}
 		if err := dropRetiredDebtsOnShadow(state, item, clk.Now()); err != nil {
@@ -682,20 +760,21 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 		return nil
 	})
 	if err != nil {
-		if created && store.Store != nil && beadID != "" {
-			// Roll back the leaked shadow bead through the nudge front door, which
-			// stamps the canonical close_reason before Close so BdStore.Close can
-			// forward it as `bd close --reason` and satisfy validation.on-close=error.
-			// Preserve the original enqueue error, but return rollback failures too
-			// so leaked open nudge beads are diagnosable.
-			if rbErr := nudgeFrontDoor(store).RollbackEnqueue(beadID); rbErr != nil {
-				err = errors.Join(err, fmt.Errorf("rollback nudge bead %q: %w", beadID, rbErr))
-			}
+		// Preserve the original enqueue error, but return rollback failures too
+		// so leaked open nudge beads are diagnosable.
+		if rbErr := rollbackShadow(); rbErr != nil {
+			err = errors.Join(err, rbErr)
 		}
-		return err
+		return false, err
 	}
 	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
-	return nil
+	if absorbed {
+		// The request is queued whatever becomes of the unused shadow.
+		if rbErr := rollbackShadow(); rbErr != nil && nudgeWarningWriter != nil {
+			fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: %v\n", rbErr) //nolint:errcheck // best-effort warning
+		}
+	}
+	return absorbed, nil
 }
 
 // errNudgeShadowRetiring refuses to queue an item on the shadow of an earlier,
@@ -883,15 +962,29 @@ func runNudgeQueueMaintenanceSweepWithStore(cityPath string, store beads.NudgesS
 		return nil
 	}
 	ledger := newNudgeShadowLedger(now)
+	var dropped []queuedNudge
 	if err := updateNudgeQueueState(cityPath, "maintain", func(state *nudgeQueueState) error {
 		ledger.reset()
 		maintainNudgeQueue(state, ledger, now, now.Add(nudgeMaintenanceSweepBudget), clock.Real{})
+		dropped = pruneRetiredQueuedNudges(state, now)
 		// The controller also pays the debts other payers left: a crash, a
 		// spent budget, a failing store.
 		takeDueNudgeShadowDebts(state, ledger, len(ledger.taken)+nudgeShadowPayBatch)
 		return nil
 	}); err != nil {
 		return err
+	}
+	// The callback may have run speculatively or retried the lock. Only
+	// report drops from the transaction that actually committed.
+	for _, item := range dropped {
+		if nudgeWarningWriter != nil {
+			detail := item.Shadow.LastError
+			if detail == "" {
+				detail = "no payment error recorded"
+			}
+			fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: dropping acked nudge %q with shadow debt unpaid since %s: %s\n", //nolint:errcheck
+				item.ID, item.Shadow.At.Format(time.RFC3339), detail)
+		}
 	}
 	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeControllerPayBudget, now)
 	return nil
@@ -989,23 +1082,25 @@ func pruneDeadQueuedNudgesWithClock(state *nudgeQueueState, now, deadline time.T
 	state.Dead = filtered
 }
 
-// pruneRetiredQueuedNudges drops, with a warning, a retired item whose shadow
-// debt has gone unpaid for defaultQueuedNudgeTTL: the store has failed for a
-// day, and the stale-shadow sweep owns that shadow. This bounds the file.
-func pruneRetiredQueuedNudges(state *nudgeQueueState, now time.Time) {
+// pruneRetiredQueuedNudges drops retired items whose debt has gone unpaid for
+// defaultQueuedNudgeTTL. The stale-shadow sweep then owns those shadows. It
+// returns the dropped debts for the controller to report after commit.
+func pruneRetiredQueuedNudges(state *nudgeQueueState, now time.Time) []queuedNudge {
 	cutoff := now.Add(-defaultQueuedNudgeTTL)
 	filtered := state.Retired[:0]
+	var dropped []queuedNudge
 	for _, item := range state.Retired {
-		if item.Shadow == nil || item.Shadow.At.Before(cutoff) {
-			if item.Shadow != nil && nudgeWarningWriter != nil {
-				fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: dropping acked nudge %q whose shadow write has failed since %s: %s\n", //nolint:errcheck
-					item.ID, item.Shadow.At.Format(time.RFC3339), item.Shadow.LastError)
-			}
+		if item.Shadow == nil {
+			continue
+		}
+		if item.Shadow.At.Before(cutoff) {
+			dropped = append(dropped, item)
 			continue
 		}
 		filtered = append(filtered, item)
 	}
 	state.Retired = filtered
+	return dropped
 }
 
 func queuedNudgeExists(state *nudgeQueueState, id string) bool {
@@ -1029,6 +1124,39 @@ func queuedNudgeExists(state *nudgeQueueState, id string) bool {
 
 func sortQueuedNudges(state *nudgeQueueState) {
 	nudgequeue.SortState(state)
+}
+
+func init() {
+	nudgequeue.SetCorruptRecovery(recoverNudgeQueueFromShadows)
+}
+
+// recoverNudgeQueueFromShadows rebuilds pending entries from open gc:nudge
+// shadow beads after state.json was unreadable. It runs outside the queue
+// lock. The shadow stores message and delivery fields but not attempts, batch
+// or lease state or dead/retired history, so recovery is at-least-once: in-flight
+// entries and entries whose committed ack or dead-letter shadow write had not
+// settled return to pending.
+func recoverNudgeQueueFromShadows(cityPath string) (*nudgequeue.State, error) {
+	store, handle, err := openOwnedNudgeBeadStoreErr(cityPath)
+	if handle != nil {
+		defer closeBeadStoreHandle(handle) //nolint:errcheck // best-effort
+	}
+	if err != nil {
+		return nil, fmt.Errorf("opening nudge shadow store: %w", err)
+	}
+	if store == (beads.NudgesStore{}) {
+		// Production cannot reach this pair (an opener returns either a store
+		// or an error), but never mistake a broken opener for a valid empty
+		// rebuild: leave the corrupt queue for retry.
+		return nil, fmt.Errorf("opening nudge shadow store: opener returned no store")
+	}
+	shadows, err := nudgeFrontDoor(store).OpenShadows()
+	if err != nil {
+		return nil, err
+	}
+	state := &nudgequeue.State{Pending: nudgequeue.ItemsFromOpenShadows(shadows)}
+	nudgequeue.SortState(state)
+	return state, nil
 }
 
 // withNudgeQueueState runs fn under the queue lock, waiting for it no longer
@@ -1090,7 +1218,9 @@ func fileLookupQueuedNudges(cityPath string, ids []string, now time.Time) (map[s
 // failed, and closes its shadow as failed with reason: the dead letter owes
 // that write, paid after the lock with store, or with a store it opens when
 // store is the zero store. An item no longer in the queue still has its shadow
-// closed, found by its id, through store alone.
+// closed, found by its id, through store alone. An item that also stands for a
+// later identical request (Item.Coalesced) stays queued: that request's sender
+// was told so, and only the first sender's action failed.
 func fileRollbackQueuedNudge(cityPath string, store beads.NudgesStore, item queuedNudge, reason string) error {
 	if cityPath == "" || item.ID == "" {
 		return nil
@@ -1101,6 +1231,12 @@ func fileRollbackQueuedNudge(cityPath string, store beads.NudgesStore, item queu
 	err := updateNudgeQueueState(cityPath, "rollback", func(state *nudgeQueueState) error {
 		ledger.reset()
 		found = false
+		for _, queued := range slices.Concat(state.Pending, state.InFlight) {
+			if queued.ID == item.ID && queued.Coalesced {
+				found = true
+				return nil
+			}
+		}
 		removed := []queuedNudge(nil)
 		state.Pending, removed = takeQueuedNudgesByID(state.Pending, item.ID, removed)
 		state.InFlight, removed = takeQueuedNudgesByID(state.InFlight, item.ID, removed)
@@ -1131,7 +1267,7 @@ func fileRollbackQueuedNudge(cityPath string, store beads.NudgesStore, item queu
 // verb pays that debt after the lock is released (settleNudgeShadowDebts). A
 // failed shadow write leaves the debt for a later payer; it does not undo the
 // ack, so it cannot redeliver the item.
-func fileAckQueuedNudges(cityPath string, ids []string, outcome, reason, commitBoundary string) error {
+func fileAckQueuedNudges(cityPath string, store beads.NudgesStore, ids []string, outcome, reason, commitBoundary string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1174,7 +1310,7 @@ func fileAckQueuedNudges(cityPath string, ids []string, outcome, reason, commitB
 	if err != nil {
 		return err
 	}
-	settleNudgeShadowDebts(cityPath, beads.NudgesStore{}, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
+	settleNudgeShadowDebts(cityPath, store, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
 	return nil
 }
 
@@ -1355,6 +1491,13 @@ func (q *fileNudgeQueue) Enqueue(item nudgequeue.Item) error {
 	return enqueueQueuedNudgeWithStoreAndClock(q.cityPath, q.store, item, q.clk)
 }
 
+// EnqueueCoalescing queues item unless an identical fresh item waits already.
+func (q *fileNudgeQueue) EnqueueCoalescing(item nudgequeue.Item) (bool, error) {
+	return enqueueQueuedNudgeUnless(q.cityPath, q.store, item, q.clk, func(existing queuedNudge) bool {
+		return sessionNudgeStandsInFor(existing, item, q.clk.Now())
+	})
+}
+
 // EnqueueDeferred appends a deferred submit.
 func (q *fileNudgeQueue) EnqueueDeferred(item nudgequeue.Item) error {
 	return nudgequeue.StateFileQueue{CityPath: q.cityPath}.EnqueueDeferred(item)
@@ -1397,6 +1540,39 @@ func (q *fileNudgeQueue) NextBatch(ct storebinding.ClaimTarget, now time.Time) (
 		return nil, err
 	}
 	return r.claimed, nil
+}
+
+// DueItems returns, from a lock-free snapshot, every item due at now that ct
+// may claim, in whatever batch: the pending items, then the in-flight ones
+// whose lease ran out. It judges no startup turn.
+func (q *fileNudgeQueue) DueItems(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error) {
+	state, err := q.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	match := fileClaimMatcher(ct)
+	live := func() map[string]struct{} {
+		ids, ok := ct.LiveFenceSessions()
+		if !ok {
+			return nil
+		}
+		return ids
+	}
+	var due []nudgequeue.Item
+	add := func(item nudgequeue.Item) {
+		if !item.DeliverAfter.After(now) && (item.ExpiresAt.IsZero() || item.ExpiresAt.After(now)) && match(item, live) {
+			due = append(due, item)
+		}
+	}
+	for _, item := range state.Pending {
+		add(item)
+	}
+	for _, item := range state.InFlight {
+		if !item.LeaseUntil.After(now) {
+			add(item)
+		}
+	}
+	return due, nil
 }
 
 // previewBatch is ClaimBatch's dry run for ct at now.
@@ -1481,7 +1657,7 @@ func (q *fileNudgeQueue) Snapshot() (nudgequeue.State, error) {
 
 // Ack retires ids with outcome.
 func (q *fileNudgeQueue) Ack(ids []string, outcome, reason, commitBoundary string) error {
-	return fileAckQueuedNudges(q.cityPath, ids, outcome, reason, commitBoundary)
+	return fileAckQueuedNudges(q.cityPath, q.store, ids, outcome, reason, commitBoundary)
 }
 
 // ReleaseClaims returns in-flight ids to pending.
@@ -1529,4 +1705,66 @@ func (q *fileNudgeQueue) DispatchSkips() (map[string]int64, error) {
 // RepinClaims pins the in-flight ids to batch, all or nothing.
 func (q *fileNudgeQueue) RepinClaims(ids []string, batch string) error {
 	return pinQueuedNudgeClaims(q.cityPath, ids, batch)
+}
+
+// PendingSessionTargets returns the distinct session ids pending items are
+// fenced to, in queue order. It reads the queue without the lock, as DueKeys
+// does: ExpireForClosedSessions rechecks every item under the lock.
+func (q *fileNudgeQueue) PendingSessionTargets() ([]string, error) {
+	state, err := nudgequeue.LoadState(q.cityPath)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, item := range state.Pending {
+		if item.SessionID == "" || seen[item.SessionID] {
+			continue
+		}
+		seen[item.SessionID] = true
+		out = append(out, item.SessionID)
+	}
+	return out, nil
+}
+
+// ExpireForClosedSessions dead-letters the pending items fenced to a closed
+// session that no fence-holding session may adopt, then pays their shadows'
+// terminal records.
+func (q *fileNudgeQueue) ExpireForClosedSessions(closed, adoptable map[string]bool, now time.Time) (int, error) {
+	if len(closed) == 0 {
+		return 0, nil
+	}
+	expired := 0
+	ledger := newNudgeShadowLedger(now)
+	err := updateNudgeQueueState(q.cityPath, "closed-target expiry", func(state *nudgeQueueState) error {
+		ledger.reset()
+		expired = expireQueuedNudgesForClosedSessions(state, ledger, closed, adoptable, now)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	settleNudgeShadowDebts(q.cityPath, q.store, ledger.taken, nudgeControllerPayBudget, now)
+	return expired, nil
+}
+
+// expireQueuedNudgesForClosedSessions is the in-lock half of
+// ExpireForClosedSessions. It is pure: it touches no store. An item whose
+// Agent is a queue key in adoptable is kept for that successor (Leg B of
+// queuedNudgeClaimableForTarget).
+func expireQueuedNudgesForClosedSessions(state *nudgeQueueState, ledger *nudgeShadowLedger, closed, adoptable map[string]bool, now time.Time) int {
+	expired := 0
+	kept := state.Pending[:0]
+	for _, item := range state.Pending {
+		if item.SessionID != "" && closed[item.SessionID] && !nudgeItemAdoptable(adoptable, item.Agent) {
+			item.LastError = nudgeClosedTargetReason
+			expireQueuedNudge(state, ledger, item, now)
+			expired++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	state.Pending = kept
+	sortQueuedNudges(state)
+	return expired
 }

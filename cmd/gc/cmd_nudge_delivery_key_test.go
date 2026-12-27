@@ -231,7 +231,7 @@ func (h *keyedPollerHarness) enqueueWaitNudge(store beads.Store, message, state 
 func (h *keyedPollerHarness) failWithdrawOf(nudgeID string) (restore func()) {
 	h.t.Helper()
 	prev := terminalizeBlockedQueuedNudges
-	terminalizeBlockedQueuedNudges = func(cityPath string, blocked map[string][]queuedNudge) error {
+	terminalizeBlockedQueuedNudges = func(cityPath string, store beads.NudgesStore, blocked map[string][]queuedNudge) error {
 		rest := make(map[string][]queuedNudge, len(blocked))
 		failed := false
 		for reason, items := range blocked {
@@ -243,7 +243,7 @@ func (h *keyedPollerHarness) failWithdrawOf(nudgeID string) (restore func()) {
 				rest[reason] = append(rest[reason], item)
 			}
 		}
-		if err := prev(cityPath, rest); err != nil {
+		if err := prev(cityPath, store, rest); err != nil {
 			return err
 		}
 		if failed {

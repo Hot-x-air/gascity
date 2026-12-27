@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1014,6 +1016,13 @@ func routedHookClaimOps(base hookClaimOps, opened *hookClaimClassRoute, err erro
 func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, ops hookClaimOps, run hookStoreRunner, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	ops.applyDefaults()
 	ops.ClassRoute.observeWorkLegs(stores)
+	claimOpts.Stores = slices.Clone(stores)
+	for i := range claimOpts.Stores {
+		if len(claimOpts.Stores[i].env) == 0 {
+			claimOpts.Stores[i].env = queryEnv
+		}
+		claimOpts.Stores[i].dir = cmp.Or(strings.TrimSpace(claimOpts.Stores[i].dir), workDir)
+	}
 	// primary is the agent's own store (the first entry). It is captured once
 	// here, before the loop shrinks remaining: only the primary's error is
 	// surfaced as itself and emitted as this session's work-query failure. Once
@@ -1051,6 +1060,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 			err                  error
 		)
 		queryOps, legs := ops, remaining
+		queryStart := time.Now()
 		answered := ops.readBeforeDeadline(func() {
 			var discovered string
 			discovered, selected, err = selectStoreWithWorkRetrying(workQuery, legs, primary, run, &queryOps, noteStoreFailure)
@@ -1063,6 +1073,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 			// moments later, so it gets the same classification.
 			claimOutput, claimStore, err = claimStoreWithFallback(workQuery, legs, selected, primary, discovered, run, noteStoreFailure)
 		}, queryStderr.cutOff)
+		ops.timings.add(hookClaimTimeWorkQuery, queryStart)
 		if !answered {
 			return writeHookClaimDeadline("the work query", claimOpts, ops, stdout, stderr)
 		}

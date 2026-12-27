@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,10 +61,10 @@ import (
 // is a substitute. AllFlag is stated because it says what it does in the member
 // name rather than in a magic status value.
 //
-// There is no ExcludeStatus member to spell "everything but closed"
-// with, so gc's "open" and its not-closed default cannot be pushed down; gc's
-// three-value projection (mapBdStatus, ListQuery.Matches) is the only
-// definition of them and runs Go-side. The two statuses that map one-to-one
+// gc's "open" and its not-closed default are gc's three-value projection
+// (mapBdStatus, ListQuery.Matches), which runs Go-side; only a lookup that
+// metadata alone narrows also excludes "closed" in the backend
+// (nativeListExcludesClosed). The two statuses that map one-to-one
 // onto a bd status are pushed beside AllFlag (nativeListRequestFromListQuery),
 // which keeps the pinned-flag default lifted under a named status. One
 // exception: a Live "open" is pushed as bd's raw "open" (nativeListPushesRawOpen).
@@ -78,8 +79,12 @@ import (
 // the two are separate promises: one keeps message/agent/role rows, the other
 // keeps the plane, and a future change to either upstream must not silently
 // take the other with it.
+//
+// SkipCounts is set because Bead carries no dependency or comment counts, and
+// computing them costs a join per count on every listing.
 func nativeListReadRequest() issueops.ListRequest {
 	return issueops.ListRequest{
+		SkipCounts:       true,
 		AllFlag:          true,
 		IncludeTemplates: true,
 		IncludeGates:     true,
@@ -742,12 +747,13 @@ func filterReadyByWorkOutcomeFetchBlockers(ctx context.Context, reader issueops.
 // Everything else stays Go-side, and each has a reason the role's own contract
 // supplies:
 //
-//   - STATUS "open" and the not-closed default, because the request has no
-//     ExcludeStatus and gc's "open" is every bd status but closed and
+//   - STATUS "open", because gc's "open" is every bd status but closed and
 //     in_progress. "in_progress" and "closed" are exact: mapBdStatus maps them
 //     one-to-one, and AllFlag keeps the pinned-flag default lifted under a
 //     named status. See nativeListReadRequest. The exception is a Live
 //     "open", which travels as bd's raw "open" (nativeListPushesRawOpen).
+//   - The not-closed default, except for a lookup that only metadata narrows,
+//     which also sends ExcludeStatus "closed" (nativeListExcludesClosed).
 //   - TYPE outside the store's pushable set (nativeListPushableTypesFor),
 //     because BuildListFilter VALIDATES it against the workspace vocabulary
 //     and fails a request naming an unknown one, where the raw filter answered
@@ -786,11 +792,17 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 	if !query.CreatedBefore.IsZero() {
 		req.CreatedBefore = zeroTimePtr(query.CreatedBefore)
 	}
+	if !query.UpdatedAfter.IsZero() {
+		req.UpdatedAfter = zeroTimePtr(query.UpdatedAfter)
+	}
 	if nativeListPushableStatus(query.Status) || nativeListPushesRawOpen(query) {
 		req.Status = query.Status
 	}
 	if pushableTypes[query.Type] {
 		req.IssueType = query.Type
+	}
+	if nativeListExcludesClosed(query) {
+		req.ExcludeStatus = []string{"closed"}
 	}
 	return req
 }
@@ -814,9 +826,11 @@ func nativeListRequestFromListQuery(query ListQuery, pushableTypes map[string]bo
 // set and cuts the page in Go; an ID listing with no other keyed predicate
 // reads unkeyed. That is the same class of cost as the wire's own L2 (a
 // non-created display order pages to exhaustion), and it is the price of not
-// narrowing. It ends when the request can spell an ExcludeStatus, a
+// narrowing. A not-closed lookup that only metadata narrows sends
+// ExcludeStatus "closed" (nativeListExcludesClosed), which shrinks the
+// candidate set, but still sends no limit. It ends when the request can spell a
 // durable-plane selector and a non-validating type filter — the upstream ask
-// this re-point files.
+// this re-point files — and the pushdown below allows for ExcludeStatus.
 func nativeListLimitPushdown(query ListQuery) int {
 	if query.Limit <= 0 {
 		return 0
@@ -832,7 +846,7 @@ func nativeListLimitPushdown(query ListQuery) int {
 	// SeekAfter, UpdatedBefore, plural Assignees and IDs are Go-side too
 	// (ListQuery.Matches), and each is a residual filter for the same reason:
 	// an earlier nonmatching row would take a requested ID's place in the page.
-	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 {
+	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || !query.UpdatedAfter.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 {
 		return 0
 	}
 	switch query.Sort {
@@ -898,6 +912,9 @@ func nativeReadyRequestFromReadyQuery(q ReadyQuery) issueops.ReadyRequest {
 	if len(q.MetadataEquals) > 0 {
 		req.MetadataFields = maps.Clone(q.MetadataEquals)
 	}
+	req.ExcludeLabels = slices.Clone(q.ExcludeLabels)
+	req.HasMetadataKey = q.HasMetadataKey
+	req.Brief = q.Brief
 	return req
 }
 
