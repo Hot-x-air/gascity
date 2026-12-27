@@ -1610,6 +1610,18 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "examples/bd/dolt/compact_real_dolt_kill_test.go"
+resource = "fixed_sleep"
+calls = 3
+tagged = true
+
+[[count]]
+path = "examples/bd/dolt/compact_real_dolt_kill_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "examples/bd/dolt/compact_real_dolt_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -3861,6 +3873,18 @@ tagged = true
 path = "test/dashport/projection_test.go"
 resource = "listener_helper"
 calls = 11
+tagged = true
+
+[[count]]
+path = "test/dolttest/sqlserver_pdeathsig_linux_test.go"
+resource = "fixed_sleep"
+calls = 3
+tagged = true
+
+[[count]]
+path = "test/dolttest/sqlserver_pdeathsig_linux_test.go"
+resource = "subprocess"
+calls = 1
 tagged = true
 
 [[count]]
