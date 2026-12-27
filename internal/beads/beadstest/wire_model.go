@@ -145,6 +145,9 @@ func DescribeListQuery(q beads.ListQuery) string {
 		}
 	}
 	add("type", q.Type)
+	if q.Untyped {
+		parts = append(parts, "untyped")
+	}
 	add("status", q.Status)
 	add("label", q.Label)
 	add("assignee", q.Assignee)
