@@ -801,16 +801,16 @@ func (p *blockingMailCountProvider) Count(recipient string) (int, int, error) {
 	return p.Provider.Count(recipient)
 }
 
-// slowMailCountProvider answers Count after a delay, so a test can place the
-// reply either side of a budget.
-type slowMailCountProvider struct {
-	delay  time.Duration
-	total  int
-	unread int
+// gatedMailCountProvider answers Count with fixed totals once release is
+// closed, so a test can place the reply either side of a budget.
+type gatedMailCountProvider struct {
+	release <-chan struct{}
+	total   int
+	unread  int
 }
 
-func (p *slowMailCountProvider) Count(string) (int, int, error) {
-	time.Sleep(p.delay)
+func (p *gatedMailCountProvider) Count(string) (int, int, error) {
+	<-p.release
 	return p.total, p.unread, nil
 }
 
@@ -827,7 +827,9 @@ func TestStatusMailCountWithTimeoutUsesMailBudget(t *testing.T) {
 		statusMailCountTimeout = oldMail
 	})
 
-	slow := &slowMailCountProvider{delay: 100 * time.Millisecond, total: 3, unread: 1}
+	release := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+	slow := &gatedMailCountProvider{release: release, total: 3, unread: 1}
 	total, unread, err := statusMailCountWithTimeout(slow)
 	if err != nil {
 		t.Fatalf("statusMailCountWithTimeout: %v, want counts from a slow mail scan", err)
@@ -836,7 +838,9 @@ func TestStatusMailCountWithTimeoutUsesMailBudget(t *testing.T) {
 		t.Fatalf("counts = (%d, %d), want (3, 1)", total, unread)
 	}
 
-	stalled := &slowMailCountProvider{delay: 2 * time.Second}
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	stalled := &gatedMailCountProvider{release: never}
 	if _, _, err := statusMailCountWithTimeout(stalled); err == nil {
 		t.Fatal("statusMailCountWithTimeout: nil error, want a timeout past the mail budget")
 	}
