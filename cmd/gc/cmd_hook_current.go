@@ -8,11 +8,13 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
 // hookCurrentSessionFrontDoor is the session-front-door seam `gc hook current`
-// reads through, overridable in tests.
+// reads through and a targeted step claim stamps through, overridable in tests.
 var hookCurrentSessionFrontDoor = sessionCurrentClaimFrontDoor
 
 func newHookCurrentCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -20,7 +22,8 @@ func newHookCurrentCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "current",
 		Short: "Print the work bead this session most recently claimed",
-		Long: `Prints the work bead this session most recently claimed with gc hook --claim.
+		Long: `Prints the work bead this session most recently claimed with gc hook --claim,
+or the workflow step it claimed by id with gc bd update <id> --claim.
 
 The claim protocol stamps the claimed bead id onto the calling session's own
 bead, because the environment cannot name it: $GC_BEAD_ID exists only in the
@@ -73,7 +76,7 @@ func doHookCurrent(sessFront *session.Store, sessionID string, idOnly bool, stdo
 		return 1
 	}
 	if beadID == "" {
-		fmt.Fprintf(stderr, "gc hook current: session %s has no current claim (nothing claimed through gc hook --claim)\n", sessionID) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc hook current: session %s has no current claim (nothing claimed through gc hook --claim, and no workflow step claimed by id)\n", sessionID) //nolint:errcheck
 		return 1
 	}
 	if idOnly {
@@ -82,4 +85,60 @@ func doHookCurrent(sessFront *session.Store, sessionID string, idOnly bool, stdo
 	}
 	fmt.Fprintf(stdout, "%s (claimed by session %s)\n", beadID, sessionID) //nolint:errcheck
 	return 0
+}
+
+// stampBdPassthroughStepClaim moves the calling session's current claim to the
+// workflow step a successful `gc bd update <id> --claim` passthrough just
+// claimed. before holds the rows the exact-ID guard already read, read reads
+// the claimed row back, and actor is the BEADS_ACTOR the bd child ran under.
+//
+// The row is read back because the claim may have been made for somebody else
+// (--actor): only a step this session now holds is its current claim.
+func stampBdPassthroughStepClaim(bdArgs []string, before map[string]beads.Bead, read func(id string) (beads.Bead, error), actor string, stderr io.Writer) {
+	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	if sessionID == "" || !bdArgsCarryClaim(bdArgs) {
+		return
+	}
+	ids, ok, ambiguous := bdMutationWriteIDs(bdArgs)
+	if !ok || ambiguous || len(ids) != 1 {
+		return
+	}
+	if prior, known := before[ids[0]]; known && !isWorkflowStepBead(prior) {
+		return
+	}
+	bead, err := read(ids[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "gc bd: reading %s back to record it as the current claim: %v\n", ids[0], err) //nolint:errcheck // best-effort stderr
+		return
+	}
+	assignee := strings.TrimSpace(bead.Assignee)
+	if bead.Status != "in_progress" || assignee == "" || (assignee != sessionID && assignee != strings.TrimSpace(actor)) {
+		return
+	}
+	stampTargetedStepClaim(bead, stderr)
+}
+
+// stampTargetedStepClaim records bead as the calling session's current claim
+// when it is a workflow step. Without it, `gc hook current` keeps naming the
+// step the last `gc hook --claim` took, which may be closed already.
+//
+// Only a step moves the stamp. A step's formula also claims its input work bead
+// by id (mol-do-work step 1) and later closes the step `gc hook current` names,
+// so a work bead must leave the stamp on the step.
+//
+// Best-effort like stampHookSessionCurrentClaim: the claim has committed, so a
+// failure is reported on stderr and changes no exit code.
+func stampTargetedStepClaim(bead beads.Bead, stderr io.Writer) {
+	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	if sessionID == "" || !isWorkflowStepBead(bead) {
+		return
+	}
+	if err := stampSessionCurrentClaimVia(hookCurrentSessionFrontDoor, sessionID, bead.ID); err != nil {
+		fmt.Fprintf(stderr, "gc bd: recording current claim %s on session %s: %v\n", bead.ID, sessionID, err) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// isWorkflowStepBead reports whether bead is a step of a formula run.
+func isWorkflowStepBead(bead beads.Bead) bool {
+	return strings.TrimSpace(bead.Metadata[beadmeta.StepRefMetadataKey]) != ""
 }

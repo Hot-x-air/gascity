@@ -908,6 +908,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// A close the bd subprocess just made reaches the supervisor's run views
 	// only through the city event log, so announce it (bd_close_events.go).
 	announceBdPassthroughCloses(cityPath, guardStore, guardBeads, bdArgs)
+
+	// A step claimed by id is the session's current claim, as one taken by
+	// `gc hook --claim` is (cmd_hook_current.go).
+	stampBdPassthroughStepClaim(bdArgs, guardBeads, func(id string) (beads.Bead, error) {
+		return bdWriteGuardStore(target.ScopeRoot, cityPath, cfg).Get(id)
+	}, hookClaimEnvValue(cmd.Env, "BEADS_ACTOR"), stderr)
 	return 0
 }
 

@@ -2345,7 +2345,8 @@ gc hook [agent] [flags]
 
 ## gc hook current
 
-Prints the work bead this session most recently claimed with gc hook --claim.
+Prints the work bead this session most recently claimed with gc hook --claim,
+or the workflow step it claimed by id with gc bd update &lt;id&gt; --claim.
 
 The claim protocol stamps the claimed bead id onto the calling session's own
 bead, because the environment cannot name it: $GC_BEAD_ID exists only in the
