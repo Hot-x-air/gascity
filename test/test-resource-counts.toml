@@ -1705,7 +1705,7 @@ calls = 1
 [[count]]
 path = "examples/bd/dolt/runtime_bounded_test.go"
 resource = "net_listen"
-calls = 6
+calls = 5
 
 [[count]]
 path = "examples/bd/dolt/runtime_bounded_test.go"
