@@ -1243,6 +1243,11 @@ while IFS= read -r SCOPE_SPEC; do
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
             continue
         fi
+        if [ "$SCOPE_SUSPENDED" -eq 1 ]; then
+            echo "jsonl-export: $SCOPE_LABEL is suspended; nothing to export there"
+            order_outcome_scope_skipped "$SCOPE_LABEL" "suspended"
+            continue
+        fi
         echo "jsonl-export: $SCOPE_LABEL unreachable through gc bd: $SCOPE_LAST_ERROR" >&2
         TOTAL_DBS=$((TOTAL_DBS + 1))
         record_failed_db "$SCOPE_LABEL"

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
@@ -67,4 +70,93 @@ func TestOrderDispatchTrackingIndexConcurrentGatesAreRaceFree(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+}
+
+// heldListStore counts the reads that reach it and holds each until release is
+// closed, like a store slower than orderGateTimeout.
+type heldListStore struct {
+	beads.Store
+	release chan struct{}
+	calls   atomic.Int32
+	err     error
+}
+
+func (s *heldListStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.calls.Add(1)
+	<-s.release
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.Store.List(q)
+}
+
+// TestOrderDispatchTrackingIndexSharesOneSlowRead pins that gates arriving while
+// a store read is running wait for it. Each used to start its own copy of the
+// whole-corpus scan, and the copies made a slow store slower.
+func TestOrderDispatchTrackingIndexSharesOneSlowRead(t *testing.T) {
+	const gates = 8
+	storeKeys := []string{"city"}
+	readErr := errors.New("store is down")
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		gate func(*orderDispatchTrackingIndex, []beads.Store) error
+	}{
+		{name: "open work", gate: func(idx *orderDispatchTrackingIndex, stores []beads.Store) error {
+			open, err := idx.hasOpenTracking(stores, storeKeys, "order-x")
+			if err == nil && !open {
+				return errors.New("hasOpenTracking = false, want the open run seen")
+			}
+			return err
+		}},
+		{name: "history", gate: func(idx *orderDispatchTrackingIndex, stores []beads.Store) error {
+			last, err := idx.lastRunFunc(stores, storeKeys, nil)("order-x")
+			if err == nil && last.IsZero() {
+				return errors.New("last run is zero, want the recorded run")
+			}
+			return err
+		}},
+		{name: "failed read", err: readErr, gate: func(idx *orderDispatchTrackingIndex, stores []beads.Store) error {
+			if _, err := idx.hasOpenTracking(stores, storeKeys, "order-x"); !errors.Is(err, readErr) {
+				return fmt.Errorf("hasOpenTracking error = %w, want the read's own error", err)
+			}
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mem := beads.NewMemStore()
+				if _, err := mem.Create(beads.Bead{
+					Title:  "order:order-x",
+					Labels: []string{"order-run:order-x", labelOrderTracking},
+				}); err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				store := &heldListStore{Store: mem, release: make(chan struct{}), err: tc.err}
+				idx := newOrderDispatchTrackingIndex(io.Discard)
+
+				var wg sync.WaitGroup
+				for range gates {
+					wg.Go(func() {
+						if err := tc.gate(idx, []beads.Store{store}); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				synctest.Wait() // every gate now waits on the held read
+				if got := store.calls.Load(); got != 1 {
+					t.Errorf("reads while the first is running = %d, want 1", got)
+				}
+				close(store.release)
+				wg.Wait()
+				if err := tc.gate(idx, []beads.Store{store}); err != nil {
+					t.Error(err)
+				}
+				if got := store.calls.Load(); got != 1 {
+					t.Errorf("reads in the tick = %d, want 1", got)
+				}
+			})
+		})
+	}
 }

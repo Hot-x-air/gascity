@@ -233,8 +233,8 @@ func nativeListTypeRefused(err error) bool {
 // NativeListRequestKeyed reports whether req carries a predicate that narrows
 // the backend's candidate set below the whole ledger. A request without one
 // returns every row of both tiers, closed rows included, and is the full walk
-// the list-request tripwire counts. An IDFilter is one: the exact batch read
-// (GetExactBatch) narrows its listing to the ids it reads.
+// the list-request tripwire counts. An IDFilter is one: it narrows the listing
+// to the ids it names.
 func NativeListRequestKeyed(req issueops.ListRequest) bool {
 	return req.IDFilter != "" ||
 		req.ParentID != "" ||
@@ -251,8 +251,8 @@ func NativeListRequestKeyed(req issueops.ListRequest) bool {
 type ListRequestStats struct {
 	// Lists is the number of List calls the store served.
 	Lists int64
-	// Requests is the number of backend listing requests the store issued: its
-	// List calls' and its exact batch reads' (GetExactBatch).
+	// Requests is the number of backend listing requests the store issued for
+	// its List calls.
 	Requests int64
 	// Unkeyed is the number of requests that carried no narrowing predicate
 	// and therefore read the whole ledger.
