@@ -198,7 +198,7 @@ func proxiedEnvRecordingBD(t *testing.T, bdPath, doltPath string) (*helpers.Env,
 // pid file because the leak worth catching is a process whose record is gone.
 func doltProcessesUnder(t *testing.T, root string) []string {
 	t.Helper()
-	out, err := exec.Command("ps", "-eo", "args=").Output()
+	out, err := processTable("args=")
 	if err != nil {
 		t.Fatalf("read process table: %v", err)
 	}
@@ -226,6 +226,11 @@ func stopIfPairsRemain(t *testing.T, env *helpers.Env, cityRoot string, roots ..
 			return
 		}
 	}
+}
+
+// processTable returns the columns named by format, one line per process.
+func processTable(format string) ([]byte, error) {
+	return exec.Command("ps", "-eo", format).Output()
 }
 
 func waitForNoDoltProcesses(t *testing.T, root string, timeout time.Duration) []string {

@@ -4,7 +4,6 @@ package acceptance_test
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -37,7 +36,7 @@ func TestBeadsManagedServerIgnoresUserLevelSharedServerGate(t *testing.T) {
 		for _, root := range []string{city.Dir, rigDir} {
 			if leaked := waitForNoDoltProcesses(t, root, 15*time.Second); len(leaked) > 0 {
 				// The parent and start time name who started the server.
-				ps, psErr := exec.Command("ps", "-eo", "pid,ppid,pgid,lstart,args").CombinedOutput()
+				ps, psErr := processTable("pid,ppid,pgid,lstart,args")
 				t.Errorf("processes under %s outlived the test:\n%s\ngc stop (err=%v):\n%s\nsupervisor stop (err=%v):\n%s\nprocesses (err=%v):\n%s",
 					root, strings.Join(leaked, "\n"), cityErr, cityOut, supErr, supOut, psErr, ps)
 			}
