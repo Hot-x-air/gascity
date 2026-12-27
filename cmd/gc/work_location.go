@@ -294,6 +294,12 @@ func releaseScopeOwn(b beads.Bead) ReleaseScope {
 	return ReleaseScope{ids: sessionAssignmentIdentifiers(b)}
 }
 
+// releaseScopeOwnOfInfo is releaseScopeOwn for a caller holding the
+// session.Info: the reconciler, which asks what a drain-ack answered for.
+func releaseScopeOwnOfInfo(info sessionpkg.Info) ReleaseScope {
+	return ReleaseScope{ids: sessionAssignmentIdentifiersInfo(info)}
+}
+
 // except drops the identities in preserve: work held under them is not this
 // seat's to release (closeBeadPreservingAssignees).
 func (s ReleaseScope) except(preserve map[string]struct{}) ReleaseScope {

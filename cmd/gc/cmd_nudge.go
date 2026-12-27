@@ -21,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
@@ -168,6 +169,10 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	// observedSessionID, when set, is the session bead id the poll loop last
+	// observed sessionName under (nudgePollSessionCache). It only saves the
+	// lookup by name before a delivery; a miss falls back to that lookup.
+	observedSessionID string
 	// fromClaim marks a target built from a contract ClaimTarget
 	// (fileClaimTarget): its queue keys are exactly claimKeys.
 	fromClaim bool
@@ -988,7 +993,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if len(blocked) > 0 {
-		if err := terminalizeBlockedQueuedNudges(target.cityPath, blocked); err != nil {
+		if err := terminalizeBlockedQueuedNudges(target.cityPath, deliveryStore, blocked); err != nil {
 			// Best-effort: blocked-item bookkeeping must not abort delivery
 			// of the remaining items. The blocked items stay in-flight and
 			// lease expiry returns them to pending for a later pass.
@@ -1042,7 +1047,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 			}
 			return 0
 		}
-		if err := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted"); err != nil {
+		if err := ackQueuedNudgesWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted"); err != nil {
 			fmt.Fprintf(stderr, "gc nudge drain: recording injection ack: %v\n", err) //nolint:errcheck
 			return 0
 		}
@@ -1053,7 +1058,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		}
 		return 0
 	}
-	if err := ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)); err != nil {
+	if err := ackQueuedNudgesWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(items), "injected", "", "provider-nudge-return"); err != nil {
 		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck
 		return 1
 	}
@@ -1193,6 +1198,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 	var lastFreeOS time.Time
 	var idleTicksSinceObserve int
 	gate := newNudgePollGate()
+	sessionCache := &nudgePollSessionCache{}
 	skips := &nudgePollSkips{cityPath: target.cityPath}
 	defer func() { skips.flush(time.Now(), stderr) }()
 	for {
@@ -1242,7 +1248,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
 			return 0
 		}
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		obs, err := sessionCache.observe(target, sessStore, sp)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe
@@ -1279,7 +1285,9 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			time.Sleep(interval)
 			continue
 		}
-		delivered, pollErr := nudgePollDeliverQueued(gate.starvationTarget(target, time.Now()), store.Store, cliSessionStore(store.Store, target.cfg, target.cityPath), sp, quiescence, obs)
+		deliveryTarget := gate.starvationTarget(target, time.Now())
+		deliveryTarget.observedSessionID = sessionCache.id
+		delivered, pollErr := nudgePollDeliverQueued(deliveryTarget, store.Store, cliSessionStore(store.Store, target.cfg, target.cityPath), sp, quiescence, obs)
 		if pollErr != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", pollErr) //nolint:errcheck
 		}
@@ -1823,7 +1831,9 @@ func canRequestManagedNudgeWake(target nudgeTarget, store beads.Store) bool {
 // hold: a held session keeps the nudge queued.
 func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message string, stderr io.Writer) (sessionNudgeResult, error) {
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
-	outcome, err := enqueueManagedNudgeThenWake(target, store, item)
+	// An identical copy already queued is what the woken session reads: queue
+	// no second one, but still ask for the wake (gc-snsf.247).
+	outcome, err := enqueueManagedNudgeThenWake(target, store, item, enqueueCoalescingNudgeWithStore)
 	if err != nil {
 		return sessionNudgeResult{}, err
 	}
@@ -1836,17 +1846,27 @@ func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message
 	return sessionNudgeResult{queued: true, undelivered: undelivered}, nil
 }
 
-func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item queuedNudge) (session.WakeRequestOutcome, error) {
+// enqueueManagedNudgeThenWake queues item for target and asks the controller to
+// wake the session, rolling the item back when the wake fails.
+//
+// enqueue queues item and reports whether an item already queued absorbed it:
+// then a failed wake rolls nothing back, because the queued item is another
+// sender's.
+func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item queuedNudge, enqueue func(string, beads.NudgesStore, queuedNudge) (bool, error)) (session.WakeRequestOutcome, error) {
 	// store is class-mixed here: the enqueue/rollback arms are nudge-class (wrap
 	// into the typed NudgesStore), while the wake arm reads the session bead and
 	// wakes it (sessions class), so it routes through the session coordination-class
 	// store via cliSessionStore (identity today). enqueue (NudgesStore wrap) and
 	// rollback stay nudges.
 	nudges := beads.NudgesStore{Store: store}
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, nudges, item); err != nil {
+	absorbed, err := enqueue(target.cityPath, nudges, item)
+	if err != nil {
 		return 0, err
 	}
 	outcome, err := requestManagedNudgeWake(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
+	if err != nil && absorbed {
+		return 0, err
+	}
 	if err != nil {
 		if rollbackErr := rollbackQueuedNudge(target.cityPath, nudges, item, "managed wake failed: "+err.Error()); rollbackErr != nil {
 			return 0, managedWakeRollbackError(item.ID, err, rollbackErr)
@@ -1941,7 +1961,9 @@ func nudgeTargetRuntimeHandle(factory *worker.Factory, target nudgeTarget) (work
 func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.Handle, error) {
 	programShadowDecideForTarget(target)
 	if target.sessionName != "" {
-		if target.sessionID != "" || target.continuationEpoch != "" {
+		// A cached observation has already checked the live generation.
+		_, observed := workerObserveNudgeTargetByCachedID(target, target.observedSessionID, store, sp)
+		if !observed && (target.sessionID != "" || target.continuationEpoch != "") {
 			obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
 			if err == nil {
 				matches, matchErr := nudgeTargetLiveGenerationMatches(target, obs, sp)
@@ -2063,7 +2085,8 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 // queueSessionNudgeWithNote is queueSessionNudgeWithWorker with note, the
 // downgrade wording that replaces the one undelivered names ("" keeps it).
 func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, undelivered worker.NudgeUndeliveredReason, note string) (sessionNudgeResult, error) {
-	if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))); err != nil {
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+	if _, err := enqueueCoalescingNudgeWithStore(target.cityPath, beads.NudgesStore{}, item); err != nil {
 		return sessionNudgeResult{}, err
 	}
 	// The observe is a session-class read; route through the session store
@@ -2337,7 +2360,7 @@ func deliverMailNotifyLegacy(target nudgeTarget, store beads.Store, sp runtime.P
 	}
 	if !obs.Running && skipped == "" {
 		item := newQueuedNudgeWithOptions(target.agentKey(), msg, "mail", now, opts)
-		outcome, err := enqueueManagedNudgeThenWake(target, store, item)
+		outcome, err := enqueueManagedNudgeThenWake(target, store, item, enqueueNudgeCopyWithStore)
 		if err != nil {
 			return false, err
 		}
@@ -2730,6 +2753,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if deliveryStore == nil {
 		deliveryStore = openNudgeBeadStore(target.cityPath).Store
 	}
+	nudgeStore := beads.NudgesStore{Store: deliveryStore}
 	// sessStore is the SESSION-class store the caller resolved from the WORK store
 	// (the dispatcher threads cr.sessionsBeadStore().Store; the CLI poll derives it
 	// from its work store), so the worker handle, the front-door stamp, and the
@@ -2763,7 +2787,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	var bookkeepErr error
 	items, rejected := splitQueuedNudgesForTarget(target, items)
 	if len(rejected) > 0 {
-		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now()); recErr != nil {
+		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, nudgeStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now()); recErr != nil {
 			bookkeepErr = fmt.Errorf("dead-lettering fence-mismatched nudges: %w", recErr)
 		}
 	}
@@ -2774,7 +2798,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		return false, errors.Join(bookkeepErr, err, relErr)
 	}
 	if len(blocked) > 0 {
-		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, blocked); termErr != nil {
+		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, nudgeStore, blocked); termErr != nil {
 			bookkeepErr = errors.Join(bookkeepErr, fmt.Errorf("withdrawing blocked nudges: %w", termErr))
 		}
 	}
@@ -2784,7 +2808,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: checking mail staleness for %s: %v\n", target.agentKey(), err) //nolint:errcheck
 	}
 	if len(staleMail) > 0 {
-		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, map[string][]queuedNudge{"mail-already-read": staleMail}); termErr != nil {
+		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, nudgeStore, map[string][]queuedNudge{"mail-already-read": staleMail}); termErr != nil {
 			bookkeepErr = errors.Join(bookkeepErr, fmt.Errorf("withdrawing stale mail nudges: %w", termErr))
 		}
 	}
@@ -2848,6 +2872,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// The runtime cannot tell which launch runs: that proves
 			// nothing, so the turn is handed back unsent and uncharged
 			// after the retry delay, for the next claim to judge.
+			noteHeldNudges(target, sp, items, events.NudgeQueueHeldSendRefused, err, time.Now())
 			relErr := releaseQueuedNudgeClaimsUntil(target.cityPath, queuedNudgeIDs(items), time.Now().Add(defaultQueuedNudgeRetryDelay))
 			return false, errors.Join(bookkeepErr, relErr)
 		}
@@ -2858,6 +2883,11 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if err != nil {
 		telemetry.RecordNudge(context.Background(), target.agentKey(), err)
 		if retryAt, released := queuedNudgeReleaseAfter(err, time.Now()); released {
+			if !errors.Is(err, runtime.ErrSessionNotFound) {
+				// Handed back uncharged, so a send that keeps being refused
+				// ends in no dead letter: the hold's report is its only trace.
+				noteHeldNudges(target, sp, items, events.NudgeQueueHeldSendRefused, err, time.Now())
+			}
 			if errors.Is(err, runtime.ErrSessionBusy) && nudgeWarningWriter != nil {
 				// Charged no attempt, so nothing else records that this
 				// delivery keeps waiting on a turn the runtime will not interrupt.
@@ -2876,7 +2906,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// not run through failedQueuedNudge's attempt-counting/dead-letter
 			// path — that would re-inject the same reminder on the next pass.
 			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
-			ackErr := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
+			ackErr := ackQueuedNudgesWithStore(target.cityPath, nudgeStore, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
 			return true, errors.Join(bookkeepErr, ackErr)
 		}
 		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, time.Now()); recErr != nil {
@@ -2893,7 +2923,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	}
 	telemetry.RecordNudge(context.Background(), target.agentKey(), nil)
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
-	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)))
+	return true, errors.Join(bookkeepErr, ackQueuedNudgesWithStore(target.cityPath, nudgeStore, queuedNudgeIDs(items), "injected", "", "provider-nudge-return"))
 }
 
 // fenceMissProvesLaunchGone reports whether err, a fenced send's miss
@@ -3014,7 +3044,11 @@ func (g queuedNudgeGate) admit(target nudgeTarget, sp runtime.Provider, delivery
 	if !queuedNudgeDeliveryStarved(delivery, g.starvedAsOf) {
 		return "", false, nil
 	}
-	how, hold, err := starvedQueuedNudgeBypass(target, sp, time.Now())
+	now := time.Now()
+	how, hold, err := starvedQueuedNudgeBypass(target, sp, delivery, now)
+	if hold {
+		noteHeldNudges(target, sp, delivery, nudgeQueueHeldReason(err), err, now)
+	}
 	if err != nil {
 		return "", false, fmt.Errorf("holding the claimed starved delivery for %s: %w", target.agentKey(), err)
 	}
@@ -3031,10 +3065,10 @@ func (g queuedNudgeGate) admit(target nudgeTarget, sp runtime.Provider, delivery
 // (starvedQueuedNudgeBypass): a turn running, on the screen or, for a
 // provider declaring hold_mid_turn under the switch on, in the program's
 // own record, holds the pass before it claims, and admit asks again before
-// it sends. A claim that would deliver nothing and only dead-letter a stale
-// startup turn types nothing, so the gate opens for it (dropOnly): left
-// undone, that turn would read as due work on every tick until the session
-// idled.
+// it sends. A hold that lasts is reported (noteHeldNudges). A claim
+// that would deliver nothing and only dead-letter a stale startup turn types
+// nothing, so the gate opens for it (dropOnly): left undone, that turn would
+// read as due work on every tick until the session idled.
 func queuedNudgeGateFor(target nudgeTarget, sp runtime.Provider, quiescence time.Duration, obs worker.LiveObservation, now time.Time) (queuedNudgeGate, error) {
 	if pollerSessionIdleEnough(target, sp, quiescence, obs) {
 		return queuedNudgeGate{open: true}, nil
@@ -3055,10 +3089,14 @@ func queuedNudgeGateFor(target nudgeTarget, sp runtime.Provider, quiescence time
 		}
 		return queuedNudgeGate{open: dropOnly, dropOnly: dropOnly}, nil
 	}
-	if delivery, _ := nextQueuedDeliveryGroup(batch); !queuedNudgeDeliveryStarved(delivery, now) {
+	delivery, _ := nextQueuedDeliveryGroup(batch)
+	if !queuedNudgeDeliveryStarved(delivery, now) {
 		return queuedNudgeGate{}, nil
 	}
-	_, hold, err := starvedQueuedNudgeBypass(target, sp, now)
+	_, hold, err := starvedQueuedNudgeBypass(target, sp, delivery, now)
+	if hold {
+		noteHeldNudges(target, sp, delivery, nudgeQueueHeldReason(err), err, now)
+	}
 	if err != nil {
 		return queuedNudgeGate{}, fmt.Errorf("holding the starved queue for %s: %w", target.agentKey(), err)
 	}
@@ -3407,9 +3445,9 @@ func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, b
 // that replace it must stay serial.
 var terminalizeBlockedQueuedNudges = ackBlockedQueuedNudgesWithdrawn
 
-func ackBlockedQueuedNudgesWithdrawn(cityPath string, blocked map[string][]queuedNudge) error {
+func ackBlockedQueuedNudgesWithdrawn(cityPath string, store beads.NudgesStore, blocked map[string][]queuedNudge) error {
 	for reason, items := range blocked {
-		if err := ackQueuedNudgesWithOutcome(cityPath, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn"); err != nil {
+		if err := ackQueuedNudgesWithStore(cityPath, store, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn"); err != nil {
 			return err
 		}
 	}
@@ -3922,12 +3960,68 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 	return pending, inFlight, dead, nil
 }
 
+// sessionNudgeStandsInFor reports whether existing, a pending item, may stand
+// in for item: an identical session nudge for the same session generation, due
+// at now or no later than item. Two senders' clock readings can reach the queue
+// in either order, so a copy that is due already counts whichever was made
+// first. The session would read the same text once either way, so gc session
+// nudge queues no copy: one session collected up to 34 queued "check for
+// assigned work" nudges, 5.7 a minute arriving city-wide, each a wisp row and
+// an open shadow bead (gc-snsf.247).
+//
+// Only a fresh copy absorbs the new one (queuedNudgeFreshEnoughToCoalesce), so
+// a copy near its expiry or its attempt limit never stands in for a request it
+// may not deliver. A target sent the same text all day so queues at most one
+// copy per half-lifetime.
+func sessionNudgeStandsInFor(existing, item queuedNudge, now time.Time) bool {
+	return existing.Reference == nil && item.Reference == nil &&
+		existing.Agent == item.Agent && existing.SessionID == item.SessionID &&
+		existing.ContinuationEpoch == item.ContinuationEpoch &&
+		existing.Source == item.Source && existing.Message == item.Message &&
+		(!existing.DeliverAfter.After(item.DeliverAfter) || !existing.DeliverAfter.After(now)) &&
+		queuedNudgeFreshEnoughToCoalesce(existing, item)
+}
+
+// queuedNudgeFreshEnoughToCoalesce reports whether existing may stand in for
+// item: it has no delivery attempt behind it, and it expires no earlier than
+// half of item's lifetime from now (item.CreatedAt). A pinned DeliveryBatch is
+// an attempt whose outcome is unknown: the runtime may have taken that text
+// already, and answers its redelivery from the first one's receipt.
+func queuedNudgeFreshEnoughToCoalesce(existing, item queuedNudge) bool {
+	if existing.Attempts > 0 || existing.LastError != "" || existing.DeliveryBatch != "" {
+		return false
+	}
+	if existing.ExpiresAt.IsZero() || item.ExpiresAt.IsZero() {
+		return existing.ExpiresAt.IsZero() && item.ExpiresAt.IsZero()
+	}
+	halfLife := item.ExpiresAt.Sub(item.CreatedAt) / 2
+	return !existing.ExpiresAt.Before(item.CreatedAt.Add(halfLife))
+}
+
 func listQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
 	return openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.ListFor(target.claimTarget(cityPath, nil), now)
 }
 
 func enqueueQueuedNudge(cityPath string, item queuedNudge) error {
 	return enqueueQueuedNudgeWithStore(cityPath, beads.NudgesStore{}, item)
+}
+
+// enqueueCoalescingNudgeWithStore queues item unless an identical fresh one
+// waits already, and reports whether one did.
+func enqueueCoalescingNudgeWithStore(cityPath string, store beads.NudgesStore, item queuedNudge) (bool, error) {
+	absorbed, err := openNudgeQueue(cityPath, store).Coalesce.EnqueueCoalescing(item)
+	if err != nil {
+		return false, err
+	}
+	if !absorbed {
+		pingNudgeWakeSocket(cityPath)
+	}
+	return absorbed, nil
+}
+
+// enqueueNudgeCopyWithStore queues item whatever else is queued.
+func enqueueNudgeCopyWithStore(cityPath string, store beads.NudgesStore, item queuedNudge) (bool, error) {
+	return false, enqueueQueuedNudgeWithStore(cityPath, store, item)
 }
 
 func enqueueQueuedNudgeWithStore(cityPath string, store beads.NudgesStore, item queuedNudge) error {
@@ -3949,8 +4043,14 @@ func ackQueuedNudges(cityPath string, ids []string) error {
 // ackQueuedNudgesWithOutcome retires ids with outcome, retrying a busy queue
 // lock (retryNudgeBookkeeping): the caller delivered them under its claim.
 func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, commitBoundary string) error {
+	return ackQueuedNudgesWithStore(cityPath, beads.NudgesStore{}, ids, outcome, reason, commitBoundary)
+}
+
+// Reuse the delivery store when available so opening another store cannot
+// exhaust the foreground payment budget before the first shadow write.
+func ackQueuedNudgesWithStore(cityPath string, store beads.NudgesStore, ids []string, outcome, reason, commitBoundary string) error {
 	return retryNudgeBookkeeping(func() error {
-		return openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.Ack(ids, outcome, reason, commitBoundary)
+		return openNudgeQueue(cityPath, store).Queue.Ack(ids, outcome, reason, commitBoundary)
 	})
 }
 

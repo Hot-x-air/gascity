@@ -149,20 +149,20 @@ func nudgeStalledPoolClaims(
 	now time.Time,
 	drain poolClaimDrain,
 	stdout io.Writer,
-) {
+) (counts backstopCounts) {
 	if sp == nil || cfg == nil || store == nil {
-		return // hot reconcile path: never panic on a half-built dependency
+		return counts // hot reconcile path: never panic on a half-built dependency
 	}
 	// A typed handle over no store is still a non-nil beads.Store, so the
 	// half-built dependency guard asks IsNilStore, which sees through every
 	// class layer, to cover the SessionStore the reconciler passes.
 	if beads.IsNilStore(store) {
-		return
+		return counts
 	}
 	// The shared engine keys work by bead ID alone, which cannot tell two
 	// same-ID beads in different stores apart, so this predicate carries its own
 	// store-scoped snapshot and leaves the engine's ID map empty.
-	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, idleClaimNudgeLabel, poolClaimBackstop{
+	return runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, idleClaimNudgeLabel, poolClaimBackstop{
 		cfg:    cfg,
 		work:   newIdleClaimWorkSnapshot(claimWork, claimWorkStoreRefs),
 		now:    now,
@@ -211,14 +211,14 @@ func nudgeStalledPoolContinuations(
 	snapshotPartial bool,
 	now time.Time,
 	stdout io.Writer,
-) {
+) (counts backstopCounts) {
 	if sp == nil || cfg == nil || store == nil || snapshotPartial {
-		return
+		return counts
 	}
 	if beads.IsNilStore(store) {
-		return
+		return counts
 	}
-	runNudgeBackstop(
+	return runNudgeBackstop(
 		sp,
 		store,
 		sessionBeads,

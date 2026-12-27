@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -710,10 +711,11 @@ func waitTestEnv(overrides map[string]string) []string {
 func waitTestRealBDPath(t *testing.T) string {
 	t.Helper()
 	skipSlowCmdGCTest(t, "requires a managed bd lifecycle city; run make test-cmd-gc-process for full coverage")
-	// Bazel hands the test the pinned release bd (MODULE.bazel's bd_bin
-	// archive, built from the same github.com/steveyegge/beads version go.mod
-	// requires; TestBuildPinnedBDBinaryForTestsUsesGoModSource checks that
-	// against this binary's build info). Under go test, build it from source.
+	// Bazel hands the test the release bd at the CLI pin (bdCLIPinnedVersion,
+	// MODULE.bazel's bd_bin archive), which is older than the beads gc links
+	// from Hot-x-air/beads: no release of the fork exists. Their migrations are
+	// identical (internal/beads TestPinnedBeadsMigrationsMatchCLIPin). Under go
+	// test, bd is built from the linked source.
 	bazelBD := bazeltest.DataPath(t, "GC_TEST_PINNED_BD_BIN")
 	waitTestRealBDPathOnce.Do(func() {
 		if bazelBD != "" {
@@ -728,24 +730,32 @@ func waitTestRealBDPath(t *testing.T) string {
 	return waitTestRealBDCached
 }
 
+// bdCLIPinnedVersion is the bd release the CLI pins run: MODULE.bazel and
+// deps.env BD_CURRENT_VERSION, upstream beads v1.4.0. gc itself links the
+// replacement named in go.mod.
+const bdCLIPinnedVersion = "v1.4.0"
+
 // buildPinnedBDBinaryForTests builds the bd CLI from the exact
-// github.com/steveyegge/beads module version this repo's go.mod requires, so
-// the binary's compiled-in schema/migration knowledge always matches
-// gascity's own in-process beads code (internal/beads imports that same
-// module directly). A bd resolved by searching PATH/home-dir locations
-// instead (as findPreferredBinary does for callers that only need some bd
-// present) carries no such guarantee: it can drift to a different schema
-// version and fail deep inside a test with a cryptic mismatch error instead
-// of cleanly at the point the drift actually originates (ga-r9cvmi).
+// github.com/steveyegge/beads source gc links, so the binary's compiled-in
+// schema/migration knowledge always matches gascity's own in-process beads
+// code (internal/beads imports that same module directly). A bd resolved by
+// searching PATH/home-dir locations instead (as findPreferredBinary does for
+// callers that only need some bd present) carries no such guarantee: it can
+// drift to a different schema version and fail deep inside a test with a
+// cryptic mismatch error instead of cleanly at the point the drift actually
+// originates (ga-r9cvmi).
 //
 // go install's "@version" form deliberately ignores any enclosing module's
 // go.mod/go.sum and resolves the target module's own dependency closure in
 // isolation, which is required here: cmd/bd's full dependency graph (CLI
 // extras like AI-assisted duplicate detection, ADO rich-text rendering,
 // telemetry exporters) is broader than what gascity's own go.sum carries,
-// since gascity only imports internal/beads's storage packages.
+// since gascity only imports internal/beads's storage packages. A replaced
+// module keeps the path github.com/steveyegge/beads, which "@version" cannot
+// name, so it is built from a scratch module that holds this repo's replace
+// line and go.sum, and so stays just as isolated.
 func buildPinnedBDBinaryForTests() (string, error) {
-	version, err := pinnedBeadsModuleVersion()
+	module, err := linkedBeadsModule()
 	if err != nil {
 		return "", fmt.Errorf("resolve pinned beads module version: %w", err)
 	}
@@ -756,37 +766,66 @@ func buildPinnedBDBinaryForTests() (string, error) {
 		return "", fmt.Errorf("mktemp bd binary dir: %w", err)
 	}
 
-	cmd := exec.Command("go", "install", "-tags", "gms_pure_go",
-		"github.com/steveyegge/beads/cmd/bd@"+version)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOBIN="+buildDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("go install github.com/steveyegge/beads/cmd/bd@%s: %w\n%s", version, err, out)
+	bd := filepath.Join(buildDir, "bd")
+	sourceDir := ""
+	args := []string{"install", "-tags", "gms_pure_go", "github.com/steveyegge/beads/cmd/bd@" + module.Version}
+	if module.Replace != nil {
+		sourceDir = filepath.Join(buildDir, "src")
+		if err := writeReplacedBDBuildModule(sourceDir, module); err != nil {
+			return "", err
+		}
+		args = []string{"build", "-mod=mod", "-tags", "gms_pure_go", "-o", bd, "github.com/steveyegge/beads/cmd/bd"}
 	}
-	return filepath.Join(buildDir, "bd"), nil
+	cmd := exec.Command("go", args...)
+	cmd.Dir = sourceDir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOBIN="+buildDir, "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, out)
+	}
+	return bd, nil
 }
 
-// pinnedBeadsModuleVersion reports the github.com/steveyegge/beads version
-// this test binary was actually built against, read from this process's own
-// embedded build info rather than a `go list -m` subprocess or a go.mod text
-// scan: debug.ReadBuildInfo reflects the exact resolved dependency graph
-// (including any replace/exclude directives) with zero process spawn, and it
-// can never itself drift from go.mod the way a second hardcoded version
-// string could, since the compiler stamps it in at build time.
-func pinnedBeadsModuleVersion() (string, error) {
+// writeReplacedBDBuildModule writes a scratch module in dir that requires beads
+// with this repo's replacement and checksums.
+func writeReplacedBDBuildModule(dir string, module *debug.Module) error {
+	// cmd/gc is two levels below the module root, where go test starts.
+	goSum, err := os.ReadFile(filepath.Join("..", "..", "go.sum"))
+	if err != nil {
+		return fmt.Errorf("read go.sum: %w", err)
+	}
+	goMod := fmt.Sprintf("module bdbuild\n\ngo %s\n\nrequire %s %s\n\nreplace %s => %s %s\n",
+		strings.TrimPrefix(goruntime.Version(), "go"), module.Path, module.Version,
+		module.Path, module.Replace.Path, module.Replace.Version)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("mkdir bd build module: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		return fmt.Errorf("write bd build go.mod: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), goSum, 0o644); err != nil {
+		return fmt.Errorf("write bd build go.sum: %w", err)
+	}
+	return nil
+}
+
+// linkedBeadsModule reports the github.com/steveyegge/beads module this test
+// binary was actually built against, read from this process's own embedded
+// build info rather than a `go list -m` subprocess or a go.mod text scan:
+// debug.ReadBuildInfo reflects the exact resolved dependency graph (including
+// any replace/exclude directives) with zero process spawn, and it can never
+// itself drift from go.mod the way a second hardcoded version string could,
+// since the compiler stamps it in at build time.
+func linkedBeadsModule() (*debug.Module, error) {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
-		return "", fmt.Errorf("read build info: not available (binary not built with module support)")
+		return nil, fmt.Errorf("read build info: not available (binary not built with module support)")
 	}
 	for _, dep := range bi.Deps {
-		if dep.Path != "github.com/steveyegge/beads" {
-			continue
+		if dep.Path == "github.com/steveyegge/beads" {
+			return dep, nil
 		}
-		if dep.Replace != nil {
-			return dep.Replace.Version, nil
-		}
-		return dep.Version, nil
 	}
-	return "", fmt.Errorf("github.com/steveyegge/beads not found in build info deps")
+	return nil, fmt.Errorf("github.com/steveyegge/beads not found in build info deps")
 }
 
 // TestBuildPinnedBDBinaryForTestsUsesGoModSource locks in the fix for
@@ -814,10 +853,6 @@ func TestBuildPinnedBDBinaryForTestsUsesGoModSource(t *testing.T) {
 	// any shard that also holds a waitTestRealBDPath caller.
 	bdPath := waitTestRealBDPath(t)
 
-	pinned, err := pinnedBeadsModuleVersion()
-	if err != nil {
-		t.Fatalf("pinnedBeadsModuleVersion: %v", err)
-	}
 	// bd resolves user-level state from HOME and writes machine-id, event and
 	// metrics state there even for `version`; never let it see the real one.
 	versionCmd := exec.Command(bdPath, "version")
@@ -841,16 +876,29 @@ func TestBuildPinnedBDBinaryForTestsUsesGoModSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("go version -m %s: %v\n%s", bdPath, err, metadata)
 	}
+	// The Bazel bd is the upstream release at the CLI pin. A bd built here
+	// carries the linked source: the replacement, when go.mod has one.
+	linked, err := linkedBeadsModule()
+	if err != nil {
+		t.Fatalf("linkedBeadsModule: %v", err)
+	}
+	want := []string{"mod", linked.Path, linked.Version}
+	switch {
+	case bazeltest.DataPath(t, "GC_TEST_PINNED_BD_BIN") != "":
+		want = []string{"mod", linked.Path, bdCLIPinnedVersion}
+	case linked.Replace != nil:
+		want = []string{"=>", linked.Replace.Path, linked.Replace.Version}
+	}
 	foundPinnedModule := false
 	for _, line := range strings.Split(string(metadata), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[0] == "mod" && fields[1] == "github.com/steveyegge/beads" && fields[2] == pinned {
+		if len(fields) >= len(want) && slices.Equal(fields[:len(want)], want) {
 			foundPinnedModule = true
 			break
 		}
 	}
 	if !foundPinnedModule {
-		t.Fatalf("%s build metadata %q does not retain pinned Beads module version %q", bdPath, metadata, pinned)
+		t.Fatalf("%s build metadata %q does not name the expected Beads module %q", bdPath, metadata, want)
 	}
 	// `bd version` reports the release variable declared by Beads source
 	// (currently 1.1.0), not the Go module pseudo-version used to fetch that

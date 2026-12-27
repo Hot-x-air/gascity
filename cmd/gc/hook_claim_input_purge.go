@@ -313,5 +313,5 @@ func hookRetireWorkflowWithBdStore(ctx context.Context, dir string, env []string
 	if verdict.State == workflowInputPurged {
 		return failPurgedWorkflow(ctx, store, verdict.RootID)
 	}
-	return skipDoneWorkflow(store, verdict.RootID)
+	return skipDoneWorkflow(ctx, store, verdict.RootID)
 }

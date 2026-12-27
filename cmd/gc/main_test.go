@@ -250,9 +250,11 @@ func TestMain(m *testing.M) {
 	// Infrastructure spawns never probe the host's systemd user manager from
 	// tests; tests that exercise scoping install a fake (infra_scope_test.go).
 	disableInfraScopeForTests()
-	// A seat's GC_HOOK_CLAIM_READ_BUDGET is read at package init; tests run
-	// against the default so they behave the same inside a city and in CI.
+	// A seat's GC_HOOK_CLAIM_READ_BUDGET and GC_HOOK_CLAIM_WRITE_CAP are read at
+	// package init; tests run against the defaults so they behave the same
+	// inside a city and in CI.
 	hookClaimReadBudget = hookClaimReadBudgetDefault
+	hookClaimWriteCap = hookClaimWriteCapDefault
 
 	// testscript re-executes the test binary as "gc" or "bd" for each txtar
 	// command. On that path we must not create a new temp root — the parent

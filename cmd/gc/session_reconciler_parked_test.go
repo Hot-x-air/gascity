@@ -456,7 +456,7 @@ func TestBeadReconcileTickHoldsAParkedSeat(t *testing.T) {
 				}
 				cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, snap, nil, false)
 			} else {
-				result := cr.buildDesiredState(snap, nil)
+				result := cr.buildDesiredState(snap, nil, nil)
 				if result.PoolDesiredCounts != nil {
 					t.Fatalf("the boot build decided pool counts %v, want them left to the tick", result.PoolDesiredCounts)
 				}

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/testutil"
 )
@@ -521,6 +522,27 @@ func RunGC(env *Env, dir string, args ...string) (string, error) {
 	cmd.Env = env.List()
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// RunGCWithCPUUsage runs gc like RunGC and returns the user+system CPU time
+// consumed by the gc process. CPU time measures work done, not wall-clock time,
+// so a shared CI runner descheduling the process under load cannot inflate it.
+func RunGCWithCPUUsage(env *Env, dir string, args ...string) (string, time.Duration, error) {
+	gcPath, err := ResolveGCPath(env)
+	if err != nil {
+		return "", 0, err
+	}
+	cmd := exec.Command(gcPath, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = env.List()
+	out, err := cmd.CombinedOutput()
+	var usage time.Duration
+	if cmd.ProcessState != nil {
+		usage = cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
+	}
+	return string(out), usage, err
 }
 
 // RunGCStreams runs gc and returns stdout and stderr separately. Use this

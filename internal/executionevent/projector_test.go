@@ -601,3 +601,28 @@ func (s projectionDepStore) DepList(id, direction string) ([]beads.Dep, error) {
 	}
 	return append([]beads.Dep(nil), s.deps...), nil
 }
+
+// noListStore fails every listing by metadata, which reads every bead.
+type noListStore struct{ beads.Store }
+
+func (noListStore) ListByMetadata(map[string]string, int, ...beads.QueryOpt) ([]beads.Bead, error) {
+	return nil, errors.New("listed by metadata")
+}
+
+// TestEmitCreatedReadsTheStepsByID pins gc-ib08fr: a launch that knows the
+// beads it created defines the same steps without the listing by root.
+func TestEmitCreatedReadsTheStepsByID(t *testing.T) {
+	graph := beads.NewMemStore()
+	root := mustCreateProjectionRoot(t, graph, "")
+	step := mustCreateProjectionStep(t, graph, "gcg-step", root.ID, "build", "[]")
+	other := mustCreateProjectionStep(t, graph, "gcg-other", "gcg-another-root", "build", "[]")
+	recorder := events.NewFake()
+
+	if err := EmitCreated(recorder, beads.GraphStore{Store: noListStore{graph}}, beads.WorkStore{}, root.ID, "sling", []string{root.ID, step.ID, other.ID}); err != nil {
+		t.Fatalf("EmitCreated: %v", err)
+	}
+
+	if got := countStepDefined(recorder.Events, root.ID); got != 1 || len(recorder.Events) != 1 || recorder.Events[0].Subject != step.ID {
+		t.Fatalf("recorded events = %#v, want the one step of this root", recorder.Events)
+	}
+}

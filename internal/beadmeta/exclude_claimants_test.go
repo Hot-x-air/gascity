@@ -61,3 +61,23 @@ func TestExcludesClaimant(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeExcludedClaimants(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing string
+		add      []string
+		want     string
+	}{
+		{"nothing stays empty", "", nil, ""},
+		{"blank members stay empty", " , ", []string{"", " "}, ""},
+		{"existing kept", "a, b", nil, "a,b"},
+		{"added after existing, once", "a, b", []string{" c ", "b", "c", "a"}, "a,b,c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MergeExcludedClaimants(tc.existing, tc.add...); got != tc.want {
+				t.Fatalf("MergeExcludedClaimants(%q, %q) = %q, want %q", tc.existing, tc.add, got, tc.want)
+			}
+		})
+	}
+}

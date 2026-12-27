@@ -1964,6 +1964,15 @@ func ensureBeadsProvider(cityPath string) error {
 // readers the city itself spawns (#6857), and then stops the store even if a
 // poller could not be stopped.
 func shutdownBeadsProvider(cityPath string) error {
+	// Retiring the provider here is what stops the city's Dolt, so the
+	// managed-Dolt recover that can restart it has to be out of the way first.
+	// That recover runs as a flight on a goroutine of its own, and canceling
+	// its context (as the city runtime's shutdown does) does not wait for the
+	// goroutine to finish. A recover still winding down would restart the store
+	// this stop just retired, under the scope watchdog that is deliberately
+	// detached, and the server then outlives `gc stop`. Cancel it and wait for
+	// it to end before stopping anything.
+	_ = awaitManagedDoltFlightBeforeShutdown(cityPath, managedDoltFlightWindow)
 	pollersErr := stopCityNudgePollers(cityPath)
 	storeErr := stopBeadsProviderBackend(cityPath)
 	if pollersErr == nil {

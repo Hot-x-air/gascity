@@ -765,6 +765,119 @@ func TestDoSlingBeadToPool(t *testing.T) {
 	}
 }
 
+// Stage built only stops automatic route recovery: a deliberate sling still
+// sends the bead back to a pool for a fix round.
+func TestDoSlingRoutesBuiltBeadForAFixRound(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	a := config.Agent{Name: "polecat", Dir: "hello-world", MaxActiveSessions: intPtr(3)}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	if _, err := deps.Store.Get("HW-7"); err != nil {
+		t.Fatalf("store.Get(HW-7): %v", err)
+	}
+	if err := deps.Store.SetMetadata("HW-7", beadmeta.StageMetadataKey, beadmeta.StageBuilt); err != nil {
+		t.Fatalf("mark built: %v", err)
+	}
+
+	if code := doSling(testOpts(a, "HW-7"), deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+	}
+	bead, err := deps.Store.Get("HW-7")
+	if err != nil {
+		t.Fatalf("store.Get(HW-7): %v", err)
+	}
+	if bead.Metadata[beadmeta.RoutedToMetadataKey] != "hello-world/polecat" {
+		t.Errorf("gc.routed_to = %q, want hello-world/polecat", bead.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+}
+
+// A built ticket slung again as a workflow is being built again: when the new
+// builder's seat closes, the ticket waits for that workflow, and goes back to
+// the pool once the workflow has ended.
+func TestBuiltBeadSlungAsAWorkflowReturnsToThePool(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	applyFeatureFlags(cfg)
+	t.Cleanup(func() { applyFeatureFlags(&config.City{}) })
+	cfg.FormulaLayers.City = []string{testFormulaDir(t)}
+	a := config.Agent{Name: "pi", StartCommand: "true", MaxActiveSessions: intPtr(3)}
+	cfg.Agents = []config.Agent{a}
+	graphFormula := `
+formula = "graph-work"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "step"
+title = "Do work"
+`
+	if err := os.WriteFile(filepath.Join(cfg.FormulaLayers.City[0], "graph-work.toml"), []byte(graphFormula), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := beads.NewMemStoreFrom(1, []beads.Bead{{
+		ID: "BL-42", Title: "Work", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.StageMetadataKey: beadmeta.StageBuilt},
+	}}, nil)
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps = slingDepsWithStore(deps, store)
+	config.InjectImplicitAgents(cfg)
+	addTestControlDispatcherAgents(cfg, "", "frontend")
+	opts := testOpts(a, "BL-42")
+	opts.OnFormula = "graph-work"
+	opts.ScopeKind = "city"
+	opts.ScopeRef = "test-city"
+	if code := doSling(opts, deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+	}
+
+	// The new builder claims the ticket, then its seat closes.
+	seat, err := store.Create(beads.Bead{
+		Title:    "builder session",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel},
+		Metadata: map[string]string{"session_name": "pi-session", "template": "pi"},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	if err := store.Update("BL-42", beads.UpdateOpts{
+		Status:   stringPtr("in_progress"),
+		Assignee: stringPtr(seat.ID),
+		Metadata: map[string]string{beadmeta.SessionIDMetadataKey: seat.ID, beadmeta.SessionNameMetadataKey: "pi-session"},
+	}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	unclaimWorkAssignedToRetiredSessionBead(testWorkLegs("", cfg, store, nil), store, seat, retiredSessionFallbackRoute(seat), stderr)
+	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, stderr: io.Discard}
+	cr.runRouteRecoveryBackstop(backstopReasonCadence)
+
+	// While the workflow is open its step is the one claimable item: the ticket
+	// only carries its route.
+	got, err := store.Get("BL-42")
+	if err != nil {
+		t.Fatalf("store.Get(BL-42): %v", err)
+	}
+	if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.RunTargetMetadataKey] != "pi" ||
+		got.Metadata[beadmeta.RoutedToMetadataKey] != "" || got.Metadata[beadmeta.StageMetadataKey] != "" {
+		t.Fatalf("status=%q assignee=%q metadata=%v, want an open, unassigned, unrouted ticket with gc.run_target=pi and no stage", got.Status, got.Assignee, got.Metadata)
+	}
+
+	roots, err := store.List(beads.ListQuery{Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}})
+	if err != nil || len(roots) != 1 {
+		t.Fatalf("workflow roots = %v, err = %v, want one", roots, err)
+	}
+	if err := store.Close(roots[0].ID); err != nil {
+		t.Fatalf("close workflow root: %v", err)
+	}
+	cr.runRouteRecoveryBackstop(backstopReasonCadence)
+
+	got, err = store.Get("BL-42")
+	if err != nil {
+		t.Fatalf("store.Get(BL-42): %v", err)
+	}
+	if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.RoutedToMetadataKey] != "pi" {
+		t.Fatalf("status=%q assignee=%q gc.routed_to=%q, want an open, unassigned ticket routed to pi", got.Status, got.Assignee, got.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+}
+
 func TestDoSlingRefusesCrossStoreRoute(t *testing.T) {
 	cityPath := t.TempDir()
 	rigPath := filepath.Join(cityPath, "alpha")

@@ -349,7 +349,9 @@ func TestBazelMultiLaneWorkflowTriggersAndPermissions(t *testing.T) {
 		"split-strict-alert": {"actions": "read", "issues": "write"},
 		// The nightly realtime alert: the same two (ci_merge_queue_test.go).
 		"realtime-alert": {"actions": "read", "issues": "write"},
-		"gate":           nil, // the top-level contents: read
+		// A fork repository's own unit shards: this run's jobs.
+		"unit-result": {"actions": "read"},
+		"gate":        nil, // the top-level contents: read
 	}
 	if len(wf.Jobs) != len(wantJobs) {
 		t.Errorf("%s has %d jobs, want %d (%v)", bazelMultiLaneWorkflow, len(wf.Jobs), len(wantJobs), wantJobs)
@@ -499,6 +501,9 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 		"MODE":               "${{ steps.decide.outputs.mode }}",
 		"FRESH":              "${{ inputs.fresh-test-results }}",
 		"SPLIT_STRICT_PATHS": "${{ steps.splitpaths.outputs.touched }}",
+		// Unset in these runs, as upstream: a fork repository's own CI alone
+		// splits the unit lane into shards.
+		"FORK_REPO": multiLaneForkRepoValue,
 	}
 	if step.If != "" || !reflect.DeepEqual(step.Env, wantEnv) {
 		t.Errorf("Lanes step: if %q, env %v; want it unconditional with env %v", step.If, step.Env, wantEnv)

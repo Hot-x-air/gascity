@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -810,6 +811,30 @@ func seedContinuationMarker(
 	}
 	if !writeContinuationClaimMarker(store, &session, target, attempts, at, &bytes.Buffer{}) {
 		t.Fatal("seed continuation marker failed")
+	}
+}
+
+// TestNudgeStalledPoolContinuations_TracesTheNudgeItSent: the phase's trace
+// names what this backstop sent, apart from the claim backstop's counts.
+func TestNudgeStalledPoolContinuations_TracesTheNudgeItSent(t *testing.T) {
+	const sessionName = "session-a"
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	session := continuationPoolSession("session-bead-a", sessionName)
+	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{session}, nil)
+	seedContinuationMarker(t, store, session, candidates[0], 0, now.Add(-idleClaimNudgeGrace-time.Second))
+	session = mustGetTestBead(t, store, session.ID)
+
+	fields := map[string]any{}
+	nudgeStalledPoolContinuations(continuationRunningFake(t, sessionName), continuationNudgeCfg(), store, []beads.Bead{session}, candidates, false, now, &bytes.Buffer{}).record(fields, "continuations")
+	want := map[string]any{
+		"continuations_seats":            1,
+		"continuations_examined":         1,
+		"continuations_nudges_sent":      1,
+		"continuations_notices_proposed": 0,
+	}
+	if !maps.Equal(fields, want) {
+		t.Fatalf("trace fields = %v, want %v", fields, want)
 	}
 }
 

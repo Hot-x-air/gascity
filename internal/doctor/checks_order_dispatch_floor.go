@@ -177,7 +177,9 @@ func orderDispatchRing(allOrders []orders.Order, suspendedRigs map[string]bool) 
 
 // orderDispatchFloor is the worst-case cadence the dispatch budget allows a
 // ring of ringSize orders: ceil(ringSize/budget) passes, one patrol interval
-// each. It returns the budget and the pass count with it.
+// each. It returns the budget and the pass count with it. The dispatcher gives
+// its places to the orders longest past due, so a due order waits for each
+// other order at most once, whatever their intervals.
 func orderDispatchFloor(cfg *config.City, ringSize int) (floor time.Duration, budget, passes int) {
 	budget = cfg.Orders.EffectiveMaxDispatchesPerTick()
 	passes = (ringSize + budget - 1) / budget

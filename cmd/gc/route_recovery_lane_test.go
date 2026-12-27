@@ -92,6 +92,13 @@ func (s *countingRouteStore) GuardedBatcherHandle() (beads.GuardedBatcher, bool)
 	return beads.GuardedBatcherFor(s.Store)
 }
 
+// ConditionalWriterHandle forwards the wrapped store's conditional writer.
+// Embedding beads.Store alone hides it, and a release through this wrapper
+// would otherwise be refused as conditional-write incapable.
+func (s *countingRouteStore) ConditionalWriterHandle() (beads.ConditionalWriter, bool) {
+	return beads.ConditionalWriterFor(s.Store)
+}
+
 func (s *countingRouteStore) reads() int { return s.lists + s.gets + s.batches }
 
 // unroutedWorkBead is the recoverable shape: open, unassigned, kind-less, a pool

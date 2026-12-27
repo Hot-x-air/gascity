@@ -47,8 +47,9 @@ type Options struct {
 	// receives none.
 	Signals <-chan os.Signal
 
-	// forwarded observes each output chunk's forward time (tests only).
-	forwarded func(time.Duration)
+	// forwarded observes each output chunk's forward wall and thread CPU
+	// time; cpuValid is false when either thread-clock read failed (tests only).
+	forwarded func(wall, cpu time.Duration, cpuValid bool)
 }
 
 // Status is how the program ended.
