@@ -523,29 +523,37 @@ func legacyEphemeralPoolDemandFromSnapshotShell(shellVar string, limit int, topo
 // renders the unfiltered probe byte for byte.
 func poolDemandFirstRowFunctionScript(topo QueryTopology, filter RoutedClaimFilter) string {
 	reader := readyReaderCommand(topo.FederatedReady)
-	return `probe_pool_demand() { ` +
-		`target="$1"; ` +
-		`[ -z "$target" ] && return 1; ` +
-		`r=$(` + routedReadyTierCommand(topo) + `)` + workQueryReadFailure(reader) + `; ` +
+	routedRead := `r=$(` + routedReadyTierCommand(topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		`gc_routed_window="$r"; ` +
 		excludeClaimantsFilterScript("r") +
-		filter.routedClaimFilterScript("r") +
 		// A full window that filtered to nothing may still have allowed work
 		// past it, so re-read the queue unbounded. Only this case pays for it.
 		`if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
 		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
 		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
-		filter.routedClaimFilterScript("r") +
-		`fi; ` +
+		`fi; `
+	migrationLimit, ephemeralLimit := "--limit=20", 20
+	if filter.Active() {
+		// Refused rows must not fill a bounded read and hide allowed work, so
+		// every routed read is unbounded and truncated only after the filter.
+		routedRead = `r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+			excludeClaimantsFilterScript("r") +
+			filter.routedClaimWindowScript("r")
+		migrationLimit, ephemeralLimit = "--limit=0", 0
+	}
+	return `probe_pool_demand() { ` +
+		`target="$1"; ` +
+		`[ -z "$target" ] && return 1; ` +
+		routedRead +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell(migrationLimit, topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("legacy_candidates") +
 		filter.routedClaimFilterScript("legacy_candidates") +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", 20, topo) +
+		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", ephemeralLimit, topo) +
 		excludeClaimantsFilterScript("legacy_ephemeral_candidates") +
 		filter.routedClaimFilterScript("legacy_ephemeral_candidates") +
 		`r=$(printf "%s" "$legacy_ephemeral_candidates" | jq '.[0:1]' 2>/dev/null); ` +
@@ -579,7 +587,8 @@ func preferExecutablePoolDemandScript() string {
 // tier reads (routedReadyTierCommand). A worker claims only from these rows,
 // so the controller names pool demand bound to a managed worktree only for
 // rows inside this window: a seat placed for a row behind it would be served
-// none of its own work.
+// none of its own work. For an agent with routed_claim_allow the window holds
+// the first rows the filter admits, as the controller ranks them.
 const RoutedReadyClaimWindow = 20
 
 func routedReadyTierCommand(topo QueryTopology) string {
@@ -1231,10 +1240,14 @@ func poolDemandOriginGateScriptWithGraphAnchorFallback() string {
 // them here would hand the hook a head it can never claim.
 func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology, filter RoutedClaimFilter) string {
 	reader := readyReaderCommand(topo.FederatedReady)
+	limit := "--limit=20"
+	if filter.Active() {
+		limit = "--limit=0" // see poolDemandFirstRowFunctionScript
+	}
 	readyCommand := reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
 		` --metadata-field "` + beadmeta.RootBeadIDMetadataKey + `=$graph_anchor_id"` +
 		` --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$target"` +
-		PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest --limit=20`
+		PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest ` + limit
 	return `probe_assigned_graph_anchor_ready() { ` +
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
@@ -1243,7 +1256,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology, filter R
 		`[ -z "$graph_anchor_id" ] && return 1; ` +
 		`r=$(` + readyCommand + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
-		filter.routedClaimFilterScript("r") +
+		filter.routedClaimWindowScript("r") +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `

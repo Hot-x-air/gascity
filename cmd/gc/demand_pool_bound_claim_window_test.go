@@ -118,6 +118,39 @@ func TestPoolDemandNamesNoBoundRowBeyondTheClaimWindow(t *testing.T) {
 	}
 }
 
+// Rows the routed claim filter refuses take no place in the claim window, so a
+// bound row behind them is demand, as the worker serves it (gc-snsf.101).
+func TestPoolDemandCountsBoundRowBehindRefusedRows(t *testing.T) {
+	e := newLegAgreementEnv(t, true)
+	e.cfg.Agents = []config.Agent{{Name: "worker", StartCommand: "true", RoutedClaimAllow: []string{"label:dog-ok"}}}
+	seed := func(title string, labels []string) string {
+		b, err := e.work.Create(beads.Bead{
+			Title: title, Type: "task", Status: "open", Labels: labels,
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+		})
+		if err != nil {
+			t.Fatalf("seed %s: %v", title, err)
+		}
+		return b.ID
+	}
+	for i := 0; i < config.RoutedReadyClaimWindow-1; i++ {
+		seed(fmt.Sprintf("refused %02d", i), nil)
+	}
+	allowed := seed("allowed", []string{"dog-ok"})
+	bound := seedBoundRoutedWork(t, e.work, "worker", 0).ID
+	if err := e.work.Update(bound, beads.UpdateOpts{Labels: []string{"dog-ok"}}); err != nil {
+		t.Fatalf("label bound row: %v", err)
+	}
+	_, counts, demand, _, errs := poolDemandForEnv(t, e)
+	if len(errs) != 0 {
+		t.Fatalf("demand errors: %v", errs)
+	}
+	named := strings.Join(demand["worker"].WorkBeadIDs, " ")
+	if counts["worker"] != 2 || !strings.Contains(named, allowed) || !strings.Contains(named, bound) {
+		t.Fatalf("worker demand = %d (%s), want %s and %s", counts["worker"], named, allowed, bound)
+	}
+}
+
 // Rows bound to no worktree are demand wherever they rank: any seat in the
 // pool's own directory can claim them. Only the bound rows behind the window
 // wait.

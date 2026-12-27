@@ -2,7 +2,10 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -193,16 +196,109 @@ func TestEffectiveWorkQueryRefusesOnlyRefusedRows(t *testing.T) {
 	}
 }
 
-// A payload jq cannot parse is refused, not passed through: the filter fails
-// closed because it guards work a seat must not take.
+// A payload jq cannot read serves nothing and fails the query, naming the
+// cause: an empty queue would drain seats the controller keeps starting.
 func TestEffectiveWorkQueryRoutedFilterFailsClosed(t *testing.T) {
 	requireJQ(t)
+	a := routedFilterAgent()
+	for _, payload := range []string{`not-json`, `{"error":"boom"}`} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(routedFilterFakeBD(payload)), 0o755); err != nil {
+			t.Fatalf("write fake bd: %v", err)
+		}
+		stdout, stderr, exit := runShellCommandCapture(t, a.EffectiveWorkQuery(), []string{
+			"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"GC_SESSION_ORIGIN=ephemeral",
+			"GC_ALIAS=gastown.dog-1",
+		})
+		if exit == 0 || stdout != "" {
+			t.Fatalf("%s: exit %d, stdout %q; want a failed query that serves nothing", payload, exit, stdout)
+		}
+		if !strings.Contains(stderr, "routed claim filter failed") {
+			t.Fatalf("%s: stderr = %q, want the cause named", payload, stderr)
+		}
+	}
+}
+
+// limitedFakeBD serves each routed read its rows, cut to the --limit asked for.
+func limitedFakeBD(routed, legacy, ephemeral []string) string {
+	array := func(rows []string) string { return "'[" + strings.Join(rows, ",") + "]'" }
+	return `#!/bin/sh
+limit=0
+for a in "$@"; do case "$a" in --limit=*) limit=${a#--limit=} ;; esac; done
+emit() { printf '%s' "$1" | jq -c "if $limit > 0 then .[:$limit] else . end"; }
+case "$1" in
+  ready)
+    case "$*" in
+      *"--assignee"*) printf '[]' ;;
+      *"gc.run_target="*) emit ` + array(legacy) + ` ;;
+      *"gc.routed_to="*) emit ` + array(routed) + ` ;;
+      *) printf '[]' ;;
+    esac ;;
+  query)
+    case "$*" in
+      *"status=open"*) emit ` + array(ephemeral) + ` ;;
+      *) printf '[]' ;;
+    esac ;;
+  *) printf '[]' ;;
+esac
+`
+}
+
+// refusedRows returns n rows the dog refuses, shaped by md.
+func refusedRows(n int, md map[string]string) []string {
+	rows := make([]string, n)
+	for i := range rows {
+		rows[i] = routedFilterRow(fmt.Sprintf("bug-%02d", i), "bug", nil, md)
+	}
+	return rows
+}
+
+func routedFilterQueryIDs(t *testing.T, bd string) []string {
+	t.Helper()
 	out := runEffectiveWorkQuery(t, routedFilterAgent(), map[string]string{
 		"GC_SESSION_ORIGIN": "ephemeral",
 		"GC_ALIAS":          "gastown.dog-1",
-	}, routedFilterFakeBD(`not-json`))
-	if strings.TrimSpace(out) != "[]" {
-		t.Fatalf("EffectiveWorkQuery() = %q, want [] for an unparseable routed payload", out)
+	}, bd)
+	return workQueryOutputIDOrder(t, strings.TrimSpace(out))
+}
+
+// Refused rows must not fill the bounded legacy reads and hide allowed work.
+func TestEffectiveWorkQueryServesAllowedRowBehindRefusedLegacyRows(t *testing.T) {
+	requireJQ(t)
+	legacy := map[string]string{
+		beadmeta.RoutedToMetadataKey:  "",
+		beadmeta.RunTargetMetadataKey: routedFilterPool,
+		beadmeta.KindMetadataKey:      beadmeta.KindWorkflow,
+	}
+	allowed := routedFilterRow("zz-warrant", "task", []string{"warrant"}, legacy)
+	ids := routedFilterQueryIDs(t, limitedFakeBD(nil, append(refusedRows(25, legacy), allowed), nil))
+	if len(ids) != 1 || ids[0] != "zz-warrant" {
+		t.Fatalf("legacy workflow read ids = %v, want [zz-warrant]", ids)
+	}
+	allowed = routedFilterRow("zz-warrant", "task", []string{"warrant"}, nil)
+	ids = routedFilterQueryIDs(t, limitedFakeBD(nil, nil, append(refusedRows(25, nil), allowed)))
+	if len(ids) != 1 || ids[0] != "zz-warrant" {
+		t.Fatalf("ephemeral read ids = %v, want [zz-warrant]", ids)
+	}
+}
+
+// The worker's claim window holds the first rows the filter admits, as the
+// controller ranks them: refused rows take no place in it.
+func TestEffectiveWorkQueryClaimWindowCountsOnlyAllowedRows(t *testing.T) {
+	requireJQ(t)
+	allowed := routedFilterRow("allowed", "task", []string{"warrant"}, nil)
+	bound := routedFilterRow("bound", "task", []string{"warrant"}, map[string]string{beadmeta.WorkDirMetadataKey: "/wt/bound"})
+	ids := routedFilterQueryIDs(t, limitedFakeBD(append(refusedRows(RoutedReadyClaimWindow-1, nil), allowed, bound), nil, nil))
+	if strings.Join(ids, ",") != "allowed,bound" {
+		t.Fatalf("mixed queue ids = %v, want [allowed bound]", ids)
+	}
+	many := make([]string, RoutedReadyClaimWindow+5)
+	for i := range many {
+		many[i] = routedFilterRow(fmt.Sprintf("warrant-%02d", i), "task", []string{"warrant"}, nil)
+	}
+	if ids := routedFilterQueryIDs(t, limitedFakeBD(many, nil, nil)); len(ids) != RoutedReadyClaimWindow {
+		t.Fatalf("claim window holds %d rows, want %d", len(ids), RoutedReadyClaimWindow)
 	}
 }
 

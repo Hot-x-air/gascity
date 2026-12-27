@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -112,7 +113,8 @@ func (f RoutedClaimFilter) Active() bool {
 // RoutedClaimFormula names the formula a bead belongs to: gc.formula_name
 // (set on a workflow root), else the first dot-separated segment of
 // gc.step_id (a step of a formula workflow is "<formula>.<step>"). It is ""
-// for a bead outside any formula.
+// for a bead outside any formula. The compiler stamps gc.formula_name on retry
+// and check expansions, whose gc.step_id is the bare step id.
 func RoutedClaimFormula(metadata map[string]string) string {
 	if name := strings.TrimSpace(metadata[beadmeta.FormulaNameMetadataKey]); name != "" {
 		return name
@@ -202,21 +204,42 @@ func (f RoutedClaimFilter) jqPredicate() string {
 	return `(` + strings.Join(clauses, ` or `) + `)`
 }
 
+// JQPredicate is the jq rendering of Allows over one row, for callers that
+// must show the two agree on rows built outside this package.
+func (f RoutedClaimFilter) JQPredicate() string { return f.jqPredicate() }
+
 // routedClaimFilterScript drops, in place, the rows of the JSON array in
 // shellVar the filter does not allow. Like excludeClaimantsFilterScript it
 // runs right after a routed read and before the tier picks its row, so a
 // refused head falls through to allowed work behind it. Unlike that filter it
-// fails CLOSED: a payload jq cannot parse becomes "[]", because the filter
-// exists to keep work away from a seat that must not take it. The zero
-// filter renders "" and leaves the query unchanged.
+// fails CLOSED and loud: when jq is missing or cannot read the rows, the query
+// serves nothing, exits non-zero and names the cause, like a failed read
+// (workQueryReadFailure). The filter exists to keep work away from a seat that
+// must not take it, and an empty queue would drain seats the controller keeps
+// starting. The zero filter renders "" and leaves the query unchanged.
 func (f RoutedClaimFilter) routedClaimFilterScript(shellVar string) string {
+	return f.routedClaimScript(shellVar, "")
+}
+
+// routedClaimWindowScript is routedClaimFilterScript for a tier that read its
+// queue unbounded: it cuts the worker's claim window (RoutedReadyClaimWindow)
+// from the rows the filter admits, not from the raw queue, so the worker and
+// the controller's demand ranking see the same window. Structural workflow
+// latches are dropped first, as demand does not count them.
+func (f RoutedClaimFilter) routedClaimWindowScript(shellVar string) string {
+	return f.routedClaimScript(shellVar, ` | [.[] | `+executableWorkflowTopologyJQ()+`] | .[:`+strconv.Itoa(RoutedReadyClaimWindow)+`]`)
+}
+
+func (f RoutedClaimFilter) routedClaimScript(shellVar, then string) string {
 	if !f.Active() {
 		return ""
 	}
-	filter := `if type == "array" then [.[] | select(` + f.jqPredicate() + `)] else [] end`
+	filter := `if type == "array" then [.[] | select(` + f.jqPredicate() + `)]` + then +
+		` elif . == null then [] else error("routed rows are not a JSON array") end`
 	v := `"$` + shellVar + `"`
 	return `if [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
-		shellVar + `=$(printf "%s" ` + v + ` | jq -c ` + shellquote.Quote(filter) + ` 2>/dev/null); ` +
+		shellVar + `=$(printf "%s" ` + v + ` | jq -c ` + shellquote.Quote(filter) + `)` +
+		workQueryFailureClause("jq", "routed claim filter failed") + `; ` +
 		`[ -n ` + v + ` ] || ` + shellVar + `="[]"; ` +
 		`fi; `
 }
