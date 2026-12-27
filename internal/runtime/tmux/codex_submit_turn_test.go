@@ -895,7 +895,7 @@ func runCodexStartupNudge(t *testing.T, session, message string, setup func(*cod
 		pane.startEarlierTurn(time.Hour)
 		setup(pane)
 		tm := &Tmux{cfg: DefaultConfig(), exec: pane, codexRolloutHeld: pane.heldRollout}
-		err = tm.nudgeStartupSession(session, message)
+		err = tm.nudgeStartupSession(context.Background(), session, message)
 		pane.stop()
 	})
 	return pane, err
@@ -996,7 +996,7 @@ func TestCodexStartupLadderDeliversAHeldNudgeOnceTheTurnEnds(t *testing.T) {
 		ops := &tmuxStartOps{tm: &Tmux{cfg: DefaultConfig(), exec: pane, codexRolloutHeld: pane.heldRollout}}
 
 		err := sendStartupNudgeWithRetry(context.Background(),
-			func() error { return ops.sendKeys(session, codexTurnMarker) },
+			func() error { return ops.sendKeys(context.Background(), session, codexTurnMarker) },
 			func(d time.Duration) { <-time.After(d) },
 			func() (bool, error) { return ops.paneBusy(session) })
 		<-time.After(time.Minute)
@@ -1025,7 +1025,7 @@ func TestCodexStartupLadderNeverTakesAHeldNudgeForDelivered(t *testing.T) {
 		ops := &tmuxStartOps{tm: &Tmux{cfg: DefaultConfig(), exec: pane, codexRolloutHeld: pane.heldRollout}}
 
 		err := sendStartupNudgeWithRetry(context.Background(),
-			func() error { return ops.sendKeys(session, codexTurnMarker) },
+			func() error { return ops.sendKeys(context.Background(), session, codexTurnMarker) },
 			func(d time.Duration) { <-time.After(d) },
 			func() (bool, error) { return ops.paneBusy(session) })
 		pane.stop()

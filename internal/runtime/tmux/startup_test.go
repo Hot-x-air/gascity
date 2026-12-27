@@ -202,7 +202,7 @@ func (f *fakeStartOps) hasSession(name string) (bool, error) {
 	return f.hasSessionResult, f.hasSessionErr
 }
 
-func (f *fakeStartOps) sendKeys(name, text string) error {
+func (f *fakeStartOps) sendKeys(_ context.Context, name, text string) error {
 	f.calls = append(f.calls, startCall{method: "sendKeys", name: name, command: text})
 	if f.sendKeysHook != nil {
 		f.sendKeysHook()
@@ -3856,7 +3856,7 @@ func TestStartOpsSendKeysDiscardsPartialStartupOnFreshStart(t *testing.T) {
 	tm.exec = fe
 	ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
 
-	err := ops.sendKeys("gc-test-partial-fresh", largeCopilotPrompt())
+	err := ops.sendKeys(context.Background(), "gc-test-partial-fresh", largeCopilotPrompt())
 	if !errors.Is(err, errPartialPasteDelivery) {
 		t.Fatalf("sendKeys() = %v, want errPartialPasteDelivery", err)
 	}
@@ -3875,7 +3875,7 @@ func TestStartOpsSendKeysKeepsWarmBoxOnRelaunch(t *testing.T) {
 	tm.exec = fe
 	ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, false)
 
-	err := ops.sendKeys("gc-test-partial-relaunch", largeCopilotPrompt())
+	err := ops.sendKeys(context.Background(), "gc-test-partial-relaunch", largeCopilotPrompt())
 	if !errors.Is(err, errPartialPasteDelivery) {
 		t.Fatalf("sendKeys() = %v, want errPartialPasteDelivery surfaced to the caller", err)
 	}

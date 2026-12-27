@@ -2294,7 +2294,9 @@ func TestInstallPiHookUsesCurrentExtensionAPI(t *testing.T) {
 		`pi.on("session_start"`,
 		`pi.on("session_compact"`,
 		`pi.on("before_agent_start"`,
-		"const GC_PI_HOOK_VERSION = 10",
+		"const GC_PI_HOOK_VERSION = 11",
+		`pi.on("tool_call"`,
+		"checkLoopGuard",
 		`const GC_BIN = process.env.GC_BIN || "gc"`,
 		"gc hook --inject",
 		`run(["prime", "--hook"], ctx.cwd, hookEnv(ctx, "SessionStart"))`,
@@ -2370,8 +2372,9 @@ func TestPiHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 // gc prime --hook
 // gc hook --inject
 // gc handoff --auto
-const GC_PI_HOOK_VERSION = 10;
+const GC_PI_HOOK_VERSION = 11;
 const GC_BIN = process.env.GC_BIN || "gc";
+function checkLoopGuard(toolName, input) {}
 pendingPrimeContext = run(["prime", "--hook"], ctx.cwd, hookEnv(ctx, "SessionStart"));
 run(["hook", "--inject"], ctx.cwd);
 run(["handoff", "--auto", "context cycle"], ctx.cwd);
@@ -2383,8 +2386,9 @@ GC_HOOK_EVENT_NAME;
 stdio: ["ignore", "pipe", "inherit"];
 function providerSessionEnv(ctx) {}
 `)
-	stale := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 10"), []byte("GC_PI_HOOK_VERSION = 9"), 1)
-	future := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 10"), []byte("GC_PI_HOOK_VERSION = 11"), 1)
+	stale := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 11"), []byte("GC_PI_HOOK_VERSION = 10"), 1)
+	future := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 11"), []byte("GC_PI_HOOK_VERSION = 12"), 1)
+	missingLoopGuard := bytes.Replace(current, []byte("function checkLoopGuard(toolName, input) {}\n"), nil, 1)
 	missingStderrForward := bytes.Replace(current, []byte(`stdio: ["ignore", "pipe", "inherit"];
 `), nil, 1)
 	missingManagedHookMarkers := bytes.Replace(current, []byte(`GC_MANAGED_SESSION_HOOK;
@@ -2413,6 +2417,48 @@ function providerSessionEnv(ctx) {}
 	}
 	if !piHookNeedsUpgrade(missingGCBin) {
 		t.Fatal("Pi hook without GC_BIN selection did not request upgrade")
+	}
+	if !piHookNeedsUpgrade(missingLoopGuard) {
+		t.Fatal("Pi hook without the tool-call loop guard did not request upgrade")
+	}
+}
+
+// gc-snsf.91: the loop guard shipped in a hook that still said version 10, and
+// the released version-10 hook carries every other required marker, so seats
+// installed before the guard kept their unguarded hook. Starting from that
+// released file, Install must replace it with the guarded hook and keep a
+// backup, while an unrelated extension in the same directory stays untouched.
+func TestInstallPiHookUpgradesReleasedVersion10Hook(t *testing.T) {
+	released, err := os.ReadFile(filepath.Join("testdata", "pi-gc-hooks-v10.js"))
+	if err != nil {
+		t.Fatalf("reading the released version-10 Pi hook: %v", err)
+	}
+	if !bytes.Contains(released, []byte("const GC_PI_HOOK_VERSION = 10;")) || bytes.Contains(released, []byte("checkLoopGuard")) {
+		t.Fatal("testdata/pi-gc-hooks-v10.js is not the released, unguarded version-10 hook")
+	}
+	custom := []byte(`module.exports = function customPiExtension(pi) {
+  pi.on("session_start", () => {});
+};
+`)
+	fs := fsys.NewFake()
+	fs.Files["/work/.pi/extensions/gc-hooks.js"] = released
+	fs.Files["/work/.pi/extensions/custom.js"] = custom
+
+	if err := Install(fs, "/city", "/work", []string{"pi"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	data := fs.Files["/work/.pi/extensions/gc-hooks.js"]
+	for _, want := range []string{"const GC_PI_HOOK_VERSION = 11;", "checkLoopGuard", `pi.on("tool_call"`} {
+		if !bytes.Contains(data, []byte(want)) {
+			t.Fatalf("released version-10 Pi hook was not upgraded to the guarded hook; missing %q:\n%s", want, data)
+		}
+	}
+	if backup := fs.Files["/work/.pi/extensions/gc-hooks.js.bak"]; !bytes.Equal(backup, released) {
+		t.Fatalf("upgrade backup = %q, want the released version-10 hook", backup)
+	}
+	if got := fs.Files["/work/.pi/extensions/custom.js"]; !bytes.Equal(got, custom) {
+		t.Fatalf("unrelated Pi extension was changed:\n%s", got)
 	}
 }
 

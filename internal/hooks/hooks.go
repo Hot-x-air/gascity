@@ -34,7 +34,7 @@ var configFS embed.FS
 var supported = []string{"claude", "codex", "gemini", "antigravity", "kiro", "opencode", "mimocode", "groq", "cerebras", "copilot", "cursor", "pi", "omp", "kimi"}
 
 const (
-	managedPiHookVersion       = 10
+	managedPiHookVersion       = 11
 	managedOpenCodeHookVersion = 8
 	managedMimoCodeHookVersion = 4
 	managedOmpHookVersion      = 3
@@ -485,6 +485,7 @@ func piHookNeedsUpgrade(existing []byte) bool {
 		!hookContains(src, "GC_MANAGED_SESSION_HOOK") ||
 		!hookContains(src, "GC_HOOK_EVENT_NAME") ||
 		!hookContains(src, "pendingPrimeContext") ||
+		!hookContains(src, "checkLoopGuard") ||
 		!hookContains(src, `process.env.GC_BIN || "gc"`) ||
 		!hookContains(src, `stdio: ["ignore", "pipe", "inherit"]`) {
 		return true

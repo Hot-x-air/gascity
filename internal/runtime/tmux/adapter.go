@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
+	"github.com/gastownhall/gascity/internal/sessionlog"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -1564,7 +1565,7 @@ type startOps interface {
 	paneDeadInfo(name string) (status, signal string)
 	recordStartCrash(name, paneContent, status, signal string) string
 	recordUnconfirmedNudge(name, message string, cause error) string
-	sendKeys(name, text string) error
+	sendKeys(ctx context.Context, name, text string) error
 	paneBusy(name string) (bool, error)
 	setRemainOnExit(name string) error
 	disableMouseAndActivity(name string) error
@@ -1682,6 +1683,11 @@ func (o *tmuxStartOps) respawnAgent(name, workDir, command string, env map[strin
 	o.tm.adoptAgentPane(name)
 	if err := o.tm.respawnPaneWithWorkDir(name, workDir, command, o.programStatus); err != nil {
 		return err
+	}
+	// tmux keeps the pane title across a respawn. An old pi's title must not
+	// read as the new one being ready (see waitForPiSubmitReady).
+	if sessionlog.ProviderFamily(env["GC_PROVIDER"]) == "pi" {
+		o.tm.clearPaneTitle(name)
 	}
 	// The respawned process inherits the session environment's identity;
 	// the pane's fence names it (best-effort, see republishInputFence).
@@ -1914,8 +1920,8 @@ func writeSessionDiagnosticFile(runtimeDir, name, filename, content string) (str
 	return path, nil
 }
 
-func (o *tmuxStartOps) sendKeys(name, text string) error {
-	err := o.tm.nudgeStartupSession(name, text)
+func (o *tmuxStartOps) sendKeys(ctx context.Context, name, text string) error {
+	err := o.tm.nudgeStartupSession(ctx, name, text)
 	if !o.freshStart {
 		// Relaunch and RunLive drive a box this startup did not create, and
 		// Provider.Relaunch documents that a failure leaves it in place. Report
@@ -2400,7 +2406,7 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 		return fmt.Errorf("running session_setup: %w", err)
 	}
 	if cfg.Nudge != "" {
-		send := func() error { return ops.sendKeys(name, cfg.Nudge) }
+		send := func() error { return ops.sendKeys(ctx, name, cfg.Nudge) }
 		busy := func() (bool, error) { return ops.paneBusy(name) }
 		if sh, ok := ops.(startupLadderShadower); ok {
 			send, busy = sh.shadowStartupLadder(name, send, busy)

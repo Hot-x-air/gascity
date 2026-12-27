@@ -38,9 +38,11 @@ go_test(
     ],
     data = [
         "opencode_plugin.test.mjs",
+        "pi_loop_guard.test.mjs",
         "//internal/bootstrap/packs/core:overlay/per-provider/mimocode/.mimocode/plugin/gascity.js",
         "//internal/bootstrap/packs/core:overlay/per-provider/opencode/.opencode/plugins/gascity.js",
-    ],
+        "//internal/bootstrap/packs/core:overlay/per-provider/pi/.pi/extensions/gc-hooks.js",
+    ] + glob(["testdata/**"]),
     embed = [":hooks"],
     deps = [
         "//internal/bootstrap/packs/core",
