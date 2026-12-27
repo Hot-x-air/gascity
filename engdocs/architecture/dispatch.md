@@ -285,6 +285,20 @@ regressions.
     refactor adds that filter to the default count form and makes the
     equivalence structural rather than coincidental.
 
+12. **Every bead a pour creates inherits `gc.exclude_claimants` from the
+    bead it expands.** A pool claims a poured step, not the work bead, so
+    sling, `gc formula cook --attach`, retry and Ralph attempts, fan-out
+    fragments and drain items all stamp the list at creation. A later pour
+    takes it from its control bead and never re-reads the work bead, so an
+    exclusion added after the first pour does not reach it. A graph workflow
+    root with steps under it is not claimable and is left alone; a root-only
+    workflow's root is the unit of work and is stamped. No pour puts
+    convoy members' lists on a drain control, so one member's list does not
+    reach another's item; `gc.member_exclude_claimants` keeps those names apart
+    for later pours. `BeadExcludedClaimants` refuses
+    the pour when the list cannot be read. The exact paths are listed in
+    `internal/beadmeta/exclude_claimants.go`.
+
 ## Store-scoped control-dispatcher ownership
 
 Every formulas v2 graph gets an auto-injected

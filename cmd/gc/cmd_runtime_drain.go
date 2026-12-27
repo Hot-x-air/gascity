@@ -39,6 +39,62 @@ type drainOps interface {
 	clearDriftRestart(sessionName string) error
 }
 
+// drainFlags spares a loop over seats one runtime read per seat for the two
+// flags most seats do not carry: one snapshot per backend says which seats
+// lack a flag, and every other seat is read through drainOps as before. A flag
+// another process sets after the snapshot is seen by the next loop. A backend
+// with no snapshot, or a failed one, reads every seat (gc-fbsosm).
+type drainFlags struct {
+	sp    runtime.Provider
+	snaps map[metaSnapshotter]func(name, key string) bool // nil value: the read failed
+}
+
+// metaSnapshotter is a runtime backend that reads metadata keys of every
+// session at once (tmux: one list-sessions). The func it returns is true only
+// where the session is known not to carry the key.
+type metaSnapshotter interface {
+	SnapshotUnset(keys ...string) (func(name, key string) bool, error)
+}
+
+const (
+	drainAckMetaKey         = "GC_DRAIN_ACK"
+	restartRequestedMetaKey = "GC_RESTART_REQUESTED"
+)
+
+func (f *drainFlags) unset(name, key string) bool {
+	leaf, _, _ := runtime.ResolveBackend(f.sp, name)
+	backend, ok := leaf.(metaSnapshotter)
+	if !ok {
+		return false
+	}
+	unset, taken := f.snaps[backend]
+	if !taken {
+		var err error
+		if unset, err = backend.SnapshotUnset(drainAckMetaKey, restartRequestedMetaKey); err != nil {
+			unset = nil
+		}
+		if f.snaps == nil {
+			f.snaps = make(map[metaSnapshotter]func(name, key string) bool)
+		}
+		f.snaps[backend] = unset
+	}
+	return unset != nil && unset(name, key)
+}
+
+func (f *drainFlags) isDrainAcked(dops drainOps, name string) (bool, error) {
+	if f.unset(name, drainAckMetaKey) {
+		return false, nil
+	}
+	return dops.isDrainAcked(name)
+}
+
+func (f *drainFlags) isRestartRequested(dops drainOps, name string) (bool, error) {
+	if f.unset(name, restartRequestedMetaKey) {
+		return false, nil
+	}
+	return dops.isRestartRequested(name)
+}
+
 // providerDrainOps implements drainOps using runtime.Provider metadata.
 type providerDrainOps struct {
 	sp runtime.Provider

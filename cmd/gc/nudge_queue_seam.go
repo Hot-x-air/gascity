@@ -23,10 +23,19 @@ type nudgeQueueHandle struct {
 	// Repin moves in-flight claims onto a new delivery key without a
 	// maintenance pass or a store open (rekeyQueuedNudgesAfterFailedBookkeeping).
 	Repin nudgeClaimRepinner
+	// Coalesce queues an item unless an identical fresh one already waits.
+	Coalesce nudgeCoalescer
 	// Probe answers what a claim would claim, from a lock-free snapshot (the
 	// poll loop's due-work gate, nudgePollGate, and the starvation check,
 	// queuedNudgeStarvedForTarget).
 	Probe nudgeClaimProber
+}
+
+// nudgeCoalescer queues item unless a pending item may stand in for it
+// (sessionNudgeStandsInFor), and reports whether one did. The check and the
+// write are one queue transaction, so two senders cannot both queue a copy.
+type nudgeCoalescer interface {
+	EnqueueCoalescing(item nudgequeue.Item) (absorbed bool, err error)
 }
 
 // nudgeClaimProber reports, without the queue lock and without claiming, what
@@ -36,6 +45,8 @@ type nudgeClaimProber interface {
 	WouldClaimBatch(ct storebinding.ClaimTarget, now time.Time) (bool, error)
 	// NextBatch returns the items ClaimBatch would claim, in queue order.
 	NextBatch(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error)
+	// DueItems returns every due item ct may claim, whatever its batch.
+	DueItems(ct storebinding.ClaimTarget, now time.Time) ([]nudgequeue.Item, error)
 }
 
 // nudgeDispatchSkipRecorder persists and reads the dispatch skip counters.
@@ -66,6 +77,7 @@ func openNudgeQueue(cityPath string, store beads.NudgesStore) nudgeQueueHandle {
 		Location: q.location(),
 		Skips:    q,
 		Repin:    q,
+		Coalesce: q,
 		Probe:    q,
 	}
 }

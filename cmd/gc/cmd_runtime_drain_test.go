@@ -2550,3 +2550,6 @@ func TestDoRuntimeDrainAckMirrorOnlyErrorSkipsReadBack(t *testing.T) {
 		t.Errorf("controller poked %d times, want 1", *pokes)
 	}
 }
+
+// The tmux provider is the backend drainFlags reads by one fleet read.
+var _ metaSnapshotter = (*sessiontmux.Provider)(nil)

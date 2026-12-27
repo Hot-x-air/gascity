@@ -6894,6 +6894,29 @@ func TestDoctorScriptBrokenFakeGCRunsNoOtherGC(t *testing.T) {
 	}
 }
 
+// TestDoctorScriptNeverReportsNegativeLatency steps the wall clock back between
+// the two probe readings (gc-snsf.396).
+func TestDoctorScriptNeverReportsNegativeLatency(t *testing.T) {
+	cityPath := t.TempDir()
+	dataDir := filepath.Join(cityPath, "dolt-data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("mkdir data dir: %v", err)
+	}
+
+	binDir := t.TempDir()
+	writeDogFakeGC(t, binDir)
+	writeDogHealthyFakeDolt(t, binDir)
+	writeExecutable(t, filepath.Join(binDir, "date"), `#!/bin/sh
+[ "$1" = "+%s%3N" ] || exec /bin/date "$@"
+if [ -e "$0.read" ]; then echo 2000000000000; else : >"$0.read"; echo 2000000005000; fi
+`)
+
+	out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir)
+	if !strings.Contains(out, "latency: 0ms") {
+		t.Fatalf("a clock step back must report 0ms latency, output:\n%s", out)
+	}
+}
+
 // TestDoctorScriptHealthySweepsRecordedAdvisory asserts the healthy transition
 // archives the standing advisory recorded by an earlier tick and clears the
 // dedup state so a future condition re-alerts.

@@ -18,7 +18,7 @@ import (
 // rather than left to the one caller.
 func TestPinnedBeadsModuleDirRefusesAnUnresolvedCache(t *testing.T) {
 	t.Run("a cache that does not hold the module", func(t *testing.T) {
-		if _, err := pinnedBeadsModuleDir(filepath.Join(t.TempDir(), "empty"), "v1.3.0"); err == nil {
+		if _, err := pinnedBeadsModuleDir(filepath.Join(t.TempDir(), "empty"), PinnedBeadsModulePath, "v1.3.0"); err == nil {
 			t.Fatal("pinnedBeadsModuleDir accepted a cache with no pinned module in it; a skip here lets a resolver bug read as green")
 		}
 	})
@@ -32,7 +32,7 @@ func TestPinnedBeadsModuleDirRefusesAnUnresolvedCache(t *testing.T) {
 		if err := os.WriteFile(path, []byte("not a module"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pinnedBeadsModuleDir(cache, "v1.3.0"); err == nil {
+		if _, err := pinnedBeadsModuleDir(cache, PinnedBeadsModulePath, "v1.3.0"); err == nil {
 			t.Fatal("pinnedBeadsModuleDir accepted a file where the module source should be")
 		}
 	})
@@ -43,7 +43,7 @@ func TestPinnedBeadsModuleDirRefusesAnUnresolvedCache(t *testing.T) {
 		if err := os.MkdirAll(want, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		got, err := pinnedBeadsModuleDir(cache, "v1.3.0")
+		got, err := pinnedBeadsModuleDir(cache, PinnedBeadsModulePath, "v1.3.0")
 		if err != nil {
 			t.Fatalf("pinnedBeadsModuleDir: %v", err)
 		}
@@ -62,7 +62,7 @@ func TestPinnedBeadsModuleDirRefusesAnUnresolvedCache(t *testing.T) {
 // reproduced with nothing more than GOMODCACHE pointed somewhere else.
 func TestPinnedBeadsModuleDirFailsRatherThanSkips(t *testing.T) {
 	reporter := &recordingModuleDirReporter{}
-	if dir := pinnedBeadsModuleDirOrFatal(reporter, filepath.Join(t.TempDir(), "empty"), "v1.3.0"); dir != "" {
+	if dir := pinnedBeadsModuleDirOrFatal(reporter, filepath.Join(t.TempDir(), "empty"), PinnedBeadsModulePath, "v1.3.0"); dir != "" {
 		t.Fatalf("an unresolved cache produced the directory %q", dir)
 	}
 	if len(reporter.skips) != 0 {
@@ -95,4 +95,20 @@ func (r *recordingModuleDirReporter) Fatalf(format string, args ...any) {
 
 func (r *recordingModuleDirReporter) Skipf(format string, args ...any) {
 	r.skips = append(r.skips, fmt.Sprintf(format, args...))
+}
+
+// TestParseLinkedBeadsModuleFollowsReplace keeps the drift checks on the beads
+// gc links, not the one the require line names.
+func TestParseLinkedBeadsModuleFollowsReplace(t *testing.T) {
+	const require = "require (\n\tgithub.com/steveyegge/beads v1.4.0\n)\n"
+	for goMod, want := range map[string]string{
+		require: "github.com/steveyegge/beads@v1.4.0",
+		require + "replace github.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.3\n":         "github.com/!hot-x-air/beads@v1.4.3",
+		require + "replace (\n\tgithub.com/steveyegge/beads => github.com/Hot-x-air/beads v1.4.3\n)\n": "github.com/!hot-x-air/beads@v1.4.3",
+	} {
+		modulePath, version := parseLinkedBeadsModule(goMod)
+		if got := escapeModulePath(modulePath) + "@" + version; got != want {
+			t.Errorf("parseLinkedBeadsModule(%q) = %s, want %s", goMod, got, want)
+		}
+	}
 }

@@ -56,6 +56,16 @@ now_ms() {
   printf '%s\n' "$(( $(date +%s) * 1000 ))"
 }
 
+# elapsed_ms START_MS END_MS — echo END-START, never below zero: now_ms reads
+# the wall clock, which can step back between the two readings (gc-snsf.396).
+elapsed_ms() {
+  if [ "$2" -gt "$1" ]; then
+    printf '%s\n' "$(( $2 - $1 ))"
+  else
+    printf '0\n'
+  fi
+}
+
 # latency_should_warn ELAPSED_MS THRESHOLD_MS — exit 0 (warn) when measured
 # latency meets or exceeds the threshold, 1 otherwise. Preserves the original
 # '>=' semantics, now in milliseconds.

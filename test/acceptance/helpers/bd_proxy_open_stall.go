@@ -82,6 +82,57 @@ func (c *City) runInit(args ...string) (string, error) {
 	)
 }
 
+// runInitWithUsage drives the same one-retry recovery as
+// initRecoveringBDProxyOpenStall for an init that reports CPU time, and also
+// measures total elapsed wall time (proxy wait, reset and retry included) and
+// the retry count. The caller can gate on CPU without hiding elapsed time or
+// retries from its receipt. now is the wall clock, a parameter so a test can
+// drive elapsed time without sleeping.
+func runInitWithUsage(
+	startedEmpty bool,
+	now func() time.Time,
+	run func() (string, time.Duration, error),
+	reset func() error,
+	report func(out string),
+) (string, InitUsage, error) {
+	started := now()
+	out, cpu, err := run()
+	usage := InitUsage{CPU: cpu}
+	if err == nil || !isBDProxyOpenStall(out) || !startedEmpty {
+		usage.Elapsed = now().Sub(started)
+		return out, usage, err
+	}
+	report(out)
+	if resetErr := reset(); resetErr != nil {
+		usage.Elapsed = now().Sub(started)
+		return out, usage, fmt.Errorf("%w; resetting the city to retry the bd proxy-open stall: %w", err, resetErr)
+	}
+	retryOut, retryCPU, retryErr := run()
+	usage.CPU += retryCPU
+	usage.Elapsed = now().Sub(started)
+	usage.Retries = 1
+	return retryOut, usage, retryErr
+}
+
+// runInitUsage is runInit and also returns the measured CPU, total elapsed
+// and retry count for the init attempts. It keeps the same one-retry recovery
+// for bd's proxy-open stall so a fast-path budget measures init's own work
+// rather than a stall.
+func (c *City) runInitUsage(args ...string) (string, InitUsage, error) {
+	c.t.Helper()
+	startedEmpty := dirIsEmpty(c.Dir)
+	return runInitWithUsage(
+		startedEmpty,
+		time.Now,
+		func() (string, time.Duration, error) { return RunGCWithCPUUsage(c.Env, "", args...) },
+		func() error { return resetBDProxiedCity(c.Dir) },
+		func(out string) {
+			c.t.Logf("gc %s hit bd v1.3.1's 15 s proxy open deadline (beads be-q6uduz, tracker ga-vkhfnj); retrying once from an empty city directory. First attempt:\n%s%s",
+				strings.Join(args, " "), out, bdScopeLogTails(c.Dir))
+		},
+	)
+}
+
 // dirIsEmpty reports whether dir exists and has no entries.
 func dirIsEmpty(dir string) bool {
 	entries, err := os.ReadDir(dir)

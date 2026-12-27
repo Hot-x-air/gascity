@@ -59,6 +59,7 @@ var canonicalProviderCalls = map[string]int{
 	"cmd_handoff.go:cmdHandoffRemoteWithForce:newSessionProvider:bind-error":                                                                   1,
 	"cmd_handoff.go:runHandoff:newSessionProvider:bind-error":                                                                                  1,
 	"cmd_hook_claim.go:continuationLaneNoticeIn:newSessionProviderForCity:bind-error":                                                          1,
+	"cmd_hook_claim.go:hookCountClaimWriteTimeout:newSessionProvider:bind-error":                                                               1,
 	"cmd_nudge.go:cmdNudgePoll:newSessionProvider:bind-error":                                                                                  1,
 	"cmd_nudge.go:deliverSessionNudge:newSessionProvider:bind-error":                                                                           1,
 	"cmd_nudge.go:sendMailNotify:newSessionProvider:bind-error":                                                                                1,

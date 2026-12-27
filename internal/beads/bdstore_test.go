@@ -497,6 +497,33 @@ func TestBdStoreGetInfraNotFoundIsNotErrNotFound(t *testing.T) {
 	}
 }
 
+// TestBdStoreListPushesUpdatedAfter: both legs of a two-tier list carry the
+// bound, so a changed-rows read is not a read of the whole ledger.
+func TestBdStoreListPushesUpdatedAfter(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, strings.Join(args, " "))
+		return []byte(`[]`), nil
+	}
+	s := beads.NewBdStore("/city", runner)
+	if _, err := s.List(beads.ListQuery{
+		UpdatedAfter:  time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC),
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(calls, "\n")
+	for _, want := range []string{"--updated-after 2026-01-03T00:00:00Z", `updated>"2026-01-03T00:00:00Z"`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("bd calls lack %q:\n%s", want, all)
+		}
+	}
+}
+
 func TestBdStoreListUsesDecodedUpdatedAtForUpdatedBefore(t *testing.T) {
 	cutoff := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
 	runner := func(_, name string, args ...string) ([]byte, error) {
@@ -3926,15 +3953,15 @@ func TestBdStoreListPushesCallerLimitForIssuesTierDefaultSort(t *testing.T) {
 	}
 }
 
-// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — a Go-side-
-// only residual filter bd list has no flag for — still forces --limit 0 so a
-// bd-side limit can never truncate before the ID match runs.
+// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — exact only
+// Go-side, though pushed to bd as --id (gc-snsf.247) — still forces --limit 0
+// so a bd-side limit can never truncate before the ID match runs.
 func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0`: {
+		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id=bd-b`: {
 			out: []byte(`[
 				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}

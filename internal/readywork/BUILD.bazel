@@ -28,6 +28,7 @@ go_test(
         "handle_legs_test.go",
         "pushdown_test.go",
         "query_test.go",
+        "source_status_test.go",
         "testenv_import_test.go",
     ],
     embed = [":readywork"],

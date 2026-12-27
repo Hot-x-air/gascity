@@ -386,17 +386,29 @@ func TestReadyEmitsADedicatedWireTypeNotTheDomainBead(t *testing.T) {
 // emits exactly this field in exactly this shape, so adding it makes the
 // drop-in MORE faithful, not less. It stays out of beads.Bead because it is
 // derived per-read, not stored.
+//
+// # The second deliberate divergence
+//
+// `source_status` (gc-snsf.327) is emitted only for a row whose store folded its
+// status, and is NOT a beads.Bead wire field (Bead.SourceStatus is json:"-"). A
+// bd-backed store folds bd's blocked, deferred, hooked, pinned and custom
+// statuses into "open" on every row, and `--status open` lists them with plain
+// open work by design (TestReadyStatusLegsAreExhaustiveOnBdStore pins that), so
+// a consumer could not tell a blocked bead from an open one. Emitting the
+// recorded status beside the folded one keeps both pinned answers and is
+// absent for every row whose status is the recorded one, so existing consumers
+// decode the array unchanged.
 func TestReadyWireFieldSetIsPinnedToTheHTTPBeadShape(t *testing.T) {
 	// computedReadyWireFields are emitted by gc ready but deliberately absent
 	// from beads.Bead. Every entry needs a stated reason above; the set is small
 	// on purpose.
-	computedReadyWireFields := map[string]bool{"blocked_by": true}
+	computedReadyWireFields := map[string]bool{"blocked_by": true, "source_status": true}
 
 	want := []string{
 		"assignee", "blocked_by", "close_reason", "created_at", "defer_until", "dependencies",
 		"description", "ephemeral", "from", "id", "is_blocked", "issue_type",
 		"labels", "metadata", "needs", "no_history", "parent", "priority",
-		"ref", "status", "title", "updated_at",
+		"ref", "source_status", "status", "title", "updated_at",
 	}
 	got := jsonFieldNames(reflect.TypeOf(readywork.ReadyBead{}))
 	if !reflect.DeepEqual(got, want) {

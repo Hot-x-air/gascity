@@ -97,7 +97,7 @@ func TestFullBuildWritesDependencyFloorToSessionsClass(t *testing.T) {
 	}
 	cr.buildFnWithSessionBeads = supervisorBuildAgentsFnWithSessionBeads(cityPath, "demo", io.Discard)
 
-	result := cr.buildDesiredState(cr.loadSessionBeadSnapshot(), nil)
+	result := cr.buildDesiredState(cr.loadSessionBeadSnapshot(), nil, nil)
 	floor := false
 	for _, params := range result.State {
 		if params.TemplateName == "gascity/db" && params.DependencyOnly {

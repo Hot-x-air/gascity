@@ -68,11 +68,13 @@ type NudgeShadow struct {
 	// Reference is the optional decoded reference (the previously write-only
 	// reference_json field — this decoder is the first reader of it).
 	Reference *Reference
-	// Agent / SessionID / Source / Message are carried verbatim from metadata.
-	Agent     string
-	SessionID string
-	Source    string
-	Message   string
+	// Agent / SessionID / ContinuationEpoch / Source / Message are carried
+	// verbatim from metadata.
+	Agent             string
+	SessionID         string
+	ContinuationEpoch string
+	Source            string
+	Message           string
 	// DeliverAfter / ExpiresAt are the parsed scheduling timestamps if present.
 	DeliverAfter time.Time
 	ExpiresAt    time.Time
@@ -105,18 +107,19 @@ func NewStore(store beads.NudgesStore) *Store {
 // only bead fields), matching the projection-invariance invariant.
 func decodeNudgeItem(b beads.Bead) NudgeShadow {
 	s := NudgeShadow{
-		BeadID:         b.ID,
-		CreatedAt:      b.CreatedAt,
-		Open:           b.Status == "open",
-		ID:             b.Metadata["nudge_id"],
-		State:          b.Metadata["state"],
-		TerminalReason: b.Metadata["terminal_reason"],
-		CommitBoundary: b.Metadata["commit_boundary"],
-		CloseReason:    b.Metadata["close_reason"],
-		Agent:          b.Metadata["agent"],
-		SessionID:      b.Metadata["session_id"],
-		Source:         b.Metadata["source"],
-		Message:        b.Metadata["message"],
+		BeadID:            b.ID,
+		CreatedAt:         b.CreatedAt,
+		Open:              b.Status == "open",
+		ID:                b.Metadata["nudge_id"],
+		State:             b.Metadata["state"],
+		TerminalReason:    b.Metadata["terminal_reason"],
+		CommitBoundary:    b.Metadata["commit_boundary"],
+		CloseReason:       b.Metadata["close_reason"],
+		Agent:             b.Metadata["agent"],
+		SessionID:         b.Metadata["session_id"],
+		ContinuationEpoch: b.Metadata["continuation_epoch"],
+		Source:            b.Metadata["source"],
+		Message:           b.Metadata["message"],
 	}
 	if raw := b.Metadata["reference_json"]; raw != "" {
 		var ref Reference
@@ -315,6 +318,28 @@ func (s *Store) SweepStale(beadID, closeReason string, now time.Time) error {
 		return fmt.Errorf("nudge %s: close: %w", beadID, err)
 	}
 	return nil
+}
+
+// OpenShadows lists every open nudge shadow bead as a decoded view, oldest
+// first. Queue recovery uses it to rebuild pending items when state.json is
+// unreadable. It is nil-receiver safe.
+func (s *Store) OpenShadows() ([]NudgeShadow, error) {
+	if s == nil || s.store == (beads.NudgesStore{}) {
+		return nil, nil
+	}
+	candidates, err := s.store.List(beads.ListQuery{
+		Label:    nudgeBeadLabel,
+		Sort:     beads.SortCreatedAsc,
+		TierMode: beads.TierBoth,
+	})
+	if err != nil {
+		return nil, err
+	}
+	shadows := make([]NudgeShadow, 0, len(candidates))
+	for _, b := range candidates {
+		shadows = append(shadows, decodeNudgeItem(b))
+	}
+	return shadows, nil
 }
 
 // StaleShadowsBefore lists stale nudge shadows created before `before`, oldest

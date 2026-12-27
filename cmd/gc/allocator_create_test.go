@@ -207,16 +207,27 @@ func workerPlan(cfg *config.City, id string, slot int) createPlan {
 	return createPlan{ID: id, Template: cfg.Agents[0].QualifiedName(), QualifiedInstance: qualifiedInstance, Slot: poolSlot}
 }
 
-// aliasQueryFailStore fails the first alias-keyed query, which is the
-// locked alias reservation check: the re-census before it and the identifier
-// checks after it answer, so only the alias check cannot.
+// lockedAliasRead reports whether q is a read the locked alias reservation
+// check depends on: an alias-keyed lookup, or the read of every session row,
+// closed ones included, that a guarded create answers that lookup from
+// (session.Store.ReadAvailabilityRows).
+func lockedAliasRead(q beads.ListQuery) bool {
+	if _, ok := q.Metadata["alias"]; ok {
+		return true
+	}
+	return q.IncludeClosed && len(q.Metadata) == 0 && (q.Type == session.BeadType || q.Label == session.LabelSession)
+}
+
+// aliasQueryFailStore fails the first read the locked alias reservation
+// check depends on (lockedAliasRead): the re-census before it answers, so
+// only the alias check cannot.
 type aliasQueryFailStore struct {
 	beads.Store
 	failed bool
 }
 
 func (s *aliasQueryFailStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if _, ok := q.Metadata["alias"]; ok && !s.failed {
+	if lockedAliasRead(q) && !s.failed {
 		s.failed = true
 		return nil, errors.New("alias index unavailable")
 	}
@@ -663,13 +674,15 @@ func (s *firstListFailStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 // Kills: a read failure under the locks recorded as fence (F3). Only a taken
 // name is fence, which moves the planner's request to the next slot; a
 // failed live re-census or alias query proves nothing about the name and is
-// fence-read, which stalls it. A taken name stays fence
-// (TestCreateEffect_NoWriteFailureBacksOffIdentity).
+// fence-read, which stalls it. A read that panics is a failed read too: the
+// reads run off the effect's goroutine and answer a panic as an error. A
+// taken name stays fence (TestCreateEffect_NoWriteFailureBacksOffIdentity).
 func TestCreateEffect_LockedReadFailureBacksOffFenceRead(t *testing.T) {
 	cfg := workerCity(60)
 	for name, store := range map[string]beads.Store{
 		"re-census read error": &firstListFailStore{Store: beads.NewMemStore()},
 		"alias query error":    &aliasQueryFailStore{Store: beads.NewMemStore()},
+		"alias read panic":     aliasPanicStore{Store: beads.NewMemStore()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newCreateHarness(t, nil)
@@ -1314,16 +1327,18 @@ func TestCreateEffect_RefusalCarriesThePlanConfigRev(t *testing.T) {
 func TestCreateEffect_PanicSettlesByWhetherTheWriteBegan(t *testing.T) {
 	cfg := workerCity(2)
 	t.Run("before the write", func(t *testing.T) {
-		// The locked alias check panics, inside the fence.
+		// Taking the identifier locks panics, on the effect's goroutine. (A
+		// panic in a locked read is a failed read:
+		// TestCreateEffect_LockedReadFailureBacksOffFenceRead.)
 		cfg := &config.City{
 			Workspace: config.Workspace{Name: "test-city"},
 			Agents:    []config.Agent{{Name: "worker", Dir: "rig", StartCommand: "true", MaxActiveSessions: intPtr(2), NamepoolNames: []string{"furiosa", "nux"}}},
 		}
 		store := beads.NewMemStore()
-		h := newCreateHarness(t, nil)
+		h := newCreateHarness(t, func(host *createEffectHost) { host.withLocks = panickingLocks })
 		h.reserve(t, "c1")
 		plan := workerPlan(cfg, "c1", 1)
-		h.runAll(t, &createPass{cfg: cfg, store: aliasPanicStore{Store: store}}, plan)
+		h.runAll(t, &createPass{cfg: cfg, store: store}, plan)
 		assertFailedNoWrite(t, h)
 		h.assertRefused(t, plan, createStagePanic)
 		if rows := sessionRows(t, store); len(rows) != 0 {
@@ -1354,12 +1369,18 @@ func TestCreateEffect_PanicSettlesByWhetherTheWriteBegan(t *testing.T) {
 	})
 }
 
-// aliasPanicStore panics on an alias-keyed List: the locked alias check,
-// which runs on the effect's goroutine.
+// panickingLocks is an identifier lock that panics instead of running the
+// create: a panic on the effect's goroutine, before the write.
+func panickingLocks(string, []string, func() error) error {
+	panic("identifier lock driver crashed")
+}
+
+// aliasPanicStore panics on a read the locked alias check depends on
+// (lockedAliasRead).
 type aliasPanicStore struct{ beads.Store }
 
 func (s aliasPanicStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if _, ok := q.Metadata["alias"]; ok {
+	if lockedAliasRead(q) {
 		panic("alias index driver crashed")
 	}
 	return s.Store.List(q)
@@ -1575,7 +1596,8 @@ func TestCreateEffectSettlesOnlyByMessage(t *testing.T) {
 	}
 	h.runAll(t, &createPass{cfg: workerCity(3), store: beads.NewMemStore()}, workerPlan(cfg, "landed", 1))
 	h.runAll(t, &createPass{cfg: cfg, store: doomed}, workerPlan(cfg, "refused", 1))
-	h.runAll(t, &createPass{cfg: cfg, store: aliasPanicStore{Store: beads.NewMemStore()}}, workerPlan(cfg, "panicked", 2))
+	h.x.host.withLocks = panickingLocks
+	h.runAll(t, &createPass{cfg: cfg, store: beads.NewMemStore()}, workerPlan(cfg, "panicked", 2))
 	if got := len(h.settlements()); got != 3 {
 		t.Fatalf("settlements = %d, want one per effect", got)
 	}

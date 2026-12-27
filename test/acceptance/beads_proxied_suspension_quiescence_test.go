@@ -4,8 +4,9 @@
 // city, gets no bd call from gc at all — no cache scan, no order sweep, no
 // health ping, no maintenance order — and its bd-owned proxy and Dolt child are
 // stopped on suspend, the same `bd dolt stop` gc stop runs last. Measured
-// through a BD_BIN shim that records every fork with the scope it targeted,
-// over a window long enough for every periodic backstop to come round.
+// through a bd shim, both BD_BIN and first on PATH, that records every fork
+// with the scope it targeted, over a window long enough for every periodic
+// backstop to come round.
 package acceptance_test
 
 import (
@@ -83,7 +84,7 @@ const minLiveCityCalls = 3
 // stops the scope's bd pair.
 const suspendDrainWait = 3 * time.Minute
 
-// scopeRecordingBD is a BD_BIN shim that records, per fork, the scope it
+// scopeRecordingBD is a bd shim that records, per fork, the scope it
 // targets (BEADS_DIR and the working directory), its argv, when it ran and
 // the processes that called it, then execs the real bd.
 type scopeRecordingBD struct {
@@ -108,7 +109,10 @@ for _ in 1 2 3; do
 	callers="$callers [$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-200)]"
 	pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
 done
-record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
+# argv can carry newlines (a bead description). Keep one line per fork so
+# a city-store write whose text names another scope is still one record.
+argv=$(printf '%%s' "$*" | tr -s "[:space:]" " ")
+record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$argv callers=$callers"
 printf '%%s\n' "$record" >>%s 2>/dev/null || true
 exec %s "$@"
 `, shellQuoteArg(r.logPath), shellQuoteArg(realBD))
@@ -128,7 +132,9 @@ func (r *scopeRecordingBD) reset(t *testing.T) {
 	}
 }
 
-// callsUnder returns the recorded calls that targeted a scope under root.
+// callsUnder returns the recorded calls whose BEADS_DIR or working directory
+// is root or a path under it. argv is ignored: a city-store write can name
+// another scope in its description without having touched that scope.
 func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	t.Helper()
 	data, err := os.ReadFile(r.logPath)
@@ -138,15 +144,7 @@ func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var hits []string
-	for _, line := range strings.Split(string(data), "\n") {
-		// The callers only explain a call; the scope is what it targeted.
-		target, _, _ := strings.Cut(line, " callers=")
-		if line != "" && strings.Contains(target, root) {
-			hits = append(hits, line)
-		}
-	}
-	return hits
+	return helpers.RecordedScopeCallsUnder(string(data), root)
 }
 
 // runEveryCityOrder runs each city-level order once with `gc order run`, all
@@ -210,6 +208,10 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	bdPath, doltPath := requireProxiedTooling(t)
 	env, wrappedBD := proxiedEnvWithBD(t, bdPath, doltPath)
 	shim := newScopeRecordingBD(t, wrappedBD)
+	// On PATH too: `gc bd` on a rig with its own backend runs the bd on PATH,
+	// not BD_BIN, and a shim it bypasses shows only the controller's `dolt
+	// stop` of the pair that call restarted.
+	env = env.With("PATH", filepath.Dir(shim.path)+string(os.PathListSeparator)+env.Get("PATH"))
 	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path))
 	// The orders the rows run, and the controller's, call bare `gc` through
 	// PATH: unless that gc is the binary under test, they never start or run
@@ -255,6 +257,12 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	}
 	shim.reset(t)
 	start := time.Now()
+	// An order run that listed the rigs before the suspend calls the rig's
+	// store late. gc must refuse it: bd would restart the retired pair.
+	lateOrder := city.Env.Clone().With("GC_ORDER_OUTCOME_FILE", filepath.Join(helpers.TempDir(t), "outcome"))
+	if out, err := helpers.RunGC(lateOrder, city.Dir, "bd", "--rig", rigName, "list", "--json"); err == nil || !strings.Contains(out, "is suspended") {
+		t.Fatalf("an order run's late gc bd on the suspended rig: err = %v, want a refusal\n%s", err, out)
+	}
 	// Every city-level order once, so no order's cadence can hide a
 	// visit to the suspended rig behind the window.
 	ran := runEveryCityOrder(t, city)
@@ -300,7 +308,14 @@ func TestProxiedSuspensionIsQuiescenceSuspendedCity(t *testing.T) {
 	for _, root := range []string{cityRoot, rigDir} {
 		if leaked := waitForNoDoltProcesses(t, root, suspendDrainWait); len(leaked) > 0 {
 			sessions, _ := city.GC("session", "list")
-			t.Fatalf("a suspended city's pair under %s is still running:\n%s\nsessions:\n%s", root, strings.Join(leaked, "\n"), sessions)
+			// Who kept the pair up: the latest bd calls with their callers,
+			// and what the controller logged.
+			calls := shim.callsUnder(t, root)
+			data, _ := os.ReadFile(filepath.Join(city.Env.Get("GC_HOME"), "supervisor.log"))
+			logged := strings.Split(string(data), "\n")
+			t.Fatalf("a suspended city's pair under %s is still running:\n%s\nsessions:\n%s\nlast bd calls:\n%s\nsupervisor log:\n%s",
+				root, strings.Join(leaked, "\n"), sessions,
+				strings.Join(calls[max(0, len(calls)-30):], "\n"), strings.Join(logged[max(0, len(logged)-60):], "\n"))
 		}
 	}
 	shim.reset(t)

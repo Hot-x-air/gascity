@@ -1385,6 +1385,11 @@ resolve_scope_row() {
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
             return 0
         fi
+        if [ "$SCOPE_SUSPENDED" -eq 1 ]; then
+            echo "reaper: $SCOPE_LABEL is suspended; nothing to reap there"
+            order_outcome_scope_skipped "$SCOPE_LABEL" "suspended"
+            return 0
+        fi
         record_anomaly "$SCOPE_LABEL" "bead store unreachable through gc bd: $(sanitize_output "$SCOPE_LAST_ERROR")"
         order_outcome_scope_skipped "$SCOPE_LABEL" "bead store unreachable"
         return 0
