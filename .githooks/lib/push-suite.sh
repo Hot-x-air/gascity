@@ -28,6 +28,11 @@
 #          (with the same banner and the reason) only when bazel cannot run
 #          locally or the platform cannot be identified. Explicit modes
 #          are never replaced.
+#   ci     runs no suite here, with a banner: the route for a suite that cannot
+#          run on this host (killed at the heavy-build memory cap, say). Every
+#          other pre-push check still runs; bazel CI is judged on the exact
+#          head before a merge (gc-snsf.379: on the Hot-x-air fork against
+#          live's failures, as it has no passing run there).
 #
 # Remote execution also needs a current worker-env pin (worker_env_refusal
 # below): rbe-west's workers serve only main's pin. On a stale pin, or an open
@@ -266,7 +271,7 @@ auto)
     fi
   fi
   ;;
-go | cache) ;;
+go | cache | ci) ;;
 rbe)
   if have_bazel; then
     probe_executor
@@ -282,12 +287,20 @@ rbe)
   fi
   ;;
 *)
-  echo "pre-push: GC_PREPUSH_SUITE=$mode is not one of auto, rbe, cache, go" >&2
+  echo "pre-push: GC_PREPUSH_SUITE=$mode is not one of auto, rbe, cache, go, ci" >&2
   exit 2
   ;;
 esac
 
 case "$mode" in
+ci)
+  {
+    echo "pre-push: GC_PREPUSH_SUITE=ci: no test suite run here."
+    echo "pre-push: do not merge until bazel CI (.github/workflows/bazel.yml) on the exact head has been judged."
+    echo "pre-push: until gc-snsf.379 is solved it has no passing run on the Hot-x-air fork: judge it before the merge by comparing its failures with live's."
+  } >&2
+  exit 0
+  ;;
 go)
   announce_go_suite
   run_suite make test-fast-parallel

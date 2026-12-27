@@ -59,6 +59,9 @@ type poolSessionCreateIdentity struct {
 	BeforeWrite func(rowID string) error
 	// Segments, when set, times the availability checks and the write.
 	Segments *poolCreateSegments
+	// AvailabilityRows, when set, answers the availability checks in place of
+	// the store: the session rows a guarded create read under its locks.
+	AvailabilityRows beads.SessionStore
 }
 
 // poolCreateWriteError marks a create error from the row write itself, or
@@ -380,6 +383,10 @@ func createPoolSessionBeadWithIdentifiers(
 		agentName = template
 	}
 	identity.AgentName = agentName
+	checkStore := store
+	if identity.AvailabilityRows != (beads.SessionStore{}) {
+		checkStore = identity.AvailabilityRows
+	}
 	seg := identity.Segments
 	segStart := seg.mark()
 	availabilityErr := func() error {
@@ -390,11 +397,11 @@ func createPoolSessionBeadWithIdentifiers(
 				return err
 			}
 		}
-		if err := ensurePoolSessionIdentifiersAvailable(store, cfg, availabilitySnapshot, template, identity, identifiers); err != nil {
+		if err := ensurePoolSessionIdentifiersAvailable(checkStore, cfg, availabilitySnapshot, template, identity, identifiers); err != nil {
 			return err
 		}
 		if identifiers.beadScoped {
-			return ensurePoolIdentityNotHeldByOpenRow(store, cfg, nil, template, agentName)
+			return ensurePoolIdentityNotHeldByOpenRow(checkStore, cfg, nil, template, agentName)
 		}
 		return nil
 	}()

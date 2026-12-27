@@ -384,8 +384,7 @@ func TestDoHookClaimPromotesReadyAssignment(t *testing.T) {
 	}
 	claimCalls := 0
 	ops := hookClaimOps{
-		InputVerdict: unheldInputVerdict,
-		Runner:       runner,
+		Runner: runner,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimCalls++
 			if beadID != "hw-ready" || assignee != "worker-alias" {
@@ -585,10 +584,6 @@ func TestDoHookClaimReadyAssignmentLostRaceFallsThrough(t *testing.T) {
 }
 
 func TestReadyHookAssignmentDeadlineDoesNotFallThroughToFreshWork(t *testing.T) {
-	oldCap := hookClaimWriteCap
-	hookClaimWriteCap = 0
-	t.Cleanup(func() { hookClaimWriteCap = oldCap })
-
 	candidates := []beads.Bead{
 		{ID: "hw-ready", Status: "open", Assignee: "worker-1"},
 		{ID: "hw-fresh", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker"}},
@@ -600,6 +595,8 @@ func TestReadyHookAssignmentDeadlineDoesNotFallThroughToFreshWork(t *testing.T) 
 		JSON:               true,
 	}
 	ops := hookClaimOps{
+		// No write may start once the read deadline has passed.
+		InvokedAt: time.Now().Add(-hookClaimReadBudget),
 		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			t.Fatal("claim must not run after the assigned-work deadline is exhausted")
 			return beads.Bead{}, false, nil
@@ -611,10 +608,11 @@ func TestReadyHookAssignmentDeadlineDoesNotFallThroughToFreshWork(t *testing.T) 
 	if !result.terminal || result.code != 1 {
 		t.Fatalf("result = %+v, want terminal code 1", result)
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("stdout = %q, want no successful work receipt", stdout.String())
+	receipt := hookClaimResultOf(t, &stdout, &stderr)
+	if receipt.Action != "drain" || receipt.Reason != hookClaimReasonDeadline {
+		t.Fatalf("receipt = %+v, want a deadline drain and no work", receipt)
 	}
-	if !strings.Contains(stderr.String(), "claim deadline exhausted") {
+	if !strings.Contains(stderr.String(), "the claim of hw-ready did not finish inside") {
 		t.Fatalf("stderr = %q, want deadline diagnostic", stderr.String())
 	}
 }
@@ -625,8 +623,7 @@ func TestDoHookClaimClaimsRoutedUnassignedWork(t *testing.T) {
 		return `[{"id":"hw-2","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-2","gc.continuation_group":"body"}}]`, nil
 	}
 	ops := hookClaimOps{
-		InputVerdict: unheldInputVerdict,
-		Runner:       runner,
+		Runner: runner,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedID = beadID
 			// bd update --claim may return only a partial metadata projection.
@@ -1260,8 +1257,7 @@ func TestDoHookClaimPreassignsContinuationGroupSiblings(t *testing.T) {
 		return `[{"id":"hw-3","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]`, nil
 	}
 	ops := hookClaimOps{
-		InputVerdict: unheldInputVerdict,
-		Runner:       runner,
+		Runner: runner,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{
 				ID:       beadID,

@@ -563,9 +563,17 @@ func terminalCooldownIsHistoryScan(includeClosed bool, metadata map[string]strin
 	return includeClosed && metadata["session_origin"] != ""
 }
 
+// List fails the history read. A realization reads its creates' history from
+// every session row, closed ones included, as each create's lock-time
+// availability read does later; only the first such read is the history's, and
+// the later ones must answer or the create fails closed.
 func (s *terminalCooldownHistoryErrorStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	if terminalCooldownIsHistoryScan(query.IncludeClosed, query.Metadata) {
 		return nil, s.historyError()
+	}
+	allRows := query.Live && query.IncludeClosed && query.Type == sessionBeadType && len(query.Metadata) == 0
+	if allRows && s.closedHistoryReads.CompareAndSwap(0, 1) {
+		return nil, s.err
 	}
 	return s.Store.List(query)
 }

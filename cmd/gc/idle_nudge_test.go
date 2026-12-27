@@ -65,6 +65,31 @@ func mustGetTestBead(t *testing.T, store beads.Store, id string) beads.Bead {
 	return b
 }
 
+// The counts the tick traces: a seat inside its grace is an examined claim,
+// one past it is also a sent nudge, and a claimed one is only a seat.
+func TestNudgeStalledPoolClaims_CountsWhatItExaminedAndSent(t *testing.T) {
+	sp := runningIdleClaimFake(t, "session-a")
+	open := []beads.Bead{{ID: "work-a", Status: "open"}}
+	session := idleClaimPoolSession()
+	store := beads.NewMemStoreFrom(0, append([]beads.Bead{session}, open...), nil)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, step := range []struct {
+		name string
+		work []beads.Bead
+		want backstopCounts
+	}{
+		{"inside grace", open, backstopCounts{seats: 1, claims: 1}},
+		{"past grace", open, backstopCounts{seats: 1, claims: 1, sent: 1}},
+		{"claimed", nil, backstopCounts{seats: 1}},
+	} {
+		got := nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, step.work, nil, now, liveClaimDrain(store, nil), io.Discard)
+		if got != step.want {
+			t.Errorf("%s: counts = %+v, want %+v", step.name, got, step.want)
+		}
+		now = now.Add(idleClaimNudgeGrace + time.Second)
+	}
+}
+
 func TestNudgeStalledPoolClaims_NudgesAfterGrace(t *testing.T) {
 	sp := runningIdleClaimFake(t, "session-a")
 	cfg := idleClaimTestCfg()

@@ -15,7 +15,7 @@ import (
 // and all, so every bead the batch finds must be the bead Get returns for its
 // id: labels, metadata, a blocks edge, an external: edge, a parent, a closed
 // bead and a wisp. An id the store does not hold is unresolved, and the read
-// sends no listing request that walks the ledger.
+// sends no listing request.
 func TestNativeDoltStoreGetExactBatchAnswersEachIDAsGet(t *testing.T) {
 	store := splittest.NewNativeWorkStore(t, "gc")
 	getter, ok := any(store).(beads.ExactBatchGetter)
@@ -84,11 +84,8 @@ func TestNativeDoltStoreGetExactBatchAnswersEachIDAsGet(t *testing.T) {
 		t.Errorf("fixture: the batch carried no edges (dependent deps %v, child parent %q); the comparison proves nothing about them",
 			found[dependent.ID].Dependencies, found[child.ID].ParentID)
 	}
-	if unkeyed := after.Unkeyed - before.Unkeyed; unkeyed != 0 {
-		t.Errorf("GetExactBatch sent %d unkeyed listing request(s), want 0", unkeyed)
-	}
-	if after.Requests == before.Requests {
-		t.Error("GetExactBatch's listing requests are not counted; the keyedness budget cannot see them")
+	if sent := after.Requests - before.Requests; sent != 0 {
+		t.Errorf("GetExactBatch sent %d listing request(s), want 0", sent)
 	}
 }
 

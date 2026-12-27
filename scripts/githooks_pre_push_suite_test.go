@@ -211,6 +211,26 @@ func TestPrePushSuiteRejectsUnusableModes(t *testing.T) {
 	}
 }
 
+// TestPrePushSuiteCIModeRunsNothingLocally: the route for a suite that cannot
+// run on this host passes the push, says CI still has to, and starts neither
+// bazel nor make.
+func TestPrePushSuiteCIModeRunsNothingLocally(t *testing.T) {
+	f := newPrePushFixture(t)
+	runs, probes := f.withFakeBazel(t, announceHome)
+	f.env = append(f.env, "GC_PREPUSH_SUITE=ci")
+
+	code, out := f.run(t, f.pushRefLine())
+	if code != 0 {
+		t.Fatalf("pre-push exit = %d, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "do not merge until bazel CI") {
+		t.Errorf("push does not say CI still has to pass:\n%s", out)
+	}
+	if got := f.read(t, f.makeRuns) + f.read(t, runs) + f.read(t, probes); got != "" {
+		t.Errorf("ran %q, want nothing", got)
+	}
+}
+
 // TestPrePushSuitePropagatesBazelFailure: a failing bazel suite blocks the
 // push with bazel's exit code, and never retries under go test.
 func TestPrePushSuitePropagatesBazelFailure(t *testing.T) {

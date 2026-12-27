@@ -1985,8 +1985,8 @@ func TestAttachmentCachingProvider_DelegatesPendingInteraction(t *testing.T) {
 	}
 	wrapped := &attachmentCachingProvider{Provider: provider, cache: map[string]bool{}}
 
-	if !pendingInteractionReady(wrapped, "worker") {
-		t.Fatal("pendingInteractionReady should delegate to wrapped provider")
+	if got, _ := pendingInteractionProbe(wrapped, "worker"); got != pendingInteractionYes {
+		t.Fatal("pendingInteractionProbe should delegate to wrapped provider")
 	}
 
 	response := worker.InteractionResponse{RequestID: "req-1", Action: "approve"}

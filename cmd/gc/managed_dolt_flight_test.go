@@ -853,3 +853,49 @@ func TestManagedDoltPreflightStartsNoFlightWhenThereIsNothingToRecover(t *testin
 		})
 	}
 }
+
+// A city stop retires the bead provider — and with it the city's Dolt — after
+// the city runtime exits, but a managed-Dolt recover runs as a flight on a
+// goroutine of its own, and canceling its context does not wait for it to end.
+// Stopping the provider while that recover is still live let it restart Dolt
+// behind the stop's back, under the scope watchdog that is detached by design,
+// so the server outlived `gc stop` and the acceptance test that ran it
+// (TestBeadsManagedServerIgnoresUserLevelSharedServerGate). shutdownBeadsProvider
+// must cancel the flight and wait for it to end before it retires the store.
+func TestShutdownBeadsProviderWaitsForTheManagedDoltRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resetManagedDoltFlightsForTest(t)
+		// A file store keeps the provider stop itself trivial: this test is
+		// about the recover the stop must first cancel and wait out, not about
+		// the provider script it runs afterwards.
+		t.Setenv("GC_BEADS", "file")
+		city := t.TempDir()
+		probe := newStuckRecover()
+		defer probe.finish(nil)
+
+		flight := joinOrStartManagedDoltFlight(context.Background(), city, probe.run)
+		synctest.Wait()
+		probe.wantCalls(t, 1, "flight start")
+		if err := probe.firstCallContext(t).Err(); err != nil {
+			t.Fatalf("the recover's context was already over before the stop: %v", err)
+		}
+
+		returned := make(chan error, 1)
+		go func() { returned <- shutdownBeadsProvider(city) }()
+		synctest.Wait()
+
+		// The stop must cancel the recover ...
+		if err := probe.firstCallContext(t).Err(); err == nil {
+			t.Fatal("the city stop left the managed-Dolt recover running")
+		}
+		// ... and wait for the flight to end before retiring the store: a
+		// recover still winding down would restart the Dolt this stop retires.
+		wantNoFlight(t, city, "the city stop's return")
+		if finished, _ := flight.wait(context.Background()); !finished {
+			t.Fatal("shutdownBeadsProvider returned before the recover's flight ended")
+		}
+		if err := <-returned; err != nil {
+			t.Fatalf("shutdownBeadsProvider() error = %v", err)
+		}
+	})
+}

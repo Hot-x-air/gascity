@@ -3192,6 +3192,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if !serverQuery.CreatedBefore.IsZero() {
 		args = append(args, "--created-before", serverQuery.CreatedBefore.Format(time.RFC3339Nano))
 	}
+	if !serverQuery.UpdatedAfter.IsZero() {
+		args = append(args, "--updated-after", serverQuery.UpdatedAfter.UTC().Format(time.RFC3339))
+	}
 	args = append(args, "--include-infra", "--include-gates")
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
@@ -3259,7 +3262,7 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.Sort == SortCreatedAsc || clientFilteredAssignees {
 		return true
 	}
-	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
+	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() || !serverQuery.UpdatedAfter.IsZero() {
 		return true
 	}
 	// bd list exposes no compound (created_at, id) seek flag; the boundary is
@@ -3363,6 +3366,10 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// A single ID narrows the read too, as --id does for the bd list leg.
 	if idClause, ok := bdQueryIDClause(serverQuery.IDs); ok {
 		clauses = append(clauses, idClause)
+	}
+	// So does the updated-after bound; applyListQuery is exact.
+	if !serverQuery.UpdatedAfter.IsZero() {
+		clauses = append(clauses, `updated>"`+serverQuery.UpdatedAfter.UTC().Format(time.RFC3339)+`"`)
 	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
@@ -3478,6 +3485,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 	return query.Sort == SortDefault &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
+		query.UpdatedAfter.IsZero() &&
 		len(query.Metadata) == 0 &&
 		len(query.IDs) == 0 &&
 		query.SeekAfter == nil
@@ -3981,6 +3989,15 @@ func bdReadyArgs(q ReadyQuery, includeEphemeral bool) []string {
 	}
 	if q.Assignee != "" {
 		args = append(args, "--assignee", q.Assignee)
+	}
+	for _, label := range q.ExcludeLabels {
+		args = append(args, "--exclude-label", label)
+	}
+	if q.HasMetadataKey != "" {
+		args = append(args, "--has-metadata-key", q.HasMetadataKey)
+	}
+	if q.Brief {
+		args = append(args, "--brief")
 	}
 	args = append(args, "--limit", "0")
 	return args

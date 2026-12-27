@@ -765,6 +765,31 @@ func TestDoSlingBeadToPool(t *testing.T) {
 	}
 }
 
+// Stage built only stops automatic route recovery: a deliberate sling still
+// sends the bead back to a pool for a fix round.
+func TestDoSlingRoutesBuiltBeadForAFixRound(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	a := config.Agent{Name: "polecat", Dir: "hello-world", MaxActiveSessions: intPtr(3)}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	if _, err := deps.Store.Get("HW-7"); err != nil {
+		t.Fatalf("store.Get(HW-7): %v", err)
+	}
+	if err := deps.Store.SetMetadata("HW-7", beadmeta.StageMetadataKey, beadmeta.StageBuilt); err != nil {
+		t.Fatalf("mark built: %v", err)
+	}
+
+	if code := doSling(testOpts(a, "HW-7"), deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+	}
+	bead, err := deps.Store.Get("HW-7")
+	if err != nil {
+		t.Fatalf("store.Get(HW-7): %v", err)
+	}
+	if bead.Metadata[beadmeta.RoutedToMetadataKey] != "hello-world/polecat" {
+		t.Errorf("gc.routed_to = %q, want hello-world/polecat", bead.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+}
+
 func TestDoSlingRefusesCrossStoreRoute(t *testing.T) {
 	cityPath := t.TempDir()
 	rigPath := filepath.Join(cityPath, "alpha")

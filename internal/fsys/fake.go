@@ -607,6 +607,32 @@ func (f *Fake) Chmod(name string, mode os.FileMode) error {
 	return &os.PathError{Op: "chmod", Path: name, Err: os.ErrNotExist}
 }
 
+// SyncFile records the call. The file must exist; an error injected for the
+// path is returned. The fake holds no unwritten data, so a sync changes nothing.
+func (f *Fake) SyncFile(name string) error {
+	f.Calls = append(f.Calls, Call{Method: "SyncFile", Path: name})
+	if err, ok := f.Errors[name]; ok {
+		return err
+	}
+	if _, ok := f.Files[name]; !ok {
+		return fakePathError("sync", name, fs.ErrNotExist)
+	}
+	return nil
+}
+
+// SyncDir records the call. The directory must exist; an error injected for
+// the path is returned.
+func (f *Fake) SyncDir(name string) error {
+	f.Calls = append(f.Calls, Call{Method: "SyncDir", Path: name})
+	if err, ok := f.Errors[name]; ok {
+		return err
+	}
+	if !f.directoryExists(name) {
+		return fakePathError("sync", name, fs.ErrNotExist)
+	}
+	return nil
+}
+
 func (f *Fake) modeFor(name string) os.FileMode {
 	if mode, ok := f.Modes[name]; ok {
 		return mode

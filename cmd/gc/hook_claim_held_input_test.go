@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"slices"
 	"testing"
@@ -13,12 +11,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/convoy"
 )
-
-// unheldInputVerdict is the input check of a claim test whose workflow input is
-// open and on no hold.
-func unheldInputVerdict(context.Context, string, []string, beads.Bead, []string, workflowInputAbsenceProver) (workflowInputVerdict, error) {
-	return workflowInputVerdict{}, nil
-}
 
 func heldInputWork(t *testing.T, store beads.Store, root beads.Bead) string {
 	t.Helper()
@@ -39,7 +31,7 @@ func updateHeldInputBead(t *testing.T, store beads.Store, id string, opts beads.
 func heldInputServedIDs(candidates []beads.Bead, ops hookClaimOps) []string {
 	opts := hookClaimOptions{Assignee: "worker-1", IdentityCandidates: []string{"worker-1"}, RouteTargets: []string{"rig/worker"}}
 	var ids []string
-	for _, b := range retireDoneWorkflowCandidates(candidates, opts, ops, "/work", io.Discard) {
+	for _, b := range scanAndRetire(candidates, opts, ops, io.Discard) {
 		ids = append(ids, b.ID)
 	}
 	return ids
@@ -81,32 +73,6 @@ func TestHookClaimHeldInputLeavesStepQueued(t *testing.T) {
 	started.Status, started.Assignee = "in_progress", "worker-1"
 	if got := heldInputServedIDs([]beads.Bead{started}, ops); !slices.Equal(got, []string{step.ID}) {
 		t.Fatalf("own started step: served %v, want %s", got, step.ID)
-	}
-}
-
-func TestHookClaimHeldInputFailedLookupIsNotNoHold(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want int
-	}{
-		{"store error", errors.New("store timed out"), 0},
-		{"root in no store here", fmt.Errorf("loading workflow root: %w", beads.ErrNotFound), 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ops := hookClaimOps{
-				InputVerdict: func(context.Context, string, []string, beads.Bead, []string, workflowInputAbsenceProver) (workflowInputVerdict, error) {
-					return workflowInputVerdict{RootID: "root-1"}, tc.err
-				},
-				RetireWorkflow: func(context.Context, string, []string, workflowInputVerdict) error { return nil },
-			}
-			step := beads.Bead{ID: "step-1", Status: "open", Metadata: map[string]string{
-				beadmeta.RootBeadIDMetadataKey: "root-1", beadmeta.RoutedToMetadataKey: "rig/worker",
-			}}
-			if got := heldInputServedIDs([]beads.Bead{step}, ops); len(got) != tc.want {
-				t.Fatalf("served %v, want %d candidate(s)", got, tc.want)
-			}
-		})
 	}
 }
 

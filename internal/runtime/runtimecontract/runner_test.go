@@ -643,8 +643,12 @@ func TestDeclaredProvisionExit2Fails(t *testing.T) {
 // exclusive is body behind a script-wide lock it refuses to wait for,
 // held a second so concurrent calls overlap: an op that fails instead of
 // serving distinct names at once, the concurrency group's mutant.
+//
+// The lock is the shell's own exclusive create (set -C), not mkdir: uutils
+// mkdir, Ubuntu 26.04's, can exit 0 for several callers racing to create one
+// directory, and then no call was refused.
 func exclusive(body string) string {
-	return `mkdir "$S/excl" 2>/dev/null || { echo "busy" >&2; exit 1; }; trap 'rmdir "$S/excl"' EXIT; sleep 1; ` + body
+	return `(set -C; : >"$S/excl") 2>/dev/null || { echo "busy" >&2; exit 1; }; trap 'rm -f "$S/excl"' EXIT; sleep 1; ` + body
 }
 
 func resultFor(t *testing.T, report Report, code Code) Result {

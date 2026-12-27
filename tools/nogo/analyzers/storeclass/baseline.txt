@@ -196,7 +196,6 @@ cmd/gc/build_desired_state.go	controlDispatcherRouteRepair.repairBead	raw-param	
 cmd/gc/build_desired_state.go	controlDispatcherRouteRepair.write	raw-param	1
 cmd/gc/build_desired_state.go	convergedRoutedWorkBinding	raw-param	2
 cmd/gc/build_desired_state.go	convergedRoutedWorkBinding	raw-result	1
-cmd/gc/build_desired_state.go	createPoolSessionBeadWithGuardedAliasUsingLock	mint	1
 cmd/gc/build_desired_state.go	defaultNamedSessionDemand	raw-field	2
 cmd/gc/build_desired_state.go	defaultScaleCheckCountsAndDemand	raw-field	2
 cmd/gc/build_desired_state.go	defaultScaleCheckTarget	raw-field	1
@@ -1048,7 +1047,7 @@ cmd/gc/nudge_backstop.go	withdrawBackstopNotices	raw-param	1
 cmd/gc/nudge_beads.go	openNudgeBeadStoreOwned	raw-result	1
 cmd/gc/nudge_beads.go	openNudgeWorkStore	raw-var	1
 cmd/gc/nudge_beads.go	openOwnedNudgeBeadStore	raw-result	1
-cmd/gc/nudge_beads.go	openOwnedNudgeBeadStore	raw-var	1
+cmd/gc/nudge_beads.go	openOwnedNudgeBeadStoreErr	raw-var	1
 cmd/gc/nudge_dispatcher.go	dispatchAllQueuedNudges	mint	1
 cmd/gc/nudge_dispatcher.go	dispatchAllQueuedNudges	raw-param	2
 cmd/gc/nudge_dispatcher.go	dispatchQueuedNudges	raw-param	2

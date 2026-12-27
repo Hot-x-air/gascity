@@ -186,6 +186,9 @@ var builtinAuthorship = map[string]Authorship{
 	// controller's detector does; a box's copy would otherwise be dropped
 	// and wait for the detector's next pass.
 	SessionStrandedClaims: AuthorWorker,
+	// A session's own gc nudge poll process records it, as the controller's
+	// dispatcher does.
+	SessionNudgeQueueStarved: AuthorWorker,
 
 	// Controller: the reconciler's session lifecycle.
 	SessionWoke:                           AuthorController,

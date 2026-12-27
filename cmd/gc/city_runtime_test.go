@@ -1151,7 +1151,7 @@ func TestCityRuntimeDemandSnapshotReusesStablePatrolDemand(t *testing.T) {
 		},
 		stderr: io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		buildCalls++
 		return DesiredStateResult{
 			State: map[string]TemplateParams{
@@ -1230,7 +1230,7 @@ func TestCityRuntimeDemandSnapshotRefreshesForNewRoutedReadyWork(t *testing.T) {
 		stderr: io.Discard,
 	}
 	buildCalls := 0
-	cr.buildFnWithSessionBeads = func(cfg *config.City, sp runtime.Provider, store beads.Store, rigStores map[string]beads.Store, sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(cfg *config.City, sp runtime.Provider, store beads.Store, rigStores map[string]beads.Store, sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 		buildCalls++
 		return buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now(), cfg, sp, store, rigStores, sessionBeads, trace, io.Discard)
 	}
@@ -1759,7 +1759,7 @@ func TestCityRuntimeDemandSnapshotRetainsOnlyPoolScaleCheckPartials(t *testing.T
 				},
 				stderr: io.Discard,
 			}
-			cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+			cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 				return tc.result
 			}
 
@@ -1995,7 +1995,7 @@ func TestCityRuntimeSweepReconcilesGraphStepClosedWithNoEvent(t *testing.T) {
 		cfg:      cs.cfg,
 		sp:       runtime.NewFake(),
 		cs:       cs,
-		buildFnWithSessionBeads: func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+		buildFnWithSessionBeads: func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 			return DesiredStateResult{State: map[string]TemplateParams{}}
 		},
 		stdout: io.Discard,
@@ -2036,13 +2036,16 @@ func TestCityRuntimeSweepReconcilesGraphStepClosedWithNoEvent(t *testing.T) {
 		t.Fatalf("completed events after a second sweep = %#v, want exact-fact no-op", got)
 	}
 
-	// And the delta lane agrees: a tick that DOES name the root emits nothing
-	// further. Without this row, "the tick emits nothing" above would be
-	// satisfied by a delta lane that is wired to nothing at all.
+	// And the delta lane agrees: a pass over the root the journal DOES name
+	// emits nothing further.
 	lane.observe(events.Event{Type: events.ExecutionStepCompleted, RunID: root.ID})
 	cr.tick(ctx, &dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "patrol")
+	cr.runCompletionsDeltaPass(ctx, lane)
+	if lane.deltaLast.Roots != 1 {
+		t.Fatalf("delta pass = %+v, want it to have visited the one named root", lane.deltaLast)
+	}
 	if got := completedFacts(); len(got) != 1 {
-		t.Fatalf("completed events after a tick that named the root = %#v, want the one fact", got)
+		t.Fatalf("completed events after a delta pass that named the root = %#v, want the one fact", got)
 	}
 }
 
@@ -2057,7 +2060,7 @@ func TestCityRuntimeTickReturnsBeforeDemandWhenCanceled(t *testing.T) {
 		stdout:              io.Discard,
 		stderr:              io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		t.Fatal("demand snapshot should not run after city context is canceled")
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
@@ -3084,7 +3087,7 @@ func TestCityRuntimeDemandSnapshotCachesCustomDemandCommands(t *testing.T) {
 				},
 				stderr: io.Discard,
 			}
-			cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+			cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 				buildCalls++
 				return DesiredStateResult{State: map[string]TemplateParams{}}
 			}
@@ -3117,7 +3120,7 @@ func TestCityRuntimeDemandSnapshotThrottlesScaleCheckPatrolReeval(t *testing.T) 
 		},
 		stderr: io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		buildCalls++
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
@@ -3178,7 +3181,7 @@ func TestCityRuntimeDemandSnapshotDoesNotRunControllerWorkQuery(t *testing.T) {
 		},
 		stderr: io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
 
@@ -3208,7 +3211,7 @@ func TestCityRuntimeDemandSnapshotReplaysACPRoutesOnCacheHit(t *testing.T) {
 	cr.demandSnapshot = &runtimeDemandSnapshot{
 		createdAt:              time.Now(),
 		sessionFingerprint:     sessionBeadSnapshotFingerprint(nil),
-		readyDemandFingerprint: cr.readyDemandSnapshotFingerprint(nil),
+		readyDemandFingerprint: cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{}),
 		result: DesiredStateResult{State: map[string]TemplateParams{
 			"headless-agent": {
 				SessionName: "headless-agent",
@@ -3244,8 +3247,8 @@ func TestCityRuntimeReadyDemandFingerprintLogsStableStoreError(t *testing.T) {
 		stderr: io.Discard,
 	}
 
-	first := cr.readyDemandSnapshotFingerprint(nil)
-	second := cr.readyDemandSnapshotFingerprint(nil)
+	first := cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{})
+	second := cr.readyDemandSnapshotFingerprint(nil, &passReadyReads{})
 
 	if first != second {
 		t.Fatalf("readyDemandSnapshotFingerprint changed across stable store errors: %q != %q", first, second)
@@ -3274,7 +3277,7 @@ func TestCityRuntimeDemandSnapshotPokeDoesNotScanReadyFingerprint(t *testing.T) 
 		},
 		stderr: io.Discard,
 	}
-	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
+	cr.buildFnWithSessionBeads = func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle, *passReadyReads) DesiredStateResult {
 		buildCalls++
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
@@ -5021,6 +5024,7 @@ func TestCityRuntimeTick_RefreshesManualSessionOverlayAfterSync(t *testing.T) {
 		rigStores map[string]beads.Store,
 		sessionBeads *sessionBeadSnapshot,
 		trace *sessionReconcilerTraceCycle,
+		_ *passReadyReads,
 	) DesiredStateResult {
 		result := buildDesiredStateWithSessionBeads("my-city", cityPath, time.Now(), c, currentSP, store, rigStores, sessionBeads, trace, &stderr)
 		if !mutated {
@@ -5109,7 +5113,7 @@ func TestCityRuntimeTickRunsOnDeathWithCanonicalRigEnv(t *testing.T) {
 		rec:                 events.Discard,
 		stdout:              io.Discard,
 		stderr:              &stderr,
-		buildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, _ *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle) DesiredStateResult {
+		buildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, _ *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 			return DesiredStateResult{State: map[string]TemplateParams{}}
 		},
 	}
@@ -5148,7 +5152,7 @@ func TestCityRuntimeTickSkipsOnDeathWhenSessionListingIsPartial(t *testing.T) {
 		rec:                 events.Discard,
 		stdout:              io.Discard,
 		stderr:              &stderr,
-		buildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, _ *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle) DesiredStateResult {
+		buildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, _ beads.Store, _ map[string]beads.Store, _ *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 			return DesiredStateResult{State: map[string]TemplateParams{}}
 		},
 	}
@@ -5399,7 +5403,7 @@ func TestCityRuntimeBuildDesiredState_StandaloneIncludesRigStores(t *testing.T) 
 		sp:                  runtime.NewFake(),
 		standaloneCityStore: cityStore,
 		standaloneRigStores: map[string]beads.Store{"gascity": rigStore},
-		buildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, store beads.Store, rigStores map[string]beads.Store, _ *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle) DesiredStateResult {
+		buildFnWithSessionBeads: func(_ *config.City, _ runtime.Provider, store beads.Store, rigStores map[string]beads.Store, _ *sessionBeadSnapshot, _ *sessionReconcilerTraceCycle, _ *passReadyReads) DesiredStateResult {
 			if store != cityStore {
 				t.Fatalf("store = %v, want city store", store)
 			}
@@ -5408,7 +5412,7 @@ func TestCityRuntimeBuildDesiredState_StandaloneIncludesRigStores(t *testing.T) 
 		},
 	}
 
-	cr.buildDesiredState(nil, nil)
+	cr.buildDesiredState(nil, nil, nil)
 
 	if len(gotRigStores) != 1 {
 		t.Fatalf("len(rigStores) = %d, want 1", len(gotRigStores))

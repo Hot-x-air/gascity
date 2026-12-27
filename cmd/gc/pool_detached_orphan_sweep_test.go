@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"maps"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -1229,5 +1230,68 @@ func TestSweepDetachedHandoffOrphans_PartialSessionListStillResolvesByID(t *test
 	}
 	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
 		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+}
+
+// A builder that hands off at stage built clears the route on purpose and leaves
+// its claim stamps behind. Neither restorer may send the bead back to the pool,
+// and a route set on purpose for a fix round must survive.
+func TestBuiltBeadIsNotReroutedToTheBuilderPool(t *testing.T) {
+	store := beads.NewMemStore()
+
+	sessionBead, err := store.Create(beads.Bead{
+		Title:  "builder session",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"session_name": "pi-session",
+			"template":     "pi",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	built := map[string]string{
+		beadmeta.StageMetadataKey:       beadmeta.StageBuilt,
+		beadmeta.WorkBranchMetadataKey:  "gc-abc-fix",
+		beadmeta.SessionIDMetadataKey:   sessionBead.ID,
+		beadmeta.SessionNameMetadataKey: "pi-session",
+	}
+	released, err := store.Create(beads.Bead{Title: "built, released", Status: "open", Metadata: maps.Clone(built)})
+	if err != nil {
+		t.Fatalf("create released bead: %v", err)
+	}
+	fixRound := maps.Clone(built)
+	fixRound[beadmeta.RoutedToMetadataKey] = "pi"
+	sentBack, err := store.Create(beads.Bead{Title: "built, sent back", Status: "open", Metadata: fixRound})
+	if err != nil {
+		t.Fatalf("create sent-back bead: %v", err)
+	}
+
+	n, err := sweepDetachedHandoffOrphans(store)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0", n)
+	}
+	for id, want := range map[string]string{released.ID: "", sentBack.ID: "pi"} {
+		got, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Metadata[beadmeta.RoutedToMetadataKey] != want {
+			t.Fatalf("%s: gc.routed_to=%q, want %q", got.Title, got.Metadata[beadmeta.RoutedToMetadataKey], want)
+		}
+	}
+
+	declared := maps.Clone(built)
+	declared[beadmeta.RunTargetMetadataKey] = "pi"
+	if route := carriedPoolRoute(beads.Bead{Type: "task", Status: "open", Metadata: declared}); route != "" {
+		t.Fatalf("carriedPoolRoute=%q for a built bead, want none", route)
+	}
+	delete(declared, beadmeta.StageMetadataKey)
+	if route := carriedPoolRoute(beads.Bead{Type: "task", Status: "open", Metadata: declared}); route != "pi" {
+		t.Fatalf("carriedPoolRoute=%q without stage built, want pi", route)
 	}
 }

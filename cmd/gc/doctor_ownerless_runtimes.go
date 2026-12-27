@@ -15,8 +15,9 @@ import (
 // ownerlessRuntimesCheck is gc doctor's finding for the runtimes no session
 // row owns (CONTRACT v5.10j, mc-gjc95): one with no readable GC_SESSION_ID,
 // or one whose GC_SESSION_ID names a row the session store does not hold.
-// The controller's tick reaps only a dead one of this city with no client
-// attached; every other one stays running, and this names it with why.
+// The controller's tick reaps one of this city with no client attached that is
+// dead, or alive with its drain acknowledged while a named replacement row
+// waits on its name; every other one stays running, and this names it with why.
 type ownerlessRuntimesCheck struct {
 	cfg      *config.City
 	cityPath string
@@ -79,7 +80,11 @@ func (c *ownerlessRuntimesCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult
 	if owners.err != nil {
 		return warnCheck(c.Name(), fmt.Sprintf("skipping the ownerless-runtime scan: %v", owners.err), "fix the rig store's access, then rerun gc doctor", nil)
 	}
-	findings, err := ownerlessRuntimeFindings(owners, c.sp, c.cityPath, time.Now(), ownerlessAgeGrace(c.cfg))
+	sessions, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		return warnCheck(c.Name(), fmt.Sprintf("skipping the ownerless-runtime scan: reading session rows: %v", err), "fix bead store access, then rerun gc doctor", nil)
+	}
+	findings, err := ownerlessRuntimeFindings(owners, sessions, c.sp, c.cityPath, time.Now(), ownerlessAgeGrace(c.cfg))
 	if err != nil && len(findings) == 0 {
 		return warnCheck(c.Name(), fmt.Sprintf("listing runtimes: %v", err), "rerun gc doctor once the session provider answers", nil)
 	}
@@ -91,6 +96,6 @@ func (c *ownerlessRuntimesCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult
 		msg = fmt.Sprintf("%d runtime(s) no session row read owns (%s)", len(findings), strings.Join(owners.skipped, ", "))
 	}
 	return warnCheck(c.Name(), msg,
-		"the controller reaps a dead one of this city; inspect any other (gc session attach, or your provider's tools) and stop it if it is no longer wanted",
+		"the controller stops the ones marked as reaped or to be stopped; inspect any other (gc session attach, or your provider's tools; an attached client blocks the stop) and stop it if it is no longer wanted",
 		findings)
 }
