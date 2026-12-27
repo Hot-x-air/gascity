@@ -267,11 +267,19 @@ so nothing moves or drops it.
 
 A table that `dolt_ignore` covers but HEAD still holds (`wisps` after a forced
 `DOLT_ADD`) gets no history check: what counts is the table the database serves.
-Before the flatten compact saves its hash, schema and primary keys. Right after
-the flatten, and again before anything drops the branch or runs the full GC,
-each such table must still be served, with the same schema and every saved row.
-Clients write these tables at any time, so added and changed rows are not a
-loss.
+Which tables are covered is decided by Dolt's own rules: `%`, `*` and `?`,
+entries that say not ignored, the more specific entry first. A committed table
+with conflicting entries, or an entry with a character this script cannot judge,
+stops that database before the flatten.
+
+Before the flatten compact saves each covered table's hash, schema and, per row,
+its primary key and a SHA-256 of its columns (owner-readable only, deleted once
+proven). Right after the flatten, and again before anything drops the branch or
+runs the full GC, each such table must still be served, with the same schema and
+every saved row. Clients write these tables at any time, so added rows and rows
+changed to something new are not a loss. A changed row that is back to its
+committed value (at HEAD before the flatten, or at the commit the flatten reset
+to) is one.
 
 **How it knows no row vanished without a client's delete:** it only accepts a
 comparison in which no row vanished at all. Dolt records no author for an
@@ -282,7 +290,8 @@ first missing primary keys (hex), the branch stays, only compaction of that
 database stops, and every later run compares again. Deletes after the first
 successful comparison do not matter. To accept a named delete yourself, check
 those keys with the client that owns the table, then delete the branch and
-`compact-ignored-proof/<database>` under the dolt pack's runtime state.
+`compact-ignored-proof/<database>` under the dolt pack's runtime state. A row
+reported as back to an older committed value is read and accepted the same way.
 
 ## Live-database gate
 

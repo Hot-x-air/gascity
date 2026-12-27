@@ -1235,23 +1235,74 @@ committed_tables() {
   rm -f "$out_tmp" "$err_tmp"
 }
 
-# dolt_ignore_patterns — emit one pattern per line from dolt_ignore WHERE ignored=1.
-# Fails open (returns 0 with empty output) when dolt_ignore does not exist or the
-# query fails: older stores and bare servers may lack this table. The ignored=1
-# filter matches only explicit ignore entries; negative entries (ignored=0) that
-# un-ignore sub-patterns of a broader glob are deliberately excluded.
+# dolt_ignore_patterns DB — one line per dolt_ignore row: "p", 1 or 0 (the
+# ignored column), ":" and the pattern, or "!" for a pattern this script cannot
+# judge. A database without the table has none. Any other failed read fails.
 dolt_ignore_patterns() {
   db="$1"
   out_tmp=$(mktemp)
   err_tmp=$(mktemp)
   if ! dolt_query "$db" \
-    "SELECT pattern FROM dolt_ignore WHERE ignored = 1" \
+    "SELECT CONCAT('p', IF(ignored, '1', '0'), ':', IF(pattern REGEXP '^[A-Za-z0-9_.\$%*?-]+\$', pattern, '!')) FROM dolt_ignore" \
     > "$out_tmp" 2>"$err_tmp"; then
+    ignore_missing=0
+    grep -Fq 'table not found: dolt_ignore' "$err_tmp" || ignore_missing=$?
+    [ "$ignore_missing" -eq 0 ] || emit_error_file "$db" "$err_tmp"
     rm -f "$out_tmp" "$err_tmp"
-    return 0
+    return "$ignore_missing"
   fi
   awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$out_tmp"
   rm -f "$out_tmp" "$err_tmp"
+}
+
+# dolt_ignore_verdicts PATTERNS TABLES — for each table name in the file TABLES
+# print "i <name>" (dolt_ignore covers it), "k <name>" (it does not) or
+# "u <name>" (cannot be judged). Dolt only answers this for tables that are not
+# committed yet, so these are its own rules (doltdb/ignore.go and
+# table_name_patterns.go, v2.7.2): "%" and "*" match any text, "?" one
+# character, every other character itself. Where entries of both kinds match, an
+# entry that a more specific one of the other kind matches is dropped; what
+# cannot be settled that way is a conflict.
+dolt_ignore_verdicts() {
+  awk '
+    function regex(p, one,    i, c, r) {
+      r = "^"
+      for (i = 1; i <= length(p); i++) {
+        c = substr(p, i, 1)
+        if (c == "%" || c == "*") r = r ".*"
+        else if (c == "?") r = r one
+        else if (c == "." || c == "$") r = r "[" c "]"
+        else r = r c
+      }
+      return r "$"
+    }
+    function same(p) { gsub(/[*]/, "%", p); gsub(/%+/, "%", p); return p }
+    FILENAME == ARGV[1] {
+      if ($0 ~ /^p[01]:!$/) unreadable = 1
+      else if ($0 ~ /^p[01]:/) { n++; ignored[n] = substr($0, 2, 1); pattern[n] = substr($0, 4) }
+      next
+    }
+    $0 == "" { next }
+    {
+      yes = 0; no = 0; dropped_yes = 0; dropped_no = 0; conflict = 0
+      for (i = 1; i <= n; i++)
+        if ($0 ~ regex(pattern[i], ".")) { if (ignored[i] == "1") y[++yes] = pattern[i]; else x[++no] = pattern[i] }
+      for (i = 1; i <= yes; i++)
+        for (j = 1; j <= no; j++) if (same(y[i]) == same(x[j])) conflict = 1
+      for (i = 1; i <= yes; i++)
+        for (j = 1; j <= no; j++) if (x[j] ~ regex(y[i], "[^*%]")) { dropped_yes++; break }
+      for (j = 1; j <= no; j++)
+        for (i = 1; i <= yes; i++) if (y[i] ~ regex(x[j], "[^*%]")) { dropped_no++; break }
+      if (unreadable) v = "u"
+      else if (yes == 0) v = "k"
+      else if (no == 0) v = "i"
+      else if (conflict) v = "u"
+      else if (dropped_yes == yes) v = "k"
+      else if (dropped_no == no) v = "i"
+      else v = "u"
+      print v " " $0
+    }
+  ' "$1" "$2"
 }
 
 # version_dirty_dolt_ignore — commit a dirty dolt_ignore before the flatten.
@@ -1349,8 +1400,10 @@ ignored_working_snapshot() {
 }
 
 # ignored_table_state DB TABLE PREFIX — write the served table's schema to
-# PREFIX.schema and one line per row, its primary key in hex, to PREFIX.keys.
-# A table without a primary key gets no keys file: only an equal hash proves it.
+# PREFIX.schema, one line per row (its primary key in hex, ":" and a SHA-256 of
+# every column) to PREFIX.rows and the keys alone to PREFIX.keys. The hash
+# proves a row unchanged without keeping its content. A table without a primary
+# key gets neither rows nor keys: only an equal table hash proves it.
 ignored_table_state() {
   _ts_db="$1"
   _ts_table="$2"
@@ -1360,21 +1413,45 @@ ignored_table_state() {
   # The next AUTO_INCREMENT value moves with every insert; it is not schema.
   sed 's/ AUTO_INCREMENT=[0-9]*//' "$_ts_prefix.out" > "$_ts_prefix.schema" || return 1
   dolt_query "$_ts_db" \
-    "SELECT column_name FROM information_schema.columns WHERE table_schema = '$_ts_db' AND table_name = '$_ts_table' AND column_key = 'PRI' ORDER BY ordinal_position" \
+    "SELECT CONCAT(IF(column_key = 'PRI', '1', '0'), ':', column_name) FROM information_schema.columns WHERE table_schema = '$_ts_db' AND table_name = '$_ts_table' ORDER BY ordinal_position" \
     > "$_ts_prefix.out" 2>/dev/null || return 1
   _ts_keys=""
+  _ts_to_keys=""
+  _ts_row=""
   for _ts_col in $(awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$_ts_prefix.out"); do
+    _ts_pk=${_ts_col%%:*}
+    _ts_col=${_ts_col#*:}
     valid_table_name "$_ts_col" || return 1
-    _ts_keys="${_ts_keys:+$_ts_keys, }HEX(\`$_ts_col\`)"
+    _ts_row="$_ts_row, IF(\`$_ts_col\` IS NULL, 'N', CONCAT('V', HEX(CAST(\`$_ts_col\` AS BINARY))))"
+    [ "$_ts_pk" != "1" ] || _ts_keys="${_ts_keys:+$_ts_keys, }HEX(\`$_ts_col\`)"
+    [ "$_ts_pk" != "1" ] || _ts_to_keys="${_ts_to_keys:+$_ts_to_keys, }HEX(\`to_$_ts_col\`)"
   done
-  rm -f "$_ts_prefix.keys"
+  rm -f "$_ts_prefix.keys" "$_ts_prefix.rows"
+  printf '%s\n' "$_ts_to_keys" > "$_ts_prefix.diffkeys" || return 1
   if [ -n "$_ts_keys" ]; then
-    dolt_query "$_ts_db" "SELECT CONCAT('k', CONCAT_WS(',', $_ts_keys)) FROM \`$_ts_table\`" \
+    dolt_query "$_ts_db" "SELECT CONCAT('k', CONCAT_WS(',', $_ts_keys), ':', SHA2(CONCAT_WS(','$_ts_row), 256)) FROM \`$_ts_table\`" \
       > "$_ts_prefix.out" 2>/dev/null || return 1
     awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$_ts_prefix.out" \
-      | LC_ALL=C sort > "$_ts_prefix.keys" || return 1
+      | LC_ALL=C sort > "$_ts_prefix.rows" || return 1
+    sed 's/:.*//' "$_ts_prefix.rows" | LC_ALL=C sort > "$_ts_prefix.keys" || return 1
   fi
   rm -f "$_ts_prefix.out"
+}
+
+# ignored_rows_reverted DB TABLE PREFIX CHANGED PIN BASE — print the keys in the
+# file CHANGED whose row now equals its committed value at PIN (HEAD before the
+# flatten) or at BASE (the commit the flatten reset to): a key that Dolt's diff
+# from that commit to the served table does not list.
+ignored_rows_reverted() {
+  [ -s "$4" ] || return 0
+  _rv_keys=$(cat "$3.diffkeys") || return 1
+  for _rv_commit in "$5" "$6"; do
+    dolt_query "$1" "SELECT CONCAT('k', CONCAT_WS(',', $_rv_keys)) FROM dolt_diff('$_rv_commit', 'WORKING', '$2') WHERE diff_type <> 'removed'" \
+      > "$4.out" 2>/dev/null || return 1
+    awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$4.out" \
+      | LC_ALL=C sort > "$4.differs" || return 1
+    LC_ALL=C comm -23 "$4" "$4.differs" || return 1
+  done
 }
 
 clear_ignored_proof() {
@@ -1382,27 +1459,32 @@ clear_ignored_proof() {
   rm -rf -- "${ignored_rows_dir:?}/${1:?}"
 }
 
-# record_ignored_proof DB TABLES PIN SNAPSHOT — before the flatten, save what
-# the served ignored tables hold. The marker is on disk before the flatten, so
+# record_ignored_proof DB TABLES PIN SNAPSHOT BASE — before the flatten, save
+# what the served ignored tables hold, readable by the owner only, until the
+# proof is recorded. The marker is on disk before the flatten, so
 # a run killed at any later point cannot drop the branch without comparing.
 record_ignored_proof() {
   _rp_db="$1"
   _rp_tables="$2"
   _rp_rows="$ignored_rows_dir/$_rp_db"
   clear_ignored_proof "$_rp_db"
-  (umask 077; mkdir -p "$_rp_rows") || return 1
-  for _rp_t in $_rp_tables; do
-    ignored_table_state "$_rp_db" "$_rp_t" "$_rp_rows/$_rp_t" || return 1
-  done
+  (
+    umask 077
+    mkdir -p "$_rp_rows" || exit 1
+    for _rp_t in $_rp_tables; do
+      ignored_table_state "$_rp_db" "$_rp_t" "$_rp_rows/$_rp_t" || exit 1
+    done
+  ) || return 1
   write_compact_marker "$ignored_proof_dir" "$_rp_db" "ignored working-table preservation" \
-    "pin=$3" "tables=$_rp_tables" "snapshot=$4"
+    "pin=$3" "tables=$_rp_tables" "snapshot=$4" "base=$5"
 }
 
-# ignored_table_loss DB TABLE SNAPSHOT — print why TABLE is not proven to hold
-# what it held before the flatten; print nothing when it is. Clients write these
-# tables at any time, so added and changed rows are not a loss. A missing row is
-# one: Dolt records no author for an uncommitted delete, so a client's delete
-# cannot be told from a row the flatten lost.
+# ignored_table_loss DB TABLE SNAPSHOT PIN BASE — print why TABLE is not proven
+# to hold what it held before the flatten; print nothing when it is. Clients
+# write these tables at any time, so added rows and rows changed to something
+# new are not a loss. A missing row is one, and so is a changed row that is back
+# to an older committed value: Dolt records no author for an uncommitted write,
+# so a client's cannot be told from the flatten's.
 ignored_table_loss() {
   _tl_db="$1"
   _tl_table="$2"
@@ -1424,6 +1506,14 @@ ignored_table_loss() {
   elif [ -s "$_tl_now/missing" ]; then
     printf '%s row(s) missing, hex primary keys: %s\n' "$(($(wc -l < "$_tl_now/missing")))" \
       "$(sed -n '1,5s/^k//p' "$_tl_now/missing" | tr '\n' ' ')"
+  elif ! LC_ALL=C comm -23 "$_tl_saved.rows" "$_tl_now/t.rows" > "$_tl_now/differ" \
+    || ! sed 's/:.*//' "$_tl_now/differ" | LC_ALL=C sort > "$_tl_now/changed" \
+    || ! ignored_rows_reverted "$_tl_db" "$_tl_table" "$_tl_saved" "$_tl_now/changed" "$4" "$5" > "$_tl_now/back"; then
+    printf 'rows not comparable\n'
+  elif [ -s "$_tl_now/back" ]; then
+    LC_ALL=C sort -u "$_tl_now/back" > "$_tl_now/reverted"
+    printf '%s row(s) back to an older committed value, hex primary keys: %s\n' "$(($(wc -l < "$_tl_now/reverted")))" \
+      "$(sed -n '1,5s/^k//p' "$_tl_now/reverted" | tr '\n' ' ')"
   fi
   rm -rf -- "$_tl_now"
 }
@@ -1438,7 +1528,9 @@ ignored_tables_proven() {
   [ "$(compact_marker_value "$ignored_proof_dir" "$_ip_db" proven || true)" != "1" ] || return 0
   _ip_tables=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" tables) || return 1
   _ip_snapshot=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" snapshot) || return 1
-  if [ -z "$_ip_tables" ] || [ -z "$_ip_snapshot" ]; then
+  _ip_pin=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" pin) || return 1
+  _ip_base=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" base) || return 1
+  if [ -z "$_ip_tables" ] || [ -z "$_ip_snapshot" ] || [ -z "$_ip_pin" ] || [ -z "$_ip_base" ]; then
     printf 'compact: db=%s ignored working-table proof is missing or stale — keeping the preflight branch\n' "$_ip_db" >&2
     return 1
   fi
@@ -1446,13 +1538,16 @@ ignored_tables_proven() {
     _ip_bad=""
     _ip_why=""
     for _ip_t in $_ip_tables; do
-      _ip_loss=$(ignored_table_loss "$_ip_db" "$_ip_t" "$_ip_snapshot") || _ip_loss="not readable"
+      _ip_loss=$(ignored_table_loss "$_ip_db" "$_ip_t" "$_ip_snapshot" "$_ip_pin" "$_ip_base") || _ip_loss="not readable"
       [ -n "$_ip_loss" ] || continue
       _ip_bad="${_ip_bad:+$_ip_bad }$_ip_t"
       _ip_why="${_ip_why:+$_ip_why; }$_ip_t: $_ip_loss"
     done
     if [ -z "$_ip_bad" ]; then
-      [ -n "$dry_run" ] || printf 'proven=1\n' >> "$(compact_marker_path "$ignored_proof_dir" "$_ip_db")" || return 1
+      if [ -z "$dry_run" ]; then
+        printf 'proven=1\n' >> "$(compact_marker_path "$ignored_proof_dir" "$_ip_db")" || return 1
+        rm -rf -- "${ignored_rows_dir:?}/${_ip_db:?}"
+      fi
       return 0
     fi
     [ "$_ip_attempt" -eq 3 ] || sleep 1
@@ -1748,32 +1843,30 @@ preflight_counts() {
   # Remove dolt_ignore'd tables from the committed-root set even if they appear
   # in HEAD (see category 2 in the function comment above for why).
   ignored_patterns_tmp=$(mktemp)
-  dolt_ignore_patterns "$db" > "$ignored_patterns_tmp" || true
-  if [ -s "$ignored_patterns_tmp" ]; then
-    filtered_committed_tmp=$(mktemp)
-    while IFS= read -r ct; do
-      [ -n "$ct" ] || continue
-      ct_matched=0
-      while IFS= read -r pat; do
-        [ -n "$pat" ] || continue
-        case "$ct" in
-          $pat) ct_matched=1; break ;;
-        esac
-      done < "$ignored_patterns_tmp"
-      if [ "$ct_matched" = "1" ]; then
-        preflight_dolt_ignored_tables="$preflight_dolt_ignored_tables $ct"
-      else
-        printf '%s\n' "$ct" >> "$filtered_committed_tmp"
-      fi
-    done < "$committed_tmp"
-    rm -f "$committed_tmp"
-    committed_tmp="$filtered_committed_tmp"
-    if [ -n "$preflight_dolt_ignored_tables" ]; then
-      printf 'compact: db=%s excluding dolt_ignored committed table(s) from flatten verification (force-inlined into HEAD but -Am cannot stage them):%s\n' \
-        "$db" "$preflight_dolt_ignored_tables"
-    fi
+  verdicts_tmp=$(mktemp)
+  if ! dolt_ignore_patterns "$db" > "$ignored_patterns_tmp" \
+    || ! dolt_ignore_verdicts "$ignored_patterns_tmp" "$committed_tmp" > "$verdicts_tmp"; then
+    printf 'compact: db=%s dolt_ignore could not be read — fail\n' "$db" >&2
+    rm -f "$tables_tmp" "$committed_tmp" "$ignored_patterns_tmp" "$verdicts_tmp"
+    return 1
   fi
-  rm -f "$ignored_patterns_tmp"
+  : > "$committed_tmp"
+  while read -r verdict ct; do
+    case "$verdict" in
+      i) preflight_dolt_ignored_tables="$preflight_dolt_ignored_tables $ct" ;;
+      k) printf '%s\n' "$ct" >> "$committed_tmp" ;;
+      *)
+        printf 'compact: db=%s cannot tell whether dolt_ignore covers committed table=%s (conflicting or unreadable patterns) — fail\n' "$db" "$ct" >&2
+        rm -f "$tables_tmp" "$committed_tmp" "$ignored_patterns_tmp" "$verdicts_tmp"
+        return 1
+        ;;
+    esac
+  done < "$verdicts_tmp"
+  if [ -n "$preflight_dolt_ignored_tables" ]; then
+    printf 'compact: db=%s excluding dolt_ignored committed table(s) from flatten verification (force-inlined into HEAD but -Am cannot stage them):%s\n' \
+      "$db" "$preflight_dolt_ignored_tables"
+  fi
+  rm -f "$ignored_patterns_tmp" "$verdicts_tmp"
   preflight_failed=0
   while IFS= read -r t; do
     [ -n "$t" ] || continue
@@ -4598,7 +4691,7 @@ flatten_database() {
       rm -f "$preflight_tmp"
       return 1
     fi
-    if ! record_ignored_proof "$db" "${preflight_dolt_ignored_tables# }" "$head" "$ignored_working_before"; then
+    if ! record_ignored_proof "$db" "${preflight_dolt_ignored_tables# }" "$head" "$ignored_working_before" "$flatten_base"; then
       printf 'compact: db=%s ignored working tables could not be captured — aborting before flatten\n' "$db" >&2
       rm -f "$preflight_tmp"
       return 1

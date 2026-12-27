@@ -1331,7 +1331,7 @@ case "$query" in
     exit 0
     ;;
   *"column_key = 'PRI'"*)
-    print_cell id
+    print_cell 1:id
     exit 0
     ;;
   *"SELECT CONCAT('k', CONCAT_WS"*"wisps"*)
@@ -1346,13 +1346,13 @@ case "$query" in
     print_cell hash-wisps-before
     exit 0
     ;;
-  *"SELECT pattern FROM dolt_ignore WHERE ignored"*)
+  *"FROM dolt_ignore"*)
     # ignored_committed_table_drift: wisps was force-inlined into HEAD by a
     # dolt#11131 heal but is still dolt_ignore'd — the fix must detect this and
     # exclude wisps from flatten verification (#3541).
     case "$mode" in
       ignored_committed_table_drift|dropped_ignored_table_db_hash_drift)
-        print_cell wisps
+        print_cell p1:wisps
         ;;
       *)
         print_cells
@@ -3579,7 +3579,7 @@ func TestCompactScriptExcludesDoltIgnoredCommittedTableFromVerification(t *testi
 		strings.Count(string(data), "SELECT CONCAT('wisps=', DOLT_HASHOF_TABLE('wisps')") != 2 {
 		t.Fatalf("dolt_ignore'd committed table must be compared before and after the flatten but excluded from the normal hash verification:\n%s", string(data))
 	}
-	if !strings.Contains(string(data), "SELECT pattern FROM dolt_ignore WHERE ignored") {
+	if !strings.Contains(string(data), "FROM dolt_ignore") {
 		t.Fatalf("compact must query dolt_ignore to detect ignored committed tables:\n%s", string(data))
 	}
 	if !strings.Contains(string(data), "DOLT_GC") {

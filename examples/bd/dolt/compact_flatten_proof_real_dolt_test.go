@@ -4,6 +4,7 @@ package dolt_test
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,16 +100,22 @@ func TestCompactRealDoltProvesIgnoredWorkingTablesBeforeDroppingHistory(t *testi
 	// Dolt may keep wisps in the flatten commit or leave it staged out of it.
 	for _, leaves := range []bool{false, true} {
 		for _, tc := range []struct {
-			name, change, undo string
+			name, before, change, undo, why string
 		}{
 			{name: "unchanged"},
 			{name: "client writes", change: "INSERT INTO wisps VALUES (3, 0); UPDATE wisps SET v = 9 WHERE id = 2"},
+			{name: "client changes a committed row", before: "UPDATE wisps SET v = 7 WHERE id = 1", change: "UPDATE wisps SET v = 8 WHERE id = 1"},
+			{name: "row put back", before: "UPDATE wisps SET v = 7 WHERE id = 1", change: "UPDATE wisps SET v = 0 WHERE id = 1", undo: "UPDATE wisps SET v = 7 WHERE id = 1", why: "row(s) back to an older committed value"},
+			{name: "row put back after a column was added", before: "ALTER TABLE wisps ADD COLUMN note INT; UPDATE wisps SET v = 7 WHERE id = 1", change: "UPDATE wisps SET v = 0 WHERE id = 1", undo: "UPDATE wisps SET v = 7 WHERE id = 1", why: "row(s) back to an older committed value"},
 			{name: "lost row", change: "DELETE FROM wisps WHERE id = 2", undo: "INSERT INTO wisps VALUES (2, 0)"},
 			{name: "schema", change: "ALTER TABLE wisps ADD COLUMN note INT", undo: "ALTER TABLE wisps DROP COLUMN note"},
 			{name: "missing", change: "DROP TABLE wisps", undo: "CREATE TABLE wisps (id INT PRIMARY KEY, v INT); INSERT INTO wisps VALUES (1, 0), (2, 0)"},
 		} {
 			t.Run(fmt.Sprintf("leaves commit %v/%s", leaves, tc.name), func(t *testing.T) {
 				city := ignoredWispsCity(t)
+				if tc.before != "" {
+					city.query(tc.before)
+				}
 				// Unstaging wisps in the flatten's own SQL batch drops it from
 				// the commit without touching its working rows.
 				unstage := ""
@@ -140,9 +147,10 @@ esac`)
 					t.Fatalf("fixture: wisps in HEAD = %v\n%s", got, out)
 				}
 				if tc.undo != "" {
-					if city.pins() != "1" || !strings.Contains(out, "keeping the preflight branch") {
+					if city.pins() != "1" || !strings.Contains(out, "keeping the preflight branch") || !strings.Contains(out, tc.why) {
 						t.Fatalf("unproven state did not retain the pin: %s", out)
 					}
+					city.savedRowsAreOwnerOnly()
 					if out, err = city.compact(); err != nil || city.pins() != "1" {
 						t.Fatalf("retry forgot original working-set snapshot: %v\n%s", err, out)
 					}
@@ -154,8 +162,90 @@ esac`)
 				if city.pins() != "0" {
 					t.Fatalf("proof did not release history:\n%s", out)
 				}
+				if _, err := os.Stat(city.savedRows()); !os.IsNotExist(err) {
+					t.Fatalf("saved rows outlived the proof: %v\n%s", err, out)
+				}
 			})
 		}
+	}
+}
+
+func (c safetyCity) savedRows() string {
+	return filepath.Join(c.cityPath, ".gc", "runtime", "packs", "dolt", "compact-ignored-rows", "beads")
+}
+
+func (c safetyCity) savedRowsAreOwnerOnly() {
+	c.t.Helper()
+	files := 0
+	err := filepath.WalkDir(c.savedRows(), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			files++
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			c.t.Errorf("%s is readable by others: %v", path, info.Mode())
+		}
+		return nil
+	})
+	if err != nil || files == 0 {
+		c.t.Fatalf("no saved rows: %v", err)
+	}
+}
+
+// trackedThenIgnored commits each table with one row and then writes the
+// dolt_ignore entries, so the tables are in HEAD whatever the entries say.
+func trackedThenIgnored(t *testing.T, entries string, tables ...string) safetyCity {
+	city := startSafetyCity(t)
+	for _, table := range tables {
+		city.query("CREATE TABLE " + table + " (id INT PRIMARY KEY, v INT); INSERT INTO " + table + " VALUES (1, 0); CALL DOLT_ADD('" + table + "'); CALL DOLT_COMMIT('-m', 'track " + table + "')")
+	}
+	city.query("INSERT INTO dolt_ignore VALUES " + entries + "; CALL DOLT_COMMIT('-Am', 'ignore')")
+	return city
+}
+
+// Which committed tables dolt_ignore covers is decided as Dolt decides it.
+func TestCompactRealDoltReadsDoltIgnoreAsDoltDoes(t *testing.T) {
+	city := trackedThenIgnored(t,
+		"('wisp_%', true), ('wisp_keep', false), ('q?', true), ('n*', false), ('nx*', true)",
+		"wisp_labels", "wisp_keep", "wispy", "qa", "qab", "nope", "nxt")
+	// A client writes a covered table during the flatten.
+	written := city.withFlattenHook(`case "$query" in
+  *DOLT_RESET*"compaction: flatten history"*)
+    "$real" "$@" || exit $?
+    writer "INSERT INTO wisp_labels VALUES (2, 0)" || exit $?
+    exit 0 ;;
+esac`)
+	out, err := written.compact()
+	if err != nil {
+		t.Fatalf("flatten failed: %v\n%s", err, out)
+	}
+	const notice = "-Am cannot stage them):"
+	_, covered, found := strings.Cut(out, notice)
+	covered, _, _ = strings.Cut(covered, "\n")
+	if !found || covered != " nxt qa wisp_labels" {
+		t.Fatalf("covered tables = %q\n%s", covered, out)
+	}
+	if city.pins() != "0" {
+		t.Fatalf("a client's insert kept the branch:\n%s", out)
+	}
+}
+
+func TestCompactRealDoltStopsOnConflictingDoltIgnoreEntries(t *testing.T) {
+	city := trackedThenIgnored(t, "('unused', true)", "zap")
+	// Left uncommitted: Dolt itself refuses to commit everything under them.
+	city.query("INSERT INTO dolt_ignore VALUES ('z*p', true), ('z%p', false)")
+	out, err := city.compact()
+	if err == nil || !strings.Contains(out, "cannot tell whether dolt_ignore covers committed table=zap") {
+		t.Fatalf("want the database stopped: %v\n%s", err, out)
+	}
+	if got := city.query("SELECT COUNT(*) FROM dolt_log WHERE message = 'track zap'")[0]; got != "1" {
+		t.Fatalf("history was rewritten\n%s", out)
 	}
 }
 
