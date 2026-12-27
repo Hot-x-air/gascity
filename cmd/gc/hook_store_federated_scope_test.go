@@ -133,7 +133,6 @@ func TestFederatedClaimTickIssuesOneWorkQueryRun(t *testing.T) {
 	if got := hookClaimReadsPerTick(before); got <= hookClaimReadsPerTick(after) {
 		t.Fatalf("the un-collapsed fan-out costs %d runs and the collapsed one %d; the measurement is not measuring anything", got, hookClaimReadsPerTick(after))
 	}
-
 }
 
 // TestSingleStoreHookStoresKeepOneSharedCommand is the byte-identity half: a

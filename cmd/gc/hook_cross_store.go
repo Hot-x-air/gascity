@@ -377,7 +377,9 @@ func rigScopedHookRig(cfg *config.City, agentIdentity string) string {
 // Two deliberate carve-outs from ranking:
 //   - A tier-0 (in_progress) candidate in the PRIMARY store short-circuits.
 //     Resuming this session's own interrupted work is unconditional, nothing may
-//     preempt it, and short-circuiting keeps the hot resume path at one query.
+//     preempt it, and short-circuiting spares that path the wait for the other
+//     stores. It does not spare their queries in a claim over several stores:
+//     hookReadAheadRunner has already started them.
 //   - If any hit's output cannot be ranked (non-JSON, or JSON that is not an
 //     array of objects), selection degrades to first-hit for the whole call.
 //     Reordering on a comparison we could not actually make would be worse than
@@ -1070,10 +1072,11 @@ func hookReadAheadRunner(command string, stores []hookStore, run hookStoreRunner
 // hookClaimReadsPerTick counts the work-query runs one claim attempt performs
 // over a given leg set: one per leg.
 //
-// It is a CEILING, not a measurement. A tier-0 hit in the primary store
-// short-circuits bestStoreWithWork before the later legs are asked, and each
-// RUN is itself a tier ladder that exits on its first hit. Do not quote it as
-// an observed number.
+// It is not a measurement. A claim starts every leg's first read at once
+// (hookReadAheadRunner), so a tier-0 hit in the primary store saves only the
+// wait for the later legs, not their queries. Retries and reselections run
+// anew, and each RUN is itself a tier ladder that exits on its first hit. Do
+// not quote it as an observed number.
 func hookClaimReadsPerTick(stores []hookStore) int {
 	return len(stores)
 }
