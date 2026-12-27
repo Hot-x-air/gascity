@@ -3913,6 +3913,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue
 				}
 				if runtimeRunning {
+					if ackedBeforeStop(dops, name) {
+						continue
+					}
 					if err := controllerKillSessionRow(cityPath, store, sp, cfg, infoByID[id]); err != nil {
 						fmt.Fprintf(stderr, "session reconciler: stopping restart-requested %s: %v\n", name, err) //nolint:errcheck
 						continue
@@ -4289,6 +4292,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									continue
 								}
 							}
+							if alive && ackedBeforeStop(dops, name) {
+								continue
+							}
 							// Fold the config-drift reset onto the snapshot (Step 6d
 							// write-returns-Info). The alive lane falls through to the
 							// aggregating refresh @~2710 today, but folding here future-proofs
@@ -4602,6 +4608,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					trace.RecordDecision(TraceSiteReconcilerMaxSessionAge, reason, outcome, tp.TemplateName, name, nil)
 				}
 			case sessionpkg.TimerActionStop:
+				if ackedBeforeStop(dops, name) {
+					continue
+				}
 				fmt.Fprintf(stderr, "session reconciler: preemptive max-age restart for %s (age=%s)\n", tp.DisplayName(), clk.Now().Sub(creationCompleteAt).Round(time.Second)) //nolint:errcheck // best-effort stderr
 				if trace != nil {
 					reason, outcome := timerTraceCodes(dec)
@@ -4751,6 +4760,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue
 				}
 			case sessionpkg.TimerActionStop:
+				if ackedBeforeStop(dops, name) {
+					continue
+				}
 				fmt.Fprintf(stderr, "session reconciler: idle timeout for %s\n", tp.DisplayName()) //nolint:errcheck // best-effort stderr
 				if trace != nil {
 					reason, outcome := timerTraceCodes(dec)
