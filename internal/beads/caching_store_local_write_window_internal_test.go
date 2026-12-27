@@ -306,6 +306,10 @@ func TestCachingStoreYieldCoversEveryWriteFromStartToAbsorb(t *testing.T) {
 			_, err := cache.CloseAll([]string{s.id, s.other}, map[string]string{"k": "v"})
 			return err
 		}, targets: func(s windowSeed) []string { return []string{s.id, s.other} }},
+		{name: "CloseAllWithReason", write: func(cache *CachingStore, s windowSeed) error {
+			_, err := cache.CloseAllWithReason([]string{s.id, s.other}, "swept")
+			return err
+		}, targets: func(s windowSeed) []string { return []string{s.id, s.other} }},
 		{name: "SetMetadata", write: func(cache *CachingStore, s windowSeed) error {
 			return cache.SetMetadata(s.id, "k", "v")
 		}},
@@ -450,7 +454,7 @@ func TestCachingStoreYieldWindowTableCoversTheCensus(t *testing.T) {
 
 	covered := map[string]bool{}
 	for _, name := range []string{
-		"Create", "CreateWithStorage", "Update", "Close", "Reopen", "CloseAll", "SetMetadata",
+		"Create", "CreateWithStorage", "Update", "Close", "Reopen", "CloseAll", "CloseAllWithReason", "SetMetadata",
 		"SetMetadataBatch", "DepAdd", "DepRemove", "Delete", "DeleteBatch", "DeleteIfMatch", "Tx",
 		"UpdateIfMatch", "CloseIfMatch", "CompareAndSetMetadataKey", "ReleaseIfCurrent",
 		"TransferIfCurrent", "Claim", "UpdateIfAssignment",

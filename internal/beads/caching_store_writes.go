@@ -582,9 +582,35 @@ func (c *CachingStore) CloseAll(ids []string, metadata map[string]string) (int, 
 	if len(ids) == 0 {
 		return c.backing.CloseAll(ids, metadata)
 	}
+	return c.closeAllUsing(ids, func() (int, error) {
+		return c.backing.CloseAll(ids, metadata)
+	})
+}
+
+// CloseAllWithReason closes multiple beads with one reasoned close command
+// when the backing store supports it, skipping the separate metadata write.
+// Backings without that capability fall back to CloseAll with close_reason.
+func (c *CachingStore) CloseAllWithReason(ids []string, reason string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	closer, ok := c.backing.(interface {
+		CloseAllWithReason(ids []string, reason string) (int, error)
+	})
+	if !ok {
+		return c.closeAllUsing(ids, func() (int, error) {
+			return c.backing.CloseAll(ids, map[string]string{"close_reason": reason})
+		})
+	}
+	return c.closeAllUsing(ids, func() (int, error) {
+		return closer.CloseAllWithReason(ids, reason)
+	})
+}
+
+func (c *CachingStore) closeAllUsing(ids []string, closeFn func() (int, error)) (int, error) {
 	startSeq, endWrite := c.beginLocalWrite(ids...)
 	defer endWrite()
-	n, err := c.backing.CloseAll(ids, metadata)
+	n, err := closeFn()
 	if err != nil && n == 0 {
 		return n, err
 	}

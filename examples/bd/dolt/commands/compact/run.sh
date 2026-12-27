@@ -83,14 +83,22 @@
 # this city reaches it over loopback. An external endpoint on a non-loopback
 # host is skipped before connecting (no flatten, no GC, no watermark); the
 # managed runtime is compacted whatever GC_DOLT_HOST names it. See #7896.
-#   * Shared-history guard: a database with ANY configured Dolt remote may share
+#   * Shared-history guard: a database with a configured Dolt remote may share
 #     its history with other clones (a team remote, bd's refs/dolt/data, a
-#     federated city), so it is never flattened or force-pushed. It gets a bare
+#     federated city), so it is never flattened or force-pushed. The exception:
+#     every remote is a git remote with no refs/dolt/data and no custom data
+#     ref, and no deferred GC or push marker exists. Otherwise it gets a bare
 #     working-set CALL DOLT_GC('--archive-level=0') instead. .no-sync and
 #     --skip-fetch do not bypass this; GC_DOLT_COMPACT_ALLOW_FEDERATED=1 does
 #     (announced windows only). A pending-GC retry still runs its local
 #     DOLT_GC --full but drops the deferred push; a pending-push marker is held
 #     for operator review.
+#   * No backup is taken or required: the pinned preflight branch (step 1a)
+#     keeps the old history. No run moves or drops it before proving HEAD's
+#     history still has that state; unproven means quarantine.
+#   * Restore on failure: a failed or interrupted flatten commit moves HEAD back
+#     with DOLT_RESET --soft and never drops a commit. A flatten that fails
+#     verification leaves HEAD where it is.
 #   * Provenance watermark: the Dolt tag gc-compact-base, stamped the first time
 #     the compactor sees a database (never under --dry-run). It goes on the root
 #     commit when root's child is a "compaction: flatten history" commit (a
@@ -397,6 +405,8 @@ live_session_probe_timeout=2
 push_timeout="${GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS:-120}"
 live_probe_attempts="${GC_DOLT_COMPACT_LIVE_PROBE_ATTEMPTS:-3}"
 live_probe_delay="${GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS:-2}"
+live_quiesce_attempts="${GC_DOLT_COMPACT_QUIESCE_ATTEMPTS:-5}"
+live_quiesce_delay="${GC_DOLT_COMPACT_QUIESCE_DELAY_SECS:-1}"
 pending_push_max_age_secs="${GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS:-172800}"
 compact_renotify_backstop_secs="${GC_DOLT_COMPACT_RENOTIFY_BACKSTOP_SECS:-86400}"
 compact_remote="${GC_DOLT_COMPACT_REMOTE:-}"
@@ -505,6 +515,10 @@ live_probe_setting GC_DOLT_COMPACT_LIVE_PROBE_ATTEMPTS "$live_probe_attempts" 1 
 live_probe_attempts="$live_probe_setting_value"
 live_probe_setting GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS "$live_probe_delay" 0 "must be a non-negative integer"
 live_probe_delay="$live_probe_setting_value"
+live_probe_setting GC_DOLT_COMPACT_QUIESCE_ATTEMPTS "$live_quiesce_attempts" 1 "must be a positive integer"
+live_quiesce_attempts="$live_probe_setting_value"
+live_probe_setting GC_DOLT_COMPACT_QUIESCE_DELAY_SECS "$live_quiesce_delay" 0 "must be a non-negative integer"
+live_quiesce_delay="$live_probe_setting_value"
 
 # The live-database probe is a single cheap SELECT, so it gets at most 30s even
 # when the per-call ceiling is the GC-sized default. The comparison runs on the
@@ -588,6 +602,8 @@ pending_gc_dir="$PACK_STATE_DIR/compact-pending-gc"
 pending_push_dir="$PACK_STATE_DIR/compact-pending-push"
 pending_push_backup_dir="$PACK_STATE_DIR/compact-pending-push-backup"
 quarantine_dir="$PACK_STATE_DIR/compact-quarantine"
+ignored_proof_dir="$PACK_STATE_DIR/compact-ignored-proof"
+ignored_rows_dir="$PACK_STATE_DIR/compact-ignored-rows"
 notify_state_root="$PACK_STATE_DIR/compact-notify-state"
 
 # DB discovery uses rig metadata.json files first (authoritative), with a
@@ -748,11 +764,14 @@ pin_preflight_evidence() {
 # branch must not fail the compact run.
 unpin_preflight_evidence() {
   _ue_db="$1"
+  ignored_tables_proven "$_ue_db" || return 1
   _ue_ref=$(preflight_evidence_ref "$_ue_db") || return 0
   valid_branch_name "$_ue_ref" || return 0
   _ue_err=$(mktemp)
-  dolt_query "$_ue_db" "CALL DOLT_BRANCH('-D', '$_ue_ref')" \
-    >/dev/null 2>"$_ue_err" || true
+  if dolt_query "$_ue_db" "CALL DOLT_BRANCH('-D', '$_ue_ref')" \
+    >/dev/null 2>"$_ue_err"; then
+    clear_ignored_proof "$_ue_db"
+  fi
   rm -f "$_ue_err"
   return 0
 }
@@ -1216,23 +1235,74 @@ committed_tables() {
   rm -f "$out_tmp" "$err_tmp"
 }
 
-# dolt_ignore_patterns — emit one pattern per line from dolt_ignore WHERE ignored=1.
-# Fails open (returns 0 with empty output) when dolt_ignore does not exist or the
-# query fails: older stores and bare servers may lack this table. The ignored=1
-# filter matches only explicit ignore entries; negative entries (ignored=0) that
-# un-ignore sub-patterns of a broader glob are deliberately excluded.
+# dolt_ignore_patterns DB — one line per dolt_ignore row: "p", 1 or 0 (the
+# ignored column), ":" and the pattern, or "!" for a pattern this script cannot
+# judge. A database without the table has none. Any other failed read fails.
 dolt_ignore_patterns() {
   db="$1"
   out_tmp=$(mktemp)
   err_tmp=$(mktemp)
   if ! dolt_query "$db" \
-    "SELECT pattern FROM dolt_ignore WHERE ignored = 1" \
+    "SELECT CONCAT('p', IF(ignored, '1', '0'), ':', IF(pattern REGEXP '^[A-Za-z0-9_.\$%*?-]+\$', pattern, '!')) FROM dolt_ignore" \
     > "$out_tmp" 2>"$err_tmp"; then
+    ignore_missing=0
+    grep -Fq 'table not found: dolt_ignore' "$err_tmp" || ignore_missing=$?
+    [ "$ignore_missing" -eq 0 ] || emit_error_file "$db" "$err_tmp"
     rm -f "$out_tmp" "$err_tmp"
-    return 0
+    return "$ignore_missing"
   fi
   awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$out_tmp"
   rm -f "$out_tmp" "$err_tmp"
+}
+
+# dolt_ignore_verdicts PATTERNS TABLES — for each table name in the file TABLES
+# print "i <name>" (dolt_ignore covers it), "k <name>" (it does not) or
+# "u <name>" (cannot be judged). Dolt only answers this for tables that are not
+# committed yet, so these are its own rules (doltdb/ignore.go and
+# table_name_patterns.go, v2.7.2): "%" and "*" match any text, "?" one
+# character, every other character itself. Where entries of both kinds match, an
+# entry that a more specific one of the other kind matches is dropped; what
+# cannot be settled that way is a conflict.
+dolt_ignore_verdicts() {
+  awk '
+    function regex(p, one,    i, c, r) {
+      r = "^"
+      for (i = 1; i <= length(p); i++) {
+        c = substr(p, i, 1)
+        if (c == "%" || c == "*") r = r ".*"
+        else if (c == "?") r = r one
+        else if (c == "." || c == "$") r = r "[" c "]"
+        else r = r c
+      }
+      return r "$"
+    }
+    function same(p) { gsub(/[*]/, "%", p); gsub(/%+/, "%", p); return p }
+    FILENAME == ARGV[1] {
+      if ($0 ~ /^p[01]:!$/) unreadable = 1
+      else if ($0 ~ /^p[01]:/) { n++; ignored[n] = substr($0, 2, 1); pattern[n] = substr($0, 4) }
+      next
+    }
+    $0 == "" { next }
+    {
+      yes = 0; no = 0; dropped_yes = 0; dropped_no = 0; conflict = 0
+      for (i = 1; i <= n; i++)
+        if ($0 ~ regex(pattern[i], ".")) { if (ignored[i] == "1") y[++yes] = pattern[i]; else x[++no] = pattern[i] }
+      for (i = 1; i <= yes; i++)
+        for (j = 1; j <= no; j++) if (same(y[i]) == same(x[j])) conflict = 1
+      for (i = 1; i <= yes; i++)
+        for (j = 1; j <= no; j++) if (x[j] ~ regex(y[i], "[^*%]")) { dropped_yes++; break }
+      for (j = 1; j <= no; j++)
+        for (i = 1; i <= yes; i++) if (y[i] ~ regex(x[j], "[^*%]")) { dropped_no++; break }
+      if (unreadable) v = "u"
+      else if (yes == 0) v = "k"
+      else if (no == 0) v = "i"
+      else if (conflict) v = "u"
+      else if (dropped_yes == yes) v = "k"
+      else if (dropped_no == no) v = "i"
+      else v = "u"
+      print v " " $0
+    }
+  ' "$1" "$2"
 }
 
 # version_dirty_dolt_ignore — commit a dirty dolt_ignore before the flatten.
@@ -1303,6 +1373,190 @@ table_value_hash() {
     "SELECT DOLT_HASHOF_TABLE('$table')"
 }
 
+# One working-root snapshot: DOLT_HASHOF_TABLE covers both schema and rows
+# and fails for a missing table. Only ignored tables that started committed
+# need this extra proof; the others cannot be lost from committed history.
+ignored_working_snapshot() {
+  _is_db="$1"
+  _is_tables="$2"
+  _is_args=""
+  for _is_t in $_is_tables; do
+    valid_table_name "$_is_t" || return 1
+    _is_args="${_is_args}'$_is_t=', DOLT_HASHOF_TABLE('$_is_t'), ',', "
+  done
+  _is_result=$(query_single_cell "$_is_db" "ignored working-table snapshot failed" \
+    "SELECT CONCAT(${_is_args}'')") || return 1
+  _is_rest="$_is_result"
+  for _is_t in $_is_tables; do
+    case "$_is_rest" in "$_is_t="*,*) ;; *) return 1 ;; esac
+    _is_hash=${_is_rest%%,*}
+    _is_hash=${_is_hash#*=}
+    case "$_is_hash" in ''|*[!0-9a-v]*) return 1 ;; esac
+    [ "${#_is_hash}" -eq 32 ] || return 1
+    _is_rest=${_is_rest#*,}
+  done
+  [ -z "$_is_rest" ] || return 1
+  printf '%s\n' "$_is_result"
+}
+
+# ignored_table_state DB TABLE PREFIX — write the served table's schema to
+# PREFIX.schema, one line per row (its primary key in hex, ":" and a SHA-256 of
+# every column) to PREFIX.rows and the keys alone to PREFIX.keys. The hash
+# proves a row unchanged without keeping its content. A table without a primary
+# key gets neither rows nor keys: only an equal table hash proves it.
+ignored_table_state() {
+  _ts_db="$1"
+  _ts_table="$2"
+  _ts_prefix="$3"
+  valid_table_name "$_ts_table" || return 1
+  dolt_query "$_ts_db" "SHOW CREATE TABLE \`$_ts_table\`" > "$_ts_prefix.out" 2>/dev/null || return 1
+  # The next AUTO_INCREMENT value moves with every insert; it is not schema.
+  sed 's/ AUTO_INCREMENT=[0-9]*//' "$_ts_prefix.out" > "$_ts_prefix.schema" || return 1
+  dolt_query "$_ts_db" \
+    "SELECT CONCAT(IF(column_key = 'PRI', '1', '0'), ':', column_name) FROM information_schema.columns WHERE table_schema = '$_ts_db' AND table_name = '$_ts_table' ORDER BY ordinal_position" \
+    > "$_ts_prefix.out" 2>/dev/null || return 1
+  _ts_keys=""
+  _ts_to_keys=""
+  _ts_row=""
+  for _ts_col in $(awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$_ts_prefix.out"); do
+    _ts_pk=${_ts_col%%:*}
+    _ts_col=${_ts_col#*:}
+    valid_table_name "$_ts_col" || return 1
+    _ts_row="$_ts_row, IF(\`$_ts_col\` IS NULL, 'N', CONCAT('V', HEX(CAST(\`$_ts_col\` AS BINARY))))"
+    [ "$_ts_pk" != "1" ] || _ts_keys="${_ts_keys:+$_ts_keys, }HEX(\`$_ts_col\`)"
+    [ "$_ts_pk" != "1" ] || _ts_to_keys="${_ts_to_keys:+$_ts_to_keys, }HEX(\`to_$_ts_col\`)"
+  done
+  rm -f "$_ts_prefix.keys" "$_ts_prefix.rows"
+  printf '%s\n' "$_ts_to_keys" > "$_ts_prefix.diffkeys" || return 1
+  if [ -n "$_ts_keys" ]; then
+    dolt_query "$_ts_db" "SELECT CONCAT('k', CONCAT_WS(',', $_ts_keys), ':', SHA2(CONCAT_WS(','$_ts_row), 256)) FROM \`$_ts_table\`" \
+      > "$_ts_prefix.out" 2>/dev/null || return 1
+    awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$_ts_prefix.out" \
+      | LC_ALL=C sort > "$_ts_prefix.rows" || return 1
+    sed 's/:.*//' "$_ts_prefix.rows" | LC_ALL=C sort > "$_ts_prefix.keys" || return 1
+  fi
+  rm -f "$_ts_prefix.out"
+}
+
+# ignored_rows_reverted DB TABLE PREFIX CHANGED PIN BASE — print the keys in the
+# file CHANGED whose row now equals its committed value at PIN (HEAD before the
+# flatten) or at BASE (the commit the flatten reset to): a key that Dolt's diff
+# from that commit to the served table does not list.
+ignored_rows_reverted() {
+  [ -s "$4" ] || return 0
+  _rv_keys=$(cat "$3.diffkeys") || return 1
+  for _rv_commit in "$5" "$6"; do
+    dolt_query "$1" "SELECT CONCAT('k', CONCAT_WS(',', $_rv_keys)) FROM dolt_diff('$_rv_commit', 'WORKING', '$2') WHERE diff_type <> 'removed'" \
+      > "$4.out" 2>/dev/null || return 1
+    awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$4.out" \
+      | LC_ALL=C sort > "$4.differs" || return 1
+    LC_ALL=C comm -23 "$4" "$4.differs" || return 1
+  done
+}
+
+clear_ignored_proof() {
+  clear_compact_marker "$ignored_proof_dir" "$1"
+  rm -rf -- "${ignored_rows_dir:?}/${1:?}"
+}
+
+# record_ignored_proof DB TABLES PIN SNAPSHOT BASE — before the flatten, save
+# what the served ignored tables hold, readable by the owner only, until the
+# proof is recorded. The marker is on disk before the flatten, so
+# a run killed at any later point cannot drop the branch without comparing.
+record_ignored_proof() {
+  _rp_db="$1"
+  _rp_tables="$2"
+  _rp_rows="$ignored_rows_dir/$_rp_db"
+  clear_ignored_proof "$_rp_db"
+  (
+    umask 077
+    mkdir -p "$_rp_rows" || exit 1
+    for _rp_t in $_rp_tables; do
+      ignored_table_state "$_rp_db" "$_rp_t" "$_rp_rows/$_rp_t" || exit 1
+    done
+  ) || return 1
+  write_compact_marker "$ignored_proof_dir" "$_rp_db" "ignored working-table preservation" \
+    "pin=$3" "tables=$_rp_tables" "snapshot=$4" "base=$5"
+}
+
+# ignored_table_loss DB TABLE SNAPSHOT PIN BASE — print why TABLE is not proven
+# to hold what it held before the flatten; print nothing when it is. Clients
+# write these tables at any time, so added rows and rows changed to something
+# new are not a loss. A missing row is one, and so is a changed row that is back
+# to an older committed value: Dolt records no author for an uncommitted write,
+# so a client's cannot be told from the flatten's.
+ignored_table_loss() {
+  _tl_db="$1"
+  _tl_table="$2"
+  if ! _tl_hash=$(ignored_working_snapshot "$_tl_db" "$_tl_table" 2>/dev/null); then
+    printf 'not served\n'
+    return 0
+  fi
+  case ",$3" in *",$_tl_hash"*) return 0 ;; esac
+  _tl_saved="$ignored_rows_dir/$_tl_db/$_tl_table"
+  _tl_now=$(mktemp -d) || { printf 'not readable\n'; return 0; }
+  if ! ignored_table_state "$_tl_db" "$_tl_table" "$_tl_now/t"; then
+    printf 'not readable\n'
+  elif ! cmp -s "$_tl_saved.schema" "$_tl_now/t.schema"; then
+    printf 'schema changed\n'
+  elif [ ! -f "$_tl_saved.keys" ] || [ ! -f "$_tl_now/t.keys" ]; then
+    printf 'contents changed and it has no primary key\n'
+  elif ! LC_ALL=C comm -23 "$_tl_saved.keys" "$_tl_now/t.keys" > "$_tl_now/missing"; then
+    printf 'rows not comparable\n'
+  elif [ -s "$_tl_now/missing" ]; then
+    printf '%s row(s) missing, hex primary keys: %s\n' "$(($(wc -l < "$_tl_now/missing")))" \
+      "$(sed -n '1,5s/^k//p' "$_tl_now/missing" | tr '\n' ' ')"
+  elif ! LC_ALL=C comm -23 "$_tl_saved.rows" "$_tl_now/t.rows" > "$_tl_now/differ" \
+    || ! sed 's/:.*//' "$_tl_now/differ" | LC_ALL=C sort > "$_tl_now/changed" \
+    || ! ignored_rows_reverted "$_tl_db" "$_tl_table" "$_tl_saved" "$_tl_now/changed" "$4" "$5" > "$_tl_now/back"; then
+    printf 'rows not comparable\n'
+  elif [ -s "$_tl_now/back" ]; then
+    LC_ALL=C sort -u "$_tl_now/back" > "$_tl_now/reverted"
+    printf '%s row(s) back to an older committed value, hex primary keys: %s\n' "$(($(wc -l < "$_tl_now/reverted")))" \
+      "$(sed -n '1,5s/^k//p' "$_tl_now/reverted" | tr '\n' ' ')"
+  fi
+  rm -rf -- "$_tl_now"
+}
+
+# ignored_tables_proven DB — the one gate before the preflight branch is dropped
+# and before full GC. Every ignored table that started committed must still be
+# served, with the same schema and every row it had just before the flatten.
+# The first proof is recorded, so later client deletes do not undo it.
+ignored_tables_proven() {
+  _ip_db="$1"
+  has_compact_marker "$ignored_proof_dir" "$_ip_db" || return 0
+  [ "$(compact_marker_value "$ignored_proof_dir" "$_ip_db" proven || true)" != "1" ] || return 0
+  _ip_tables=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" tables) || return 1
+  _ip_snapshot=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" snapshot) || return 1
+  _ip_pin=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" pin) || return 1
+  _ip_base=$(compact_marker_value "$ignored_proof_dir" "$_ip_db" base) || return 1
+  if [ -z "$_ip_tables" ] || [ -z "$_ip_snapshot" ] || [ -z "$_ip_pin" ] || [ -z "$_ip_base" ]; then
+    printf 'compact: db=%s ignored working-table proof is missing or stale — keeping the preflight branch\n' "$_ip_db" >&2
+    return 1
+  fi
+  for _ip_attempt in 1 2 3; do
+    _ip_bad=""
+    _ip_why=""
+    for _ip_t in $_ip_tables; do
+      _ip_loss=$(ignored_table_loss "$_ip_db" "$_ip_t" "$_ip_snapshot" "$_ip_pin" "$_ip_base") || _ip_loss="not readable"
+      [ -n "$_ip_loss" ] || continue
+      _ip_bad="${_ip_bad:+$_ip_bad }$_ip_t"
+      _ip_why="${_ip_why:+$_ip_why; }$_ip_t: $_ip_loss"
+    done
+    if [ -z "$_ip_bad" ]; then
+      if [ -z "$dry_run" ]; then
+        printf 'proven=1\n' >> "$(compact_marker_path "$ignored_proof_dir" "$_ip_db")" || return 1
+        rm -rf -- "${ignored_rows_dir:?}/${_ip_db:?}"
+      fi
+      return 0
+    fi
+    [ "$_ip_attempt" -eq 3 ] || sleep 1
+  done
+  printf 'compact: db=%s ignored working table(s) [%s] not proven unchanged — keeping the preflight branch, will retry next run (%s)\n' \
+    "$_ip_db" "$_ip_bad" "$_ip_why" >&2
+  return 1
+}
+
 db_value_hash() {
   db="$1"
   # Pinned to the committed root: the bare working-set hash also covers
@@ -1331,6 +1585,66 @@ single_remote_name() {
   db="$1"
   query_single_cell "$db" "remote probe failed" \
     "SELECT name FROM dolt_remotes ORDER BY name LIMIT 1"
+}
+
+remote_url_for() {
+  url_db="$1"
+  url_remote="$2"
+  valid_remote_name "$url_remote" || return 1
+  query_single_cell "$url_db" "remote url probe failed" \
+    "SELECT url FROM dolt_remotes WHERE name = '$url_remote'"
+}
+
+# git_remote_is_empty URL — true when URL names a git-backed Dolt remote whose
+# refs/dolt/data does not exist. A configured remote with no Dolt ref holds no
+# shared history to protect, so the compactor may flatten locally without
+# fetching or pushing to it. Any other transport, a failed/timed-out probe, or
+# a present ref fails closed (returns 1) so the shared-history guard stays.
+git_remote_is_empty() {
+  git_url="$1"
+  case "$git_url" in
+    git+https://*|git+http://*|git+ssh://*|git+git://*)
+      git_url=${git_url#git+}
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  case "$git_url" in
+    ''|-*) return 1 ;;
+  esac
+  command -v git >/dev/null 2>&1 || return 1
+  git_refs=$(run_bounded 10 env GIT_TERMINAL_PROMPT=0 git ls-remote "$git_url" refs/dolt/data 2>/dev/null) || return 1
+  [ -z "$git_refs" ]
+}
+
+# every_remote_has_no_dolt_history DB COUNT — true only when all COUNT
+# configured remotes are proven empty git remotes. One populated or unreadable
+# remote keeps the shared-history guard. A remote that names its own data ref
+# (dolt remote add --ref, stored as params.git_ref) keeps it too: the probe
+# only knows refs/dolt/data.
+every_remote_has_no_dolt_history() {
+  _er_db="$1"
+  _er_count="$2"
+  _er_custom=$(query_single_cell "$_er_db" "remote params probe failed" \
+    "SELECT COUNT(*) FROM dolt_remotes WHERE LOWER(CAST(params AS CHAR)) LIKE '%git_ref%'") || return 1
+  [ "$_er_custom" = "0" ] || return 1
+  _er_rows=$(mktemp)
+  if ! list_remotes "$_er_db" > "$_er_rows"; then
+    rm -f "$_er_rows"
+    return 1
+  fi
+  _er_empty=0
+  _er_tab=$(printf '\t')
+  while IFS="$_er_tab" read -r _er_name _er_url; do
+    if ! git_remote_is_empty "$_er_url" </dev/null; then
+      rm -f "$_er_rows"
+      return 1
+    fi
+    _er_empty=$((_er_empty + 1))
+  done < "$_er_rows"
+  rm -f "$_er_rows"
+  [ "$_er_empty" -eq "$_er_count" ]
 }
 
 # list_remotes emits one "name<TAB>url" line per configured remote, sorted by
@@ -1529,32 +1843,30 @@ preflight_counts() {
   # Remove dolt_ignore'd tables from the committed-root set even if they appear
   # in HEAD (see category 2 in the function comment above for why).
   ignored_patterns_tmp=$(mktemp)
-  dolt_ignore_patterns "$db" > "$ignored_patterns_tmp" || true
-  if [ -s "$ignored_patterns_tmp" ]; then
-    filtered_committed_tmp=$(mktemp)
-    while IFS= read -r ct; do
-      [ -n "$ct" ] || continue
-      ct_matched=0
-      while IFS= read -r pat; do
-        [ -n "$pat" ] || continue
-        case "$ct" in
-          $pat) ct_matched=1; break ;;
-        esac
-      done < "$ignored_patterns_tmp"
-      if [ "$ct_matched" = "1" ]; then
-        preflight_dolt_ignored_tables="$preflight_dolt_ignored_tables $ct"
-      else
-        printf '%s\n' "$ct" >> "$filtered_committed_tmp"
-      fi
-    done < "$committed_tmp"
-    rm -f "$committed_tmp"
-    committed_tmp="$filtered_committed_tmp"
-    if [ -n "$preflight_dolt_ignored_tables" ]; then
-      printf 'compact: db=%s excluding dolt_ignored committed table(s) from flatten verification (force-inlined into HEAD but -Am cannot stage them):%s\n' \
-        "$db" "$preflight_dolt_ignored_tables"
-    fi
+  verdicts_tmp=$(mktemp)
+  if ! dolt_ignore_patterns "$db" > "$ignored_patterns_tmp" \
+    || ! dolt_ignore_verdicts "$ignored_patterns_tmp" "$committed_tmp" > "$verdicts_tmp"; then
+    printf 'compact: db=%s dolt_ignore could not be read — fail\n' "$db" >&2
+    rm -f "$tables_tmp" "$committed_tmp" "$ignored_patterns_tmp" "$verdicts_tmp"
+    return 1
   fi
-  rm -f "$ignored_patterns_tmp"
+  : > "$committed_tmp"
+  while read -r verdict ct; do
+    case "$verdict" in
+      i) preflight_dolt_ignored_tables="$preflight_dolt_ignored_tables $ct" ;;
+      k) printf '%s\n' "$ct" >> "$committed_tmp" ;;
+      *)
+        printf 'compact: db=%s cannot tell whether dolt_ignore covers committed table=%s (conflicting or unreadable patterns) — fail\n' "$db" "$ct" >&2
+        rm -f "$tables_tmp" "$committed_tmp" "$ignored_patterns_tmp" "$verdicts_tmp"
+        return 1
+        ;;
+    esac
+  done < "$verdicts_tmp"
+  if [ -n "$preflight_dolt_ignored_tables" ]; then
+    printf 'compact: db=%s excluding dolt_ignored committed table(s) from flatten verification (force-inlined into HEAD but -Am cannot stage them):%s\n' \
+      "$db" "$preflight_dolt_ignored_tables"
+  fi
+  rm -f "$ignored_patterns_tmp" "$verdicts_tmp"
   preflight_failed=0
   while IFS= read -r t; do
     [ -n "$t" ] || continue
@@ -1915,8 +2227,8 @@ db_root_drift_within_verified_tables() {
             # Category 2, drop direction. -Am cannot stage a dolt_ignore'd
             # table, so the flatten's DOLT_RESET('--soft') un-tracks it and the
             # flatten commit DROPS it. The diff is a deletion by construction,
-            # so diff_is_additive_only can never admit it -- see the comment on
-            # this function for why that is not evidence of corruption.
+            # so diff_is_additive_only can never admit it. The caller must
+            # separately prove the working table survived before unpinning.
             drift_dropped_ignored_tables="$drift_dropped_ignored_tables $drift_t"
             ;;
           *)
@@ -2815,11 +3127,13 @@ live_gate_fail() {
   return 0
 }
 
-# live_session_count DB — prints how many sessions are connected to DB. The
-# probe selects no database (no --use-db), so its own connection is not counted
-# in information_schema.processlist. Reads the same information_schema.processlist
-# surface as ProbeLiveSessions in cmd/gc/dolt_cleanup_drop.go, filtered to one
-# database. Any error, timeout, or non-numeric answer returns non-zero.
+# live_session_count DB — prints how many sessions connected to DB are actively
+# executing a write or other non-read statement. The probe selects no database
+# (no --use-db), so its own connection is not counted. Idle connections
+# (command='Sleep') and read-only SELECT/SHOW/DESCRIBE/EXPLAIN queries are
+# tolerated: a managed server always has idle connections from the controller
+# and agents, so requiring zero sessions made scheduled GC never run. Any
+# error, timeout, or non-numeric answer returns non-zero.
 live_session_count() {
   probe_db="$1"
   valid_database_name "$probe_db" || return 1
@@ -2827,7 +3141,7 @@ live_session_count() {
   probe_out=$(run_bounded "$live_session_probe_timeout" \
     dolt --host "$host" --port "$GC_DOLT_PORT" \
     --user "$GC_DOLT_USER" --no-tls \
-    sql -r tabular -q "SELECT COUNT(*) FROM information_schema.processlist WHERE db = '$probe_db'") || return 1
+    sql -r tabular -q "SELECT COUNT(*) FROM information_schema.processlist WHERE db = '$probe_db' AND command <> 'Sleep' AND NOT (LOWER(COALESCE(info, '')) REGEXP '^[[:space:]]*(select|show|describe|desc|explain)([[:space:]]|$)')") || return 1
   probe_count=$(printf '%s\n' "$probe_out" | awk 'NR==4 {gsub(/[| ]/, ""); print; exit}')
   case "$probe_count" in
     ""|*[!0-9]*) return 1 ;;
@@ -2837,39 +3151,58 @@ live_session_count() {
 
 # gc_live_session_gate DB — run immediately before every CALL DOLT_GC. DOLT_GC
 # also collects dolt_ignore'd tables (mail, wisps) that no retention policy
-# protects, so GC only runs on a database no session is connected to. Returns
-# 0 to proceed, 1 when sessions are connected (a routine skip), 2 when the
-# probe failed (fail-closed: not confirmed quiescent is not quiescent).
-# --force logs and proceeds in both cases.
+# protects, so the gate waits for a short quiet window with no session actively
+# writing or running a non-read statement. Idle connections do not block: the
+# live-session count above only counts active non-read queries. A session
+# inside an open transaction shows Sleep between statements and so counts as
+# idle; that is safe only under Dolt's default session-aware GC, which keeps
+# what live sessions reference. Do not switch the server to the
+# kill_connections GC mode without tightening this gate. One quiet sample is
+# enough to proceed. The probe is
+# retried live_quiesce_attempts times, live_quiesce_delay seconds apart.
+# Returns 0 to proceed, 1 when writers stay active (a routine skip), 2 when the
+# probe failed (fail-closed: not confirmed quiet is not quiet). --force logs
+# and proceeds in both cases.
 #
-# This is a point-in-time check, not a lock: a session can connect between the
-# probe and the CALL DOLT_GC that follows, and nothing here fences it. The
-# conservative any-connection bar lowers the odds; retries give a busy database
-# another chance to be seen idle. Neither closes the window.
+# This is a point-in-time check, not a lock: a session can start writing
+# between the probe and the CALL DOLT_GC that follows, and nothing here fences
+# it. The quiet-window poll lowers the odds; it does not close the window.
 gc_live_session_gate() {
   gate_db="$1"
-  gate_rc=0
-  gate_err_tmp=$(mktemp)
-  gate_count=$(live_session_count "$gate_db" 2>"$gate_err_tmp") || gate_rc=$?
-  if [ "$gate_rc" -ne 0 ]; then
-    emit_error_file "$gate_db" "$gate_err_tmp"
+  gate_attempt=1
+  while :; do
+    gate_rc=0
+    gate_err_tmp=$(mktemp)
+    gate_count=$(live_session_count "$gate_db" 2>"$gate_err_tmp") || gate_rc=$?
+    if [ "$gate_rc" -ne 0 ]; then
+      emit_error_file "$gate_db" "$gate_err_tmp"
+      rm -f "$gate_err_tmp"
+      if [ "$force_gc" = "1" ]; then
+        printf 'compact: db=%s live-session probe failed rc=%s — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_rc" >&2
+        return 0
+      fi
+      printf 'compact: db=%s live-session probe failed rc=%s — cannot confirm the database is quiescent, skipping DOLT_GC; re-run with --force to override\n' \
+        "$gate_db" "$gate_rc" >&2
+      return 2
+    fi
     rm -f "$gate_err_tmp"
-    if [ "$force_gc" = "1" ]; then
-      printf 'compact: db=%s live-session probe failed rc=%s — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_rc" >&2
+    if [ "$gate_count" -eq 0 ]; then
+      if [ "$gate_attempt" -gt 1 ]; then
+        printf 'compact: db=%s quiet window reached after %s attempt(s) — proceeding with DOLT_GC\n' \
+          "$gate_db" "$gate_attempt" >&2
+      fi
       return 0
     fi
-    printf 'compact: db=%s live-session probe failed rc=%s — cannot confirm the database is quiescent, skipping DOLT_GC; re-run with --force to override\n' \
-      "$gate_db" "$gate_rc" >&2
-    return 2
-  fi
-  rm -f "$gate_err_tmp"
-  [ "$gate_count" -gt 0 ] || return 0
+    [ "$gate_attempt" -lt "$live_quiesce_attempts" ] || break
+    gate_attempt=$((gate_attempt + 1))
+    sleep "$live_quiesce_delay"
+  done
   if [ "$force_gc" = "1" ]; then
-    printf 'compact: db=%s %s live session(s) connected — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_count" >&2
+    printf 'compact: db=%s %s live session(s) connected and active — running DOLT_GC anyway (--force)\n' "$gate_db" "$gate_count" >&2
     return 0
   fi
-  printf 'compact: db=%s %s live session(s) connected — skipping DOLT_GC to protect dolt_ignore'"'"'d tables; re-run with --force to override\n' \
-    "$gate_db" "$gate_count" >&2
+  printf 'compact: db=%s %s live session(s) connected and active after %s attempt(s) — skipping DOLT_GC to protect dolt_ignore'"'"'d tables; re-run with --force to override\n' \
+    "$gate_db" "$gate_count" "$gate_attempt" >&2
   return 1
 }
 
@@ -3099,6 +3432,31 @@ reconcile_backup_remotes() {
   return 0
 }
 
+# head_before_reset_to DB COMMIT — the commit the branch held just before its
+# newest move to COMMIT, from the reflog; empty when unknown.
+head_before_reset_to() {
+  _hb_out=$(mktemp)
+  if dolt_query "$1" "SELECT commit_hash FROM dolt_reflog('main') LIMIT 20" >"$_hb_out" 2>/dev/null; then
+    awk -v t="$2" '{gsub(/[| ]/, "")} found {print; exit} $0 == t {found = 1}' "$_hb_out"
+  fi
+  rm -f "$_hb_out"
+}
+
+# squashed_commit DB BASE PIN — what the newest reset to BASE squashed: past the
+# preflight commit PIN when a writer committed after the pin, else PIN.
+squashed_commit() {
+  _sq=$(head_before_reset_to "$1" "$2")
+  case "$_sq" in
+    ''|*[!A-Za-z0-9]*) _sq="$3" ;;
+  esac
+  if [ "$_sq" != "$3" ]; then
+    _sq_common=$(query_single_cell "$1" "squashed commit ancestry probe failed" \
+      "SELECT DOLT_MERGE_BASE('$3', '$_sq')") || return 1
+    [ "$_sq_common" = "$3" ] || _sq="$3"
+  fi
+  printf '%s\n' "$_sq"
+}
+
 restore_head_if_current() {
   db="$1"
   head="$2"
@@ -3117,9 +3475,11 @@ restore_head_if_current() {
     return 1
   fi
 
+  # --soft moves only the branch pointer. The working set, including anything
+  # a concurrent writer has not committed yet, stays as it is.
   restore_rc=0
   restore_err_tmp=$(mktemp)
-  dolt_query "$db" "CALL DOLT_RESET('--hard', '$head')" >/dev/null 2>"$restore_err_tmp" || restore_rc=$?
+  dolt_query "$db" "CALL DOLT_RESET('--soft', '$head')" >/dev/null 2>"$restore_err_tmp" || restore_rc=$?
   if [ "$restore_rc" -ne 0 ]; then
     printf 'compact: db=%s restore to pre-flatten HEAD=%s failed rc=%s — manual repair required\n' \
       "$db" "$head" "$restore_rc" >&2
@@ -3127,7 +3487,32 @@ restore_head_if_current() {
     rm -f "$restore_err_tmp"
     return 1
   fi
+  # A commit that landed between the HEAD check and the reset is no longer on
+  # the branch. Go back to it: a restore never drops a commit.
+  restore_target="$head"
+  restore_from="$expected_current"
+  for restore_attempt in 1 2 3; do
+    restore_dropped=$(head_before_reset_to "$db" "$restore_target")
+    case "$restore_dropped" in
+      ''|*[!A-Za-z0-9]*) break ;;
+    esac
+    [ "$restore_dropped" != "$restore_from" ] || break
+    if ! dolt_query "$db" "CALL DOLT_RESET('--soft', '$restore_dropped')" >/dev/null 2>"$restore_err_tmp"; then
+      printf 'compact: db=%s commit=%s landed during the restore and could not be put back (attempt %s) — manual repair required\n' \
+        "$db" "$restore_dropped" "$restore_attempt" >&2
+      emit_error_file "$db" "$restore_err_tmp"
+      rm -f "$restore_err_tmp"
+      return 1
+    fi
+    restore_from="$restore_target"
+    restore_target="$restore_dropped"
+  done
   rm -f "$restore_err_tmp"
+  if [ "$restore_target" != "$head" ]; then
+    printf 'compact: db=%s a commit landed while restoring pre-flatten HEAD=%s after %s; HEAD left at that commit=%s, older history stays on the preflight branch — manual repair required\n' \
+      "$db" "$head" "$reason" "$restore_target" >&2
+    return 1
+  fi
 
   restored_head=$(head_commit "$db" || true)
   if [ "$restored_head" != "$head" ]; then
@@ -3157,6 +3542,196 @@ preserve_head_after_integrity_failure() {
   printf 'compact: db=%s leaving post-flatten HEAD=%s in place after integrity failure; manual repair required before compaction or GC to avoid discarding possible writer data\n' \
     "$db" "${current_head:-<empty>}" >&2
   return 0
+}
+
+# restore_interrupted_flatten DB — a run killed between the flatten's reset
+# and its commit leaves HEAD at the watermark with the pinned preflight branch
+# still ahead of it. Move HEAD back to what that reset left behind.
+restore_interrupted_flatten() {
+  db="$1"
+  interrupted_ref=$(preflight_evidence_ref "$db") || return 0
+  valid_branch_name "$interrupted_ref" || return 0
+  interrupted_head=$(query_single_cell "$db" "preflight branch probe failed" \
+    "SELECT hash FROM dolt_branches WHERE name = '$interrupted_ref'") || return 1
+  case "$interrupted_head" in
+    ''|*[!A-Za-z0-9]*) return 0 ;;
+  esac
+  interrupted_base=$(compact_base_tag_hash "$db") || return 1
+  [ -n "$interrupted_base" ] && [ "$interrupted_head" != "$interrupted_base" ] || return 0
+  interrupted_now=$(head_commit "$db") || return 1
+  [ "$interrupted_now" = "$interrupted_base" ] || return 0
+  interrupted_head=$(squashed_commit "$db" "$interrupted_base" "$interrupted_head") || return 1
+  if [ -n "$dry_run" ]; then
+    printf 'compact: db=%s an earlier flatten was interrupted — dry-run (would restore HEAD=%s)\n' \
+      "$db" "$interrupted_head"
+    return 0
+  fi
+  restore_head_if_current "$db" "$interrupted_head" "$interrupted_base" "interrupted flatten"
+}
+
+# commit_value DB COMMIT — database value hash (data and schema) at COMMIT.
+commit_value() {
+  query_single_cell "$1" "database value probe at commit $2 failed" \
+    "USE \`$1/$2\`; SELECT DOLT_HASHOF_DB('HEAD')"
+}
+
+# A probe-only marker is not evidence of a difference. Clear it only when
+# the pinned commit is the one named by the marker and current HEAD's schema
+# and rows match it, not merely an ancestor or an earlier flatten commit.
+clear_probe_quarantine_if_equal() {
+  _pq_db="$1"
+  _pq_pin="$2"
+  _pq_head="$3"
+  has_compact_marker "$quarantine_dir" "$_pq_db" || return 0
+  _pq_reason=$(compact_marker_value "$quarantine_dir" "$_pq_db" reason || true)
+  case "$_pq_reason" in
+    "post-flatten HEAD probe failed"|"post-flatten row count probe failed"|"post-flatten table value hash probe failed"|"post-flatten table list probe failed"|"post-flatten value hash probe failed"|"post-flatten value hash probe returned empty value")
+      [ "$(compact_marker_value "$quarantine_dir" "$_pq_db" flatten_preflight_head || true)" = "$_pq_pin" ] || return 0
+      if [ "$_pq_pin" != "$_pq_head" ]; then
+        _pq_before=$(commit_value "$_pq_db" "$_pq_pin") || return 1
+        _pq_after=$(commit_value "$_pq_db" "$_pq_head") || return 1
+        [ -n "$_pq_before" ] && [ "$_pq_before" = "$_pq_after" ] || return 0
+      fi
+      [ -z "$dry_run" ] || return 0
+      _pq_marker=$(compact_marker_path "$quarantine_dir" "$_pq_db")
+      _pq_created=$(compact_marker_value "$quarantine_dir" "$_pq_db" created_at || true)
+      clear_compact_marker "$quarantine_dir" "$_pq_db" || return 1
+      printf 'compact: db=%s probe-only quarantine marker auto-cleared — HEAD is equal to pinned commit %s (%s)\n' \
+        "$_pq_db" "$_pq_pin" "$_pq_reason" >&2
+      emit_compact_quarantine_event "$_pq_db" "compact-quarantine-autoclear" "$_pq_marker" "$_pq_reason" "$_pq_created"
+      mail_compact_quarantine_alert "$_pq_db" "compact-quarantine-autoclear" "$_pq_marker" "$_pq_reason" "$_pq_created" || true
+      ;;
+  esac
+  return 0
+}
+
+# check_preflight_branch DB — the preflight branch may hold the only copy of
+# history a flatten squashed: a run can die between the flatten commit and its
+# comparison, or defer on a writer. No run moves or drops it before proving that
+# HEAD's history still has that state: HEAD contains the commit, or HEAD or the
+# first commit after the watermark has the same database value as that commit
+# or as the later one the flatten squashed (reflog). Otherwise the database is
+# quarantined and the branch stays for the operator.
+check_preflight_branch() {
+  db="$1"
+  pb_ref=$(preflight_evidence_ref "$db") || return 0
+  valid_branch_name "$pb_ref" || return 0
+  pb_pin=$(query_single_cell "$db" "preflight branch probe failed" \
+    "SELECT hash FROM dolt_branches WHERE name = '$pb_ref'") || return 1
+  if [ -z "$pb_pin" ]; then
+    [ -n "$dry_run" ] || clear_ignored_proof "$db"
+    return 0
+  fi
+  pb_head=$(head_commit "$db") || return 1
+  case "$pb_pin$pb_head" in
+    *[!A-Za-z0-9]*)
+      printf 'compact: db=%s preflight branch probe returned invalid commit=%s HEAD=%s — fail\n' \
+        "$db" "$pb_pin" "$pb_head" >&2
+      return 1
+      ;;
+  esac
+  [ -n "$pb_head" ] || return 1
+
+  # A previous run proved the committed changes but could not prove the
+  # ignored working tables. Never replace its original snapshot with a
+  # post-flatten one, or with the (possibly stale) rows on the pinned branch.
+  if has_compact_marker "$ignored_proof_dir" "$db"; then
+    pb_common=$(query_single_cell "$db" "preflight branch ancestry probe failed" \
+      "SELECT DOLT_MERGE_BASE('$pb_pin', '$pb_head')") || return 1
+    if [ "$pb_common" = "$pb_pin" ]; then
+      # HEAD still holds the pinned commit: no flatten took history away.
+      [ -n "$dry_run" ] || clear_ignored_proof "$db"
+    else
+      pb_original=$(compact_marker_value "$ignored_proof_dir" "$db" pin) || return 1
+      if [ "$pb_original" != "$pb_pin" ]; then
+        printf 'compact: db=%s ignored working-table proof is missing or stale — keeping the preflight branch\n' "$db" >&2
+        return 1
+      fi
+      if ! ignored_tables_proven "$db"; then
+        # Only compaction stops; the next run compares again.
+        if has_compact_marker "$quarantine_dir" "$db"; then
+          report_existing_quarantine "$db"
+          return 1
+        fi
+        pb_waiting=1
+        return 0
+      fi
+      # Set by a flatten whose only drift was ignored tables leaving the commit.
+      pb_verified=$(compact_marker_value "$ignored_proof_dir" "$db" verified_head) || return 1
+      if [ -n "$pb_verified" ]; then
+        case "$pb_verified" in *[!A-Za-z0-9]*) return 1 ;; esac
+        pb_ancestor=$(query_single_cell "$db" "verified flatten ancestry probe failed" \
+          "SELECT DOLT_MERGE_BASE('$pb_verified', '$pb_head')") || return 1
+        if [ "$pb_ancestor" != "$pb_verified" ]; then
+          printf 'compact: db=%s verified flatten HEAD is no longer in current history — keeping the preflight branch\n' "$db" >&2
+          return 1
+        fi
+        if ! has_compact_marker "$quarantine_dir" "$db"; then
+          printf 'compact: db=%s ignored working table(s) [%s] match the preflight snapshot%s\n' \
+            "$db" "$(compact_marker_value "$ignored_proof_dir" "$db" tables)" "${dry_run:+ — dry-run (would drop the preflight branch)}"
+          [ -n "$dry_run" ] || unpin_preflight_evidence "$db" || return 1
+          return 0
+        fi
+      fi
+    fi
+  fi
+
+  clear_probe_quarantine_if_equal "$db" "$pb_pin" "$pb_head" || return 1
+  [ "$pb_pin" != "$pb_head" ] || return 0
+  pb_common=$(query_single_cell "$db" "preflight branch ancestry probe failed" \
+    "SELECT DOLT_MERGE_BASE('$pb_pin', '$pb_head')") || return 1
+  [ "$pb_common" != "$pb_pin" ] || return 0
+
+  pb_kept=$(commit_value "$db" "$pb_pin") || return 1
+  pb_found=$(commit_value "$db" "$pb_head") || return 1
+  if [ -z "$pb_kept" ]; then
+    printf 'compact: db=%s database value probe at commit %s returned empty value — fail\n' "$db" "$pb_pin" >&2
+    return 1
+  fi
+  if [ "$pb_found" != "$pb_kept" ]; then
+    pb_base=$(compact_base_tag_hash "$db") || return 1
+    if [ -n "$pb_base" ]; then
+      pb_first=$(query_single_cell "$db" "flatten commit probe failed" \
+        "SELECT l.commit_hash FROM DOLT_LOG('$pb_base..$pb_head') l JOIN dolt_commit_ancestors a ON a.commit_hash = l.commit_hash WHERE a.parent_hash = '$pb_base' LIMIT 1") || return 1
+      if [ -n "$pb_first" ]; then
+        pb_found=$(commit_value "$db" "$pb_first") || return 1
+      fi
+      if [ "$pb_found" != "$pb_kept" ]; then
+        pb_squashed=$(squashed_commit "$db" "$pb_base" "$pb_pin") || return 1
+        if [ "$pb_squashed" != "$pb_pin" ]; then
+          pb_kept=$(commit_value "$db" "$pb_squashed") || return 1
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$pb_found" = "$pb_kept" ]; then
+    # Under a quarantine marker the marker logic owns the branch: its auto-clear
+    # reads the old history there.
+    ! has_compact_marker "$quarantine_dir" "$db" || return 0
+    if [ -n "$dry_run" ]; then
+      printf 'compact: db=%s preflight branch=%s is proven equal to HEAD history — dry-run (would drop it)\n' "$db" "$pb_ref"
+      return 0
+    fi
+    unpin_preflight_evidence "$db"
+    printf 'compact: db=%s preflight branch=%s commit=%s is proven equal to HEAD history — dropped\n' \
+      "$db" "$pb_ref" "$pb_pin"
+    return 0
+  fi
+
+  printf 'compact: db=%s preflight branch=%s commit=%s is not proven equal to HEAD=%s — keeping the branch, quarantine. Compare them with DOLT_DIFF; to accept HEAD delete the branch and the quarantine marker\n' \
+    "$db" "$pb_ref" "$pb_pin" "$pb_head" >&2
+  [ -z "$dry_run" ] || return 1
+  # An existing marker keeps its evidence. Either way the quarantine is
+  # reported here, so alerts keep their cadence and no auto-clear runs.
+  if ! has_compact_marker "$quarantine_dir" "$db"; then
+    head="$pb_pin"
+    flatten_head="$pb_head"
+    flatten_preflight_ref="$pb_ref"
+    write_quarantine_marker "$db" "preflight branch not proven equal to HEAD" || return 1
+  fi
+  report_existing_quarantine "$db"
+  return 1
 }
 
 preserve_head_after_writer_race_defer() {
@@ -3547,6 +4122,7 @@ flatten_database() {
   writer_race_detected=0
   preflight_excluded_tables=""
   integrity_defer_blocked_by=""
+  remote_has_no_dolt_history=""
 
   if [ -n "$only_dbs" ]; then
     case ",$only_dbs," in
@@ -3563,6 +4139,14 @@ flatten_database() {
     record_disk_hold "$db" "$recovery_marker_gone_hold"
     return 0
   fi
+
+  # Before the marker logic, which can clear a marker and drop the branch:
+  # history the branch may be the only copy of is never moved or dropped
+  # without the proof in check_preflight_branch.
+  restore_interrupted_flatten "$db" || return 1
+  pb_waiting=0
+  check_preflight_branch "$db" || return 1
+  [ "$pb_waiting" != "1" ] || return 0
 
   if has_compact_marker "$quarantine_dir" "$db"; then
     quarantine_marker=$(compact_marker_path "$quarantine_dir" "$db")
@@ -3582,7 +4166,8 @@ flatten_database() {
           autoclear_diff_from="$autoclear_marker_ref"
         fi
         autoclear_preserved_tables_tmp=$(mktemp)
-        if autoclear_current_head=$(head_commit "$db") && [ -n "$autoclear_current_head" ] && \
+        autoclear_current_head=$(head_commit "$db" || true)
+        if [ -n "$autoclear_current_head" ] && \
            diff_stat_preserved_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" > "$autoclear_preserved_tables_tmp" && \
            db_root_drift_within_verified_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" "$autoclear_preserved_tables_tmp"; then
           rm -f "$autoclear_preserved_tables_tmp"
@@ -3593,7 +4178,7 @@ flatten_database() {
           rm -f "$quarantine_marker"
           # Preservation is proven, so the evidence branch has done its job;
           # drop it so it stops holding the orphaned pre-flatten graph.
-          unpin_preflight_evidence "$db"
+          unpin_preflight_evidence "$db" || true
         else
           rm -f "$autoclear_preserved_tables_tmp"
           printf 'compact: db=%s cannot auto-clear integrity quarantine marker — preservation proof did not confirm drift is confined to content-preserved, verified tables (reason=%s)\n' \
@@ -3635,8 +4220,22 @@ flatten_database() {
         printf 'compact: db=%s remote probe returned empty name — refusing flatten\n' "$db" >&2
         return 1
       fi
-      compact_shared_history_database "$db" "$guard_remote_count" "$guard_remote"
-      return $?
+      if ! every_remote_has_no_dolt_history "$db" "$guard_remote_count"; then
+        compact_shared_history_database "$db" "$guard_remote_count" "$guard_remote"
+        return $?
+      fi
+      # A deferred GC or push marker was written by a run that had (or may have
+      # had) a populated remote. Replaying it here would push without opt-in,
+      # so handle it exactly as the shared-history guard does.
+      if has_compact_marker "$pending_gc_dir" "$db" || has_compact_marker "$pending_push_dir" "$db"; then
+        printf 'compact: db=%s remote=%s has no Dolt history but a deferred GC or push marker exists — handling as shared history\n' \
+          "$db" "$guard_remote"
+        compact_shared_history_database "$db" "$guard_remote_count" "$guard_remote"
+        return $?
+      fi
+      remote_has_no_dolt_history="$guard_remote"
+      printf 'compact: db=%s remote=%s remotes=%s — remote has no Dolt history (refs/dolt/data absent); flattening locally without fetch or push\n' \
+        "$db" "$guard_remote" "$guard_remote_count"
     fi
   fi
 
@@ -3915,6 +4514,9 @@ flatten_database() {
   expected_remote_head_verified=0
   if no_sync_database "$db"; then
     printf 'compact: db=%s remote sync disabled (.no-sync) — compacting locally only\n' "$db"
+  elif [ -n "$remote_has_no_dolt_history" ]; then
+    printf 'compact: db=%s remote=%s has no Dolt history — compacting locally only\n' \
+      "$db" "$remote_has_no_dolt_history"
   elif probed_remote=$(select_remote "$db"); then
     remote="$probed_remote"
   else
@@ -4082,6 +4684,22 @@ flatten_database() {
 
   live_gate_arm "$db" "flatten" "$head"
 
+  ignored_working_before=""
+  if [ -n "$preflight_dolt_ignored_tables" ]; then
+    if ! ignored_working_before=$(ignored_working_snapshot "$db" "$preflight_dolt_ignored_tables"); then
+      printf 'compact: db=%s ignored working tables could not be captured — aborting before flatten\n' "$db" >&2
+      rm -f "$preflight_tmp"
+      return 1
+    fi
+    if ! record_ignored_proof "$db" "${preflight_dolt_ignored_tables# }" "$head" "$ignored_working_before" "$flatten_base"; then
+      printf 'compact: db=%s ignored working tables could not be captured — aborting before flatten\n' "$db" >&2
+      rm -f "$preflight_tmp"
+      return 1
+    fi
+  else
+    clear_ignored_proof "$db"
+  fi
+
   # Soft-reset to the watermark + commit-everything is the flatten
   # transaction. Both run in a single dolt sql invocation so the session keeps
   # the USE selection across the two CALLs. History at or before the watermark
@@ -4108,6 +4726,11 @@ flatten_database() {
     rm -f "$preflight_tmp"
     return 1
   fi
+
+  # Compare now, while the fewest client writes lie between. A failure does not
+  # end the run: the checks below still apply, and the same gate in
+  # unpin_preflight_evidence keeps the branch.
+  ignored_tables_proven "$db" || true
 
   flatten_head=$(head_commit "$db" || true)
   if [ -z "$flatten_head" ]; then
@@ -4399,14 +5022,24 @@ flatten_database() {
       # belongs to one of those categories; defer exactly as the proven
       # writer-race paths do. Anything else stays quarantined.
       if db_root_drift_within_verified_tables "$db" "$(preflight_diff_from "$head")" "$flatten_head" "$preflight_tmp"; then
-        printf 'compact: db=%s committed-root drift confined to verified table(s) [%s], first-committed unversioned table(s) [%s] and dropped dolt_ignore'"'"'d table(s) [%s] via DOLT_DIFF_STAT(%s..%s) with per-table verification passed — absorbed working-set state committed by the flatten, not corruption; deferring, will retry next run\n' \
-          "$db" "${db_root_drift_proven_tables:-}" "${db_root_drift_first_committed_tables:-}" "${db_root_drift_dropped_ignored_tables:-}" "$(preflight_diff_from "$head")" "$flatten_head" >&2
         if ! defer_writer_race_after_flatten "$db" "$flatten_head" \
           "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
           "$compacted_from_head" "$local_branch" "$remote_branch"; then
           rm -f "$preflight_tmp"
           return 1
         fi
+        # Committed diff alone says nothing about the ignored tables now
+        # served only by the working set. Record that nothing else drifted, so
+        # a later run can drop the branch once they are proven.
+        if [ -n "$db_root_drift_dropped_ignored_tables" ]; then
+          if ! printf 'verified_head=%s\n' "$flatten_head" >> "$(compact_marker_path "$ignored_proof_dir" "$db")"; then
+            rm -f "$preflight_tmp"
+            return 1
+          fi
+        fi
+        printf 'compact: db=%s committed-root drift confined to verified table(s) [%s], first-committed unversioned table(s) [%s] and dropped dolt_ignore'"'"'d table(s) [%s] via DOLT_DIFF_STAT(%s..%s) with per-table verification passed — absorbed working-set state committed by the flatten, not corruption; deferring, will retry next run\n' \
+          "$db" "${db_root_drift_proven_tables:-}" "${db_root_drift_first_committed_tables:-}" "${db_root_drift_dropped_ignored_tables:-}" "$(preflight_diff_from "$head")" "$flatten_head" >&2
+        unpin_preflight_evidence "$db" || true
         rm -f "$preflight_tmp"
         return 0
       fi
@@ -4449,6 +5082,8 @@ flatten_database() {
       rm -f "$preflight_tmp"
       return 1
     fi
+    # Every table matched the preflight snapshot: the old history is proven.
+    unpin_preflight_evidence "$db" || true
     rm -f "$preflight_tmp"
     return 0
   fi
@@ -4460,7 +5095,12 @@ flatten_database() {
   # Integrity passed, so the preflight commit is no longer needed as
   # review evidence. Drop the pin before full GC so the flatten's
   # orphaned graph (including that commit) can actually be reclaimed.
-  unpin_preflight_evidence "$db"
+  if ! unpin_preflight_evidence "$db"; then
+    write_pending_gc_marker "$db" "ignored working tables not proven; full GC deferred" \
+      "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
+      "$compacted_from_head" "$local_branch" "$remote_branch" || return 1
+    return 0
+  fi
 
   # A bare CALL DOLT_GC('--archive-level=0') only reclaims working-set chunks —
   # the bulk of the orphaned history lives in noms/oldgen/ archives that
