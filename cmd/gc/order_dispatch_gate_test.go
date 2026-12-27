@@ -90,10 +90,12 @@ func (s *slowGateReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 		s.mu.Unlock()
 	}()
 	countAndDelayGateQuery(&s.mu, &s.gateCalls, 0)
+	// A held read answers with what the store held when it started.
+	items, err := s.Store.List(q)
 	if hold != nil {
 		<-hold
 	}
-	return s.Store.List(q)
+	return items, err
 }
 
 func (s *slowGateReadStore) setGateHold(hold chan struct{}) {
@@ -137,9 +139,7 @@ func seedNotDueOrder(t *testing.T, store beads.Store, now time.Time) []orders.Or
 // TestOrderDispatchGateAnswersFromFreshSharedReadWhenRefreshIsSlow covers the
 // gc-aq66vb contract for a read slower than orderGateTimeout: once a finished
 // answer is in hand, the next tick's gate answers from it after the short
-// refresh grace instead of timing out for the full gate bound. Before this
-// change the slow refresh timed the non-idempotent order's gate out and the
-// due order was skipped.
+// refresh grace instead of timing out for the full gate bound.
 func TestOrderDispatchGateAnswersFromFreshSharedReadWhenRefreshIsSlow(t *testing.T) {
 	prevTimeout := orderGateTimeout
 	prevAge := orderGateMaxAnswerAge
@@ -253,12 +253,92 @@ func TestOrderDispatchSharedGateCacheMaxAgeAndTrackingOverlay(t *testing.T) {
 		t.Fatal("a finished read exactly at orderGateMaxAnswerAge must still answer (max age is inclusive)")
 	}
 
-	cache.markTrackingOpen(key, "order-x", now)
+	cache.markTrackingOpen("order-x", "bead-1", now)
 	entries, ok := cache.lookup(key, now)
 	if !ok {
 		t.Fatal("fresh snapshot vanished after overlay")
 	}
 	if got := entries["order-x"]; !got.openTracking || !got.openWorkTracking {
 		t.Fatalf("overlay summary = %+v, want both open flags set", got)
+	}
+}
+
+// gatedExecDispatcher builds a dispatcher with one cooldown order whose exec
+// runs until finishRun is called, and fills the shared gate cache with a first,
+// not yet due tick at now.
+func gatedExecDispatcher(t *testing.T, now time.Time) (ad orderDispatcher, store *slowGateReadStore, cityPath string, finishRun func()) {
+	t.Helper()
+	prevTimeout := orderGateTimeout
+	orderGateTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { orderGateTimeout = prevTimeout })
+
+	store = &slowGateReadStore{Store: &createdAtOverrideStore{Store: beads.NewMemStore()}}
+	release := make(chan struct{})
+	finishRun = sync.OnceFunc(func() { close(release) })
+	t.Cleanup(finishRun)
+	execRun := func(context.Context, string, string, []string) ([]byte, error) {
+		<-release
+		return nil, nil
+	}
+	ad = buildOrderDispatcherFromListExec(seedNotDueOrder(t, store, now), store, nil, execRun, nil)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+	cityPath = t.TempDir()
+	ad.dispatch(context.Background(), cityPath, now)
+	awaitCond(t, func() bool { return sharedGateCacheLen(ad.(*memoryOrderDispatcher).sharedGateIndex()) > 0 }, "shared gate read to finish")
+	awaitCond(t, store.gateReadsIdle, "first gate read to finish")
+	return ad, store, cityPath, finishRun
+}
+
+// dispatchWithSlowRead runs one tick whose gate read outlasts the tick, then
+// lets the read finish and be cached.
+func dispatchWithSlowRead(t *testing.T, ad orderDispatcher, store *slowGateReadStore, cityPath string, now time.Time) {
+	t.Helper()
+	hold := make(chan struct{})
+	store.setGateHold(hold)
+	ad.dispatch(context.Background(), cityPath, now)
+	store.setGateHold(nil)
+	close(hold)
+	awaitCond(t, store.gateReadsIdle, "held gate read to finish")
+}
+
+// A refresh that started before a dispatch and finishes after it does not show
+// the run's tracking bead, and must not let the order run a second time.
+func TestOrderDispatchRefreshStartedBeforeDispatchKeepsRunOpen(t *testing.T) {
+	now := time.Now()
+	ad, store, cityPath, finishRun := gatedExecDispatcher(t, now)
+
+	dispatchWithSlowRead(t, ad, store, cityPath, now.Add(31*time.Minute))
+	if got := len(trackingBeads(t, store, "order-run:test-order")); got != 2 {
+		t.Fatalf("dispatch tick: order-run beads = %d, want seed + tracking bead", got)
+	}
+
+	// The run is still going, and the cached read is the one from before it.
+	dispatchWithSlowRead(t, ad, store, cityPath, now.Add(2*time.Hour))
+	if got := len(trackingBeads(t, store, "order-run:test-order")); got != 2 {
+		t.Fatalf("next tick: order-run beads = %d, want no second run while the first is in flight", got)
+	}
+	finishRun()
+	ad.drain(context.Background())
+}
+
+// A cached read that caught a run's tracking bead open must not suppress the
+// order once that run has finished, however slow the next refresh is.
+func TestOrderDispatchFinishedRunDoesNotSuppressThroughCachedRead(t *testing.T) {
+	now := time.Now()
+	ad, store, cityPath, finishRun := gatedExecDispatcher(t, now)
+
+	ad.dispatch(context.Background(), cityPath, now.Add(31*time.Minute))
+	// This tick's read sees the tracking bead of the run in flight.
+	ad.dispatch(context.Background(), cityPath, now.Add(2*time.Hour))
+	awaitCond(t, store.gateReadsIdle, "gate read of the open run to finish")
+	finishRun()
+	ad.drain(context.Background())
+
+	dispatchWithSlowRead(t, ad, store, cityPath, now.Add(3*time.Hour))
+	ad.drain(context.Background())
+	if got := len(trackingBeads(t, store, "order-run:test-order")); got != 3 {
+		t.Fatalf("order-run beads = %d, want seed + two runs (a finished run must not suppress the order)", got)
 	}
 }

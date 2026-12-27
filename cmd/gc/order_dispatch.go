@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -400,12 +401,9 @@ type memoryOrderDispatcher struct {
 	gateBackoffUntil    map[string]time.Time
 	openWorkSuppression map[string]orderOpenWorkSuppression
 	// sharedIndex holds the last FINISHED shared gate read per store key,
-	// across dispatch ticks (gc-aq66vb). PR 93 made the gates on a tick share
-	// one read, but the first gate to arrive still waited for that read in
-	// full, so a read slower than orderGateTimeout timed out one order per
-	// tick. This cache lets a gate answer from the last finished read while it
-	// is fresh (orderGateMaxAnswerAge) and keeps the slow path unchanged when
-	// there is no fresh answer: wait on the read, fail closed on timeout.
+	// across dispatch ticks (gc-aq66vb). A gate answers from that read while it
+	// is fresh (orderGateMaxAnswerAge); with no fresh answer it waits on the
+	// read and fails closed on timeout.
 	sharedIndex *orderDispatchSharedIndexCache
 	// inapplicableReported holds the orders this controller boot has already
 	// reported as inapplicable, so each is announced once rather than on every
@@ -476,16 +474,30 @@ type orderDispatchSharedIndex struct {
 type orderDispatchSharedIndexCache struct {
 	mu      sync.Mutex
 	entries map[string]orderDispatchSharedIndex
+	// runs holds the tracking beads this dispatcher recently created or closed.
+	// lookup applies them to a read that started before the write, which may
+	// not show it.
+	runs map[orderDispatchRunKey]orderDispatchOwnRun
 }
 
+type orderDispatchRunKey struct{ scoped, trackingID string }
+
+// orderDispatchOwnRun is when this dispatcher wrote one tracking bead. A set
+// closed time means the run no longer suppresses its order.
+type orderDispatchOwnRun struct{ opened, closed time.Time }
+
 func newOrderDispatchSharedIndexCache() *orderDispatchSharedIndexCache {
-	return &orderDispatchSharedIndexCache{entries: map[string]orderDispatchSharedIndex{}}
+	return &orderDispatchSharedIndexCache{
+		entries: map[string]orderDispatchSharedIndex{},
+		runs:    map[orderDispatchRunKey]orderDispatchOwnRun{},
+	}
 }
 
 // lookup returns the finished fold for key if one exists, its read finished
 // less than orderGateMaxAnswerAge ago. A missing entry and an entry older than
 // the age both report false so the caller takes the slow path (wait + fail
-// closed on timeout) rather than answering from a stale read.
+// closed on timeout) rather than answering from a stale read. The fold carries
+// the dispatcher's own tracking writes made since the read started.
 func (c *orderDispatchSharedIndexCache) lookup(key string, now time.Time) (map[string]orderTrackingSummary, bool) {
 	if c == nil {
 		return nil, false
@@ -496,7 +508,43 @@ func (c *orderDispatchSharedIndexCache) lookup(key string, now time.Time) (map[s
 	if !ok || now.Sub(s.finished) > orderGateMaxAnswerAge {
 		return nil, false
 	}
-	return s.entries, true
+	return c.withOwnRunsLocked(s.entries, s.started), true
+}
+
+// withOwnRunsLocked returns entries, read from started on, with the tracking
+// beads created since then added and those closed since then removed. It never
+// changes entries or anything they point to. c.mu must be held.
+func (c *orderDispatchSharedIndexCache) withOwnRunsLocked(entries map[string]orderTrackingSummary, started time.Time) map[string]orderTrackingSummary {
+	out, cloned := entries, false
+	for key, run := range c.runs {
+		closed := !run.closed.IsZero()
+		written := run.opened
+		if closed {
+			written = run.closed
+		}
+		if started.After(written) {
+			continue
+		}
+		summary := out[key.scoped]
+		others := slices.DeleteFunc(slices.Clone(summary.tracking), func(r orderTrackingRef) bool {
+			return r.id == key.trackingID
+		})
+		if closed {
+			if len(others) == len(summary.tracking) {
+				continue
+			}
+		} else {
+			others = append(others, orderTrackingRef{id: key.trackingID, open: true})
+		}
+		summary.tracking = others
+		summary.openWorkTracking = len(others) > 0
+		summary.openTracking = slices.ContainsFunc(others, func(r orderTrackingRef) bool { return r.open })
+		if !cloned {
+			out, cloned = maps.Clone(entries), true
+		}
+		out[key.scoped] = summary
+	}
+	return out
 }
 
 // store records a finished read as the fresh answer for key. Only a completed
@@ -517,59 +565,38 @@ func (c *orderDispatchSharedIndexCache) store(key string, entries map[string]ord
 	c.entries[key] = orderDispatchSharedIndex{entries: entries, started: started, finished: finished}
 }
 
-// markTrackingOpen overlays a freshly created in-flight tracking bead onto the
-// cached fold for key (gc-aq66vb). Without it a tick whose cached snapshot was
-// read just before the dispatcher created the tracking bead could miss that
-// bead and dispatch the same order twice; the overlay only ever widens the
-// open-work answer (the safe direction for single-flight) and expires with the
-// snapshot's own age. It is a no-op when there is no fresh cached fold to
-// widen — the next gate's read will already see the bead.
-func (c *orderDispatchSharedIndexCache) markTrackingOpen(key, scoped string, now time.Time) {
+// markTrackingOpen records a tracking bead created at now. A read that started
+// earlier counts it as open work, even one that finishes later, so a snapshot
+// cannot dispatch the order twice (gc-aq66vb).
+func (c *orderDispatchSharedIndexCache) markTrackingOpen(scoped, trackingID string, now time.Time) {
+	c.recordRun(scoped, trackingID, now, func(run *orderDispatchOwnRun) { run.opened = now })
+}
+
+// markTrackingClosed records a tracking bead closed at now, so a read that
+// started earlier no longer suppresses the order for that finished run. It is
+// only for runs that leave no other work behind.
+func (c *orderDispatchSharedIndexCache) markTrackingClosed(scoped, trackingID string, now time.Time) {
+	c.recordRun(scoped, trackingID, now, func(run *orderDispatchOwnRun) { run.closed = now })
+}
+
+// recordRun updates one own run and forgets the runs no cached read can still
+// need: a read that started before a write finishes within the store's read
+// limit, which is under orderGateMaxAnswerAge, and answers for that age more.
+func (c *orderDispatchSharedIndexCache) recordRun(scoped, trackingID string, now time.Time, update func(*orderDispatchOwnRun)) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s, ok := c.entries[key]
-	if !ok || now.Sub(s.finished) > orderGateMaxAnswerAge {
-		return
-	}
-	if s.entries[scoped].openTracking && s.entries[scoped].openWorkTracking {
-		return
-	}
-	clone := make(map[string]orderTrackingSummary, len(s.entries)+1)
-	for k, v := range s.entries {
-		clone[k] = v
-	}
-	summary := clone[scoped]
-	summary.openTracking = true
-	summary.openWorkTracking = true
-	clone[scoped] = summary
-	s.entries = clone
-	c.entries[key] = s
-}
-
-// carryFrom hands this cache the finished reads of a previous dispatcher, so a
-// reload or rescan rebuild does not cold-start every gate onto the slow path
-// at once (#3201's lesson applied to the gate read). Only entries still within
-// the answer age are carried.
-func (c *orderDispatchSharedIndexCache) carryFrom(prev *orderDispatchSharedIndexCache, now time.Time) {
-	if c == nil || prev == nil {
-		return
-	}
-	prev.mu.Lock()
-	defer prev.mu.Unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key, s := range prev.entries {
-		if now.Sub(s.finished) > orderGateMaxAnswerAge {
-			continue
+	for key, run := range c.runs {
+		if now.Sub(run.opened) > 2*orderGateMaxAnswerAge && now.Sub(run.closed) > 2*orderGateMaxAnswerAge {
+			delete(c.runs, key)
 		}
-		if existing, ok := c.entries[key]; ok && !existing.finished.Before(s.finished) {
-			continue
-		}
-		c.entries[key] = s
 	}
+	key := orderDispatchRunKey{scoped: scoped, trackingID: trackingID}
+	run := c.runs[key]
+	update(&run)
+	c.runs[key] = run
 }
 
 type orderDispatchTrackingIndex struct {
@@ -593,7 +620,7 @@ type orderDispatchTrackingIndex struct {
 	errs    map[string]error
 
 	// shared is the dispatcher's cross-tick cache of finished reads, if any
-	// (gc-aq66vb). Nil keeps the pre-gc-aq66vb behavior: every tick reads live.
+	// (gc-aq66vb). With nil, every tick reads live.
 	shared *orderDispatchSharedIndexCache
 
 	// readsWG, when set, counts the background gate refreshes this tick started
@@ -629,6 +656,9 @@ type orderTrackingSummary struct {
 	// gate lost its own predicate.
 	openWorkTracking bool
 
+	// tracking lists the non-closed tracking beads behind the two flags above.
+	tracking []orderTrackingRef
+
 	lastRun time.Time
 
 	// openRoots are the non-closed beads carrying this order's order-run label
@@ -636,6 +666,12 @@ type orderTrackingSummary struct {
 	// Their subtree verdict is graph-owned and stays with wispRootHasOpenWork;
 	// the index's job is to find the roots without a query per order.
 	openRoots []beads.Bead
+}
+
+// orderTrackingRef is one non-closed tracking bead in a gate fold.
+type orderTrackingRef struct {
+	id   string
+	open bool // raw status is "open"
 }
 
 // buildOrderDispatcher scans formula layers for orders and returns a
@@ -1372,7 +1408,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 			logDispatchError(m.stderr, "gc: order dispatch: creating trigger env failure tracking bead for %s: %v", scoped, createErr)
 		} else {
 			m.rememberLastRun(scoped, storeKeysForGate, trackingBead.CreatedAt)
-			m.markTrackingOpen(storeKeysForGate, scoped)
+			m.sharedGateIndex().markTrackingOpen(scoped, trackingBead.ID, time.Now())
 		}
 		m.rec.Record(events.Event{
 			Type:    events.OrderFailed,
@@ -1467,7 +1503,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 		return false
 	}
 	m.rememberLastRun(scoped, storeKeysForGate, trackingBead.CreatedAt)
-	m.markTrackingOpen(storeKeysForGate, scoped)
+	m.sharedGateIndex().markTrackingOpen(scoped, trackingBead.ID, time.Now())
 	return true
 }
 
@@ -1486,30 +1522,17 @@ func (m *memoryOrderDispatcher) sharedGateIndex() *orderDispatchSharedIndexCache
 	return m.sharedIndex
 }
 
-// markTrackingOpen overlays a just-created tracking bead onto the shared gate
-// cache so a gate served from a snapshot read before this dispatch cannot miss
-// it and dispatch the order twice (gc-aq66vb). The overlay only widens the
-// open-work answer, the safe direction for single-flight, and expires with the
-// snapshot's own age.
-func (m *memoryOrderDispatcher) markTrackingOpen(storeKeys []string, scoped string) {
-	if m == nil {
-		return
-	}
-	now := time.Now()
-	cache := m.sharedGateIndex()
-	for _, key := range storeKeys {
-		cache.markTrackingOpen(key, scoped, now)
-	}
-}
-
-// carrySharedIndexFrom hands this dispatcher the previous dispatcher's fresh
-// shared gate reads so a reload/rescan rebuild does not cold-start every gate
-// onto the slow path at once.
+// carrySharedIndexFrom hands this dispatcher the previous dispatcher's shared
+// gate cache, so a reload/rescan rebuild does not cold-start every gate onto the
+// slow path at once, and a run still in flight there closes in the same cache.
 func (m *memoryOrderDispatcher) carrySharedIndexFrom(prev *memoryOrderDispatcher) {
 	if m == nil || prev == nil {
 		return
 	}
-	m.sharedGateIndex().carryFrom(prev.sharedGateIndex(), time.Now())
+	cache := prev.sharedGateIndex()
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.sharedIndex = cache
 }
 
 // launchDispatchOne spawns dispatchOne with a context that cancels when
@@ -2053,6 +2076,7 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(
 				summary := entries[scoped]
 				switch {
 				case tracking:
+					summary.tracking = append(summary.tracking, orderTrackingRef{id: b.ID, open: b.Status == "open"})
 					summary.openWorkTracking = true
 					if b.Status == "open" {
 						summary.openTracking = true
@@ -2556,6 +2580,10 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 		// forever.
 		if err := closeOrderTrackingBead(ctx, m.ordersStoreFor(store), trackingID, orderTrackingCloseReason(failure)); err != nil {
 			logDispatchError(m.stderr, "gc: order %s: closing tracking bead %s: %v", a.ScopedName(), trackingID, err)
+		} else if a.IsExec() {
+			// A formula run outlives its tracking bead as a wisp root, which an
+			// older read does not show, so only an exec run is finished here.
+			m.sharedGateIndex().markTrackingClosed(a.ScopedName(), trackingID, time.Now())
 		}
 	}()
 
